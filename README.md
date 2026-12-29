@@ -34,9 +34,9 @@ Continuous integration (`.github/workflows/ci.yml`) builds and verifies `bglyph`
 
 | Platform / Target | CI Runner | Verified Scope | Notes |
 |---|---|---|---|
-| **macOS ARM64** (Apple Silicon) | `macos-15` | `blood check/lint/test`, CLI E2E, GUI state & async worker coalescing tests, native Cocoa/Metal `.app` + CLI build, in-process **Core Text** shaping & rasterization, `hb-shape`, `quirc` QR decoding (`64..512 px`), Safari/WebKit & Chromium WOFF2+CSS verification. | Full local + CI verification, including onscreen GPU first-frame launch (`--smoke-first-frame`) and `BloodyGlyphantom.app`. |
-| **Linux x86_64** | `ubuntu-24.04` | `blood check/lint/test`, CLI E2E, GUI state & async worker tests, native Wayland/X11 + `wgpu-native` v29 binary link, in-process **FreeType + HarfBuzz** shaping & rasterization, `hb-shape` CLI check, `quirc` QR decoding (`64..512 px`). | Live human Japanese OS IME candidate-window composition is not exercised in headless CI. |
-| **Windows x64** | `windows-2025` | `blood check/lint/test`, CLI E2E (including UTF-8 paths with spaces and Japanese characters), GUI state & async worker tests, native Win32/D3D12/DirectWrite `bglyph.exe` link (zero external DLLs), external **`hb-shape.exe`** + pure-Blood TrueType `glyf` outline rasterizer, `quirc` QR decoding (`64..512 px`). | Blood `0.0.26` Windows target is experimental; font preview rasterization uses `hb-shape.exe` on `PATH` + pure-Blood `glyf` scanline rasterization (`inProcessPreview: false`). |
+| **macOS ARM64** (Apple Silicon) | `macos-15` | `blood check/lint/test`, CLI E2E, GUI state & async worker coalescing tests, native Cocoa/Metal `.app` + CLI build, onscreen `--smoke-first-frame` GPU window launch, in-process **Core Text** shaping & rasterization, `hb-shape`, `quirc` QR decoding (`64..512 px`), Safari/WebKit & Chromium WOFF2+CSS verification. | Full local + CI verification, including onscreen GPU first-frame launch (`--smoke-first-frame`) and `BloodyGlyphantom.app`. |
+| **Linux x86_64** | `ubuntu-24.04` | `blood check/lint/test`, CLI E2E, GUI state & async worker tests, native Wayland/X11 + `wgpu-native` v29 binary link, Xvfb/Lavapipe `--smoke-first-frame` window launch & preview texture upload, in-process **FreeType + HarfBuzz** shaping & rasterization, `hb-shape` CLI check, `quirc` QR decoding (`64..512 px`). | Live human Japanese OS IME candidate-window composition is not exercised in headless CI. |
+| **Windows x64** | `windows-2025` | `blood check/lint/test`, CLI E2E (including UTF-8 paths with spaces and Japanese characters), GUI state & async worker tests, native Win32/D3D12/DirectWrite `bglyph.exe` link (zero external DLLs), Win32/D3D12 WARP `--smoke-first-frame` window launch & preview texture upload, external **`hb-shape.exe`** + pure-Blood TrueType `glyf` outline rasterizer, `quirc` QR decoding (`64..512 px`). | Blood `0.0.26` Windows target is experimental; font preview rasterization uses `hb-shape.exe` on `PATH` + pure-Blood `glyf` scanline rasterization (`inProcessPreview: false`). |
 
 ### Supported Font Formats (v1)
 
@@ -122,8 +122,8 @@ cd .\unpacked\bglyph-windows-x86_64
      blood --version
      ```
      - **macOS:** Xcode Command Line Tools 16.3+ (`brew install harfbuzz` optional for extra CLI cross-checks).
-     - **Linux (`ubuntu-24.04`):** Clang 19+, `lld`, `libwayland-dev`, `libxkbcommon-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libfreetype-dev`, `libharfbuzz-dev`, `libharfbuzz-bin`, `libfontconfig1-dev`, `libdbus-1-dev`, `libvulkan-dev`, and `wgpu-native` v29 (via `BLOOD_CC` wrapper; see `.github/workflows/ci.yml`).
-   - **Windows x64:** Unpack `blood-0.0.26-windows-x86_64.zip` into `$BLOOD_HOME\toolchains\v0.0.26`, initialize Visual Studio 2022 `vcvars64.bat` (MSVC x64 + Windows SDK) and LLVM Clang 16+ (`clang.exe` / `lld-link.exe`), and place `hb-shape.exe` on `PATH` for shaping verification.
+     - **Linux (`ubuntu-24.04`):** Clang 19+ (`BLOOD_CC=clang-19`), `lld-19`, `libwayland-dev`, `libxkbcommon-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libfreetype-dev`, `libharfbuzz-dev`, `libharfbuzz-bin`, `libfontconfig1-dev`, `libdbus-1-dev`, `libvulkan-dev`, and `wgpu-native` v29 installed under `/usr/local` (see `.github/workflows/ci.yml`).
+   - **Windows x64:** Install `blood-0.0.26-windows-x86_64.zip` via the official `install.ps1` script (preserving sealed `std-store` read-only attributes and `.blood-proof-mtimes`), initialize Visual Studio 2022 `Enter-VsDevShell -Arch amd64` (MSVC x64 + Windows 11 SDK) and LLVM Clang 19+ at `C:\Program Files\LLVM\bin` (`BLOOD_WIN_DIRECT_LLD=1`), and place `hb-shape.exe` on `PATH` for shaping verification.
 2. **Check, lint, test, and build `bglyph`:**
    ```sh
    blood check

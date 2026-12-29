@@ -34,9 +34,9 @@ GitHub Actions（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）に�
 
 | 環境 | CI ランナー | 検証範囲 | 備考 |
 |---|---|---|---|
-| **macOS ARM64** (Apple Silicon) | `macos-15` | `blood check/lint/test`、CLI 一連動作、GUI 状態・非同期ワーカー集約テスト、Cocoa/Metal `.app`＋CLI ビルド、プロセス内 **Core Text** 組版・描画、`hb-shape`、`quirc` QR 復号（`64..512 px`）、Safari/WebKit および Chromium での WOFF2+CSS 検証。 | 実機での実ウィンドウ初回描画（`--smoke-first-frame`）および `BloodyGlyphantom.app` を確認済み。 |
-| **Linux x86_64** | `ubuntu-24.04` | `blood check/lint/test`、CLI 一連動作、GUI 状態・非同期ワーカーテスト、Wayland/X11 + `wgpu-native` v29 ネイティブリンク、プロセス内 **FreeType + HarfBuzz** 組版・描画、`hb-shape` 検証、`quirc` QR 復号（`64..512 px`）。 | ヘッドレス CI 上では人間による OS 日本語 IME 候補ウィンドウの実操作は未実施。 |
-| **Windows x64** | `windows-2025` | `blood check/lint/test`、空白・日本語を含む UTF-8 パスでの CLI 一連動作、GUI 状態・非同期ワーカーテスト、Win32/D3D12/DirectWrite `bglyph.exe` リンク（外部 DLL 依存ゼロ）、外部 **`hb-shape.exe`**＋純 Blood TrueType `glyf` 輪郭ラスタライザによる実描画、`quirc` QR 復号（`64..512 px`）。 | Blood `0.0.26` の Windows 対応は実験段階。画像描画は `PATH` 上の `hb-shape.exe` と純 Blood `glyf` ラスタライザを使用（`inProcessPreview: false`）。 |
+| **macOS ARM64** (Apple Silicon) | `macos-15` | `blood check/lint/test`、CLI 一連動作、GUI 状態・非同期ワーカー集約テスト、Cocoa/Metal `.app`＋CLI ビルド、実ウィンドウ初回描画（`--smoke-first-frame`）、プロセス内 **Core Text** 組版・描画、`hb-shape`、`quirc` QR 復号（`64..512 px`）、Safari/WebKit および Chromium での WOFF2+CSS 検証。 | 実機および CI にて実ウィンドウ初回描画（`--smoke-first-frame`）および `BloodyGlyphantom.app` を確認済み。 |
+| **Linux x86_64** | `ubuntu-24.04` | `blood check/lint/test`、CLI 一連動作、GUI 状態・非同期ワーカーテスト、Wayland/X11 + `wgpu-native` v29 ネイティブリンク、Xvfb/Lavapipe 実ウィンドウ初回描画＆プレビューテクスチャ転送（`--smoke-first-frame`）、プロセス内 **FreeType + HarfBuzz** 組版・描画、`hb-shape` 検証、`quirc` QR 復号（`64..512 px`）。 | ヘッドレス CI 上では人間による OS 日本語 IME 候補ウィンドウの実操作は未実施。 |
+| **Windows x64** | `windows-2025` | `blood check/lint/test`、空白・日本語を含む UTF-8 パスでの CLI 一連動作、GUI 状態・非同期ワーカーテスト、Win32/D3D12/DirectWrite `bglyph.exe` リンク（外部 DLL 依存ゼロ）、Win32/D3D12 WARP 実ウィンドウ初回描画＆プレビューテクスチャ転送（`--smoke-first-frame`）、外部 **`hb-shape.exe`**＋純 Blood TrueType `glyf` 輪郭ラスタライザによる実描画、`quirc` QR 復号（`64..512 px`）。 | Blood `0.0.26` の Windows 対応は実験段階。画像描画は `PATH` 上の `hb-shape.exe` と純 Blood `glyf` ラスタライザを使用（`inProcessPreview: false`）。 |
 
 ### 対応フォント形式（初版）
 
@@ -119,8 +119,8 @@ cd .\unpacked\bglyph-windows-x86_64
      blood --version
      ```
      - **macOS:** Xcode Command Line Tools 16.3 以上（補助検証用に `brew install harfbuzz` 任意）。
-     - **Linux (`ubuntu-24.04`):** Clang 19 以上、`lld`、`libwayland-dev`、`libxkbcommon-dev`、`libxcb1-dev`、`libxcb-randr0-dev`、`libfreetype-dev`、`libharfbuzz-dev`、`libharfbuzz-bin`、`libfontconfig1-dev`、`libdbus-1-dev`、`libvulkan-dev`、および `wgpu-native` v29（`BLOOD_CC` ラッパー設定例は `.github/workflows/ci.yml` を参照）。
-   - **Windows x64:** 公式配布物 `blood-0.0.26-windows-x86_64.zip` を `$BLOOD_HOME\toolchains\v0.0.26` に展開し、Visual Studio 2022 `vcvars64.bat`（MSVC x64 + Windows SDK）と LLVM Clang 16 以上（`clang.exe` / `lld-link.exe`）を有効化します（組版検証には `hb-shape.exe` を `PATH` に配置）。
+     - **Linux (`ubuntu-24.04`):** Clang 19 以上（`BLOOD_CC=clang-19`）、`lld-19`、`libwayland-dev`、`libxkbcommon-dev`、`libxcb1-dev`、`libxcb-randr0-dev`、`libfreetype-dev`、`libharfbuzz-dev`、`libharfbuzz-bin`、`libfontconfig1-dev`、`libdbus-1-dev`、`libvulkan-dev`、および `/usr/local` に配置した `wgpu-native` v29（`.github/workflows/ci.yml` を参照）。
+   - **Windows x64:** 公式配布物 `blood-0.0.26-windows-x86_64.zip` を公式 `install.ps1` で導入（封印済み `std-store` の読み取り専用属性および `.blood-proof-mtimes` を保持）し、Visual Studio 2022 `Enter-VsDevShell -Arch amd64`（MSVC x64 + Windows 11 SDK）と `C:\Program Files\LLVM\bin` の LLVM Clang 19 以上（`BLOOD_WIN_DIRECT_LLD=1`）を有効化します（組版検証には `hb-shape.exe` を `PATH` に配置）。
 2. **検査・リント・自動テスト・実行ファイルのビルド：**
    ```sh
    blood check

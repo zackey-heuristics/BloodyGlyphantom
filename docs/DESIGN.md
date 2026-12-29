@@ -20,7 +20,7 @@ Surveyed against pinned `blood 0.0.26 (#26b18274, store vintage #33f2e756)` acro
 - **First-party Blood packages (`v0.0.26`)**:
   - `brotli` (`0.1.0`, pure Blood): Used by our native Blood W3C WOFF 2.0 encoder and decoder.
   - `image` (`0.1.0`, pure Blood): Used to decode PNG and JPEG assets, composite alpha over white (`image.flatten_rgba`), Lanczos-resize (`image.resize`), and encode preview PNGs (`image.png_encode`).
-  - `ui`, `ui.app`, `ui.desktop` (`0.1.0`): GPU-accelerated native desktop windowing (Metal on macOS, Wayland/X11 + `wgpu-native` v29 on Linux, Win32/D3D12/DirectWrite on Windows), IME-safe `TextField`, GPU texture upload (`upload_image` / `replace_image`), thread-safe inbox wakeups (`blood_ui_post_event`), and headless scene stepping (`ui.Scene.step_with`).
+  - `ui`, `ui.app` (`0.1.0`): GPU-accelerated native desktop windowing (Metal on macOS, Wayland/X11 + `wgpu-native` v29 on Linux, Win32/D3D12/DirectWrite on Windows), IME-safe `TextField`, GPU texture upload (`upload_image` / `replace_image`), thread-safe inbox wakeups (`blood_ui_post_event`), and headless scene stepping (`ui.Scene.step_with`). Native OS file and folder dialogs are implemented directly in our local package FFI (`csrc/bglyph_dialogs_mac.m` AppKit `NSOpenPanel`/`NSSavePanel` on macOS, `csrc/bglyph_platform.c` Win32 `IFileOpenDialog`/`IFileSaveDialog` on Windows, and `zenity` on Linux), avoiding an upstream Blood `0.0.26` external-package inline-assembly rejection when `<shlobj.h>` transitively pulls in Clang's builtin `<intrin.h>` on Windows.
   - `verify` (`0.1.0`, pure Blood): Property-based testing with shrinking (`verify.property`).
 
 ---
@@ -123,7 +123,8 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 ## 6. 3-OS GitHub Actions CI Architecture (`.github/workflows/ci.yml`)
 
 - **Matrix:** Parallel `macos-15` (`arm64`), `ubuntu-24.04` (`x86_64`), and `windows-2025` (`x86_64`) jobs with `fail-fast: false`, `permissions: contents: read`, 30-minute timeouts, and per-OS concurrency groups (`${{ github.workflow }}-${{ matrix.artifact_id }}-${{ github.event.pull_request.number || github.ref }}`).
-- **Toolchain Integrity:** Downloads official `v0.0.26` archives from `anomalyco/blood` and verifies exact SHA-256 digests before execution.
+- **Toolchain Integrity:** Downloads official `v0.0.26` archives from `anomalyco/blood` and verifies exact SHA-256 digests before execution via official `install.sh` / `install.ps1` (preserving sealed `std-store` read-only attributes and `.blood-proof-mtimes`).
+- **Host-Flavor Path Resolution (`std.path.host_flavor()`):** All host filesystem parent, join, normalize, and portable-relative operations (`bglyph.model.host_parent`, `host_join`, `project_dir_of`, `resolve_asset_path`, `portable_relative_path`) explicitly honor `PathFlavor.Windows` backslashes and drive prefixes on Windows alongside `PathFlavor.Posix` on macOS and Linux, verified end-to-end in paths containing spaces and Japanese characters (`検証 空白`).
 - **End-to-End Verification (`scripts/ci_verify_unix.sh`, `scripts/ci_verify_windows.ps1`):**
   1. `blood check`, `blood lint`, `blood test` (19 suites including PBT, fuzzing, out-of-order async worker completion without `sleep`, `0` TTF rebuilds on preview-only actions, and `0` WOFF2 builds across live preview).
   2. Native binary & `.app` build + isolated E2E CLI & JSON contract verification in paths containing spaces and Japanese characters (`検証 空白`), including `propose → diff → apply --dry-run → apply`, stale revision exit code `4`, `--lang en` vs `--lang ja` byte-identical output, and `quirc` QR decoding of `第七倉庫` → `https://example.com/archive/7`.
