@@ -194,12 +194,67 @@ jobs:
             foreach ($req in @($ClangExe, $LldExe, $LlvmDll)) {
               if (-not (Test-Path -LiteralPath $req)) { throw "Missing LLVM binary: $req" }
             }
+
+            # Build a tiny native clang.exe wrapper for BLOOD_CC that appends -fms-extensions
+            # when compiling C sources so pkg/ui's -std=c23 keeps _MSC_EXTENSIONS active in Windows 11 SDK winnt.h.
+            $WrapDir = Join-Path $env:RUNNER_TEMP "win-cc-wrap"
+            New-Item -ItemType Directory -Force -Path $WrapDir | Out-Null
+            $EscapedRealClang = $ClangExe.Replace('\', '\\')
+            $WrapSrc = Join-Path $WrapDir "clang_wrap.c"
+            $WrapExe = Join-Path $WrapDir "clang.exe"
+            $WrapLines = @(
+              '#define WIN32_LEAN_AND_MEAN',
+              '#include <windows.h>',
+              '#include <stdbool.h>',
+              '#include <stdlib.h>',
+              '#include <wchar.h>',
+              'int wmain(int argc, wchar_t **argv) {',
+              '    bool has_c_flag = false;',
+              '    bool has_c_src  = false;',
+              '    for (int i = 1; i < argc; i++) {',
+              '        if (wcscmp(argv[i], L"-c") == 0) has_c_flag = true;',
+              '        size_t n = wcslen(argv[i]);',
+              '        if (n >= 2 && (wcscmp(argv[i] + n - 2, L".c") == 0 || wcscmp(argv[i] + n - 2, L".C") == 0)) has_c_src = true;',
+              '    }',
+              '    const wchar_t *orig = GetCommandLineW();',
+              '    const wchar_t *extra = (has_c_flag && has_c_src) ? L" -fms-extensions -Wno-unused-command-line-argument" : L"";',
+              '    size_t total = wcslen(orig) + wcslen(extra) + 1;',
+              '    wchar_t *cmd = (wchar_t *)malloc(total * sizeof(wchar_t));',
+              '    if (!cmd) return 1;',
+              '    wcscpy(cmd, orig);',
+              '    wcscat(cmd, extra);',
+              '    STARTUPINFOW si;',
+              '    PROCESS_INFORMATION pi;',
+              '    ZeroMemory(&si, sizeof(si));',
+              '    ZeroMemory(&pi, sizeof(pi));',
+              '    si.cb = sizeof(si);',
+              "    if (!CreateProcessW(L`"$EscapedRealClang`", cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {",
+              '        DWORD err = GetLastError();',
+              '        free(cmd);',
+              '        return (int)(err ? err : 1);',
+              '    }',
+              '    WaitForSingleObject(pi.hProcess, INFINITE);',
+              '    DWORD code = 1;',
+              '    GetExitCodeProcess(pi.hProcess, &code);',
+              '    CloseHandle(pi.hThread);',
+              '    CloseHandle(pi.hProcess);',
+              '    free(cmd);',
+              '    return (int)code;',
+              '}'
+            )
+            Set-Content -LiteralPath $WrapSrc -Value ($WrapLines -join "`r`n") -Encoding ascii
+            & $ClangExe -O2 $WrapSrc -o $WrapExe
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $WrapExe)) {
+              throw "Failed to compile Windows BLOOD_CC wrapper clang.exe"
+            }
+
             Add-Content -LiteralPath $env:GITHUB_PATH -Value $LlvmBin
-            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_CC=$ClangExe"
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_CC=$WrapExe"
             Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_LLVM_DLL=$LlvmDll"
             Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_LIBLLVM=$LlvmDll"
             Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_WIN_DIRECT_LLD=1"
-            & $ClangExe --version
+            & $WrapExe --version
+            if ($LASTEXITCODE -ne 0) { throw "Wrapper clang.exe --version failed" }
 
             # Download official HarfBuzz win64 binary bundle for hb-shape.exe verification
             $Headers = @{
