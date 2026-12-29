@@ -39,12 +39,18 @@ ARTIFACT_OUT_DIR="$ROOT_DIR/artifacts"
 mkdir -p "$ARTIFACT_OUT_DIR"
 
 WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/bglyph-ci.XXXXXX")
+CURRENT_STAGE="init"
 cleanup() {
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "::error title=$ARTIFACT_ID Failure::Failed during stage '$CURRENT_STAGE' (exit code $rc)"
+    fi
     rm -rf "$WORK_TMP"
 }
 trap cleanup EXIT
 
 # 1. Static checks, lint, and full workspace unit/property/fuzz/async-GUI tests
+CURRENT_STAGE="1/6 blood check/lint/test"
 echo "=== [1/6] Running blood check, blood lint, and blood test ==="
 "$BLOOD_CMD" check
 "$BLOOD_CMD" lint
@@ -277,4 +283,5 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 EOF
 fi
 
+echo "::notice title=$ARTIFACT_ID Verified::backend=$RENDER_BACKEND inProcess=$IN_PROC_PREVIEW rules=$RULES_VERIFIED hb=$HB_CHECKED qrMin=$QR_MIN_PX gui=$GUI_SMOKE_STATUS size=${ARCHIVE_BYTES}B"
 echo "=== SUCCESS: $ARTIFACT_ID ($ARCHIVE_BYTES bytes, sha256=$ARCHIVE_SHA) ==="

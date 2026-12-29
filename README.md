@@ -122,7 +122,7 @@ cd .\unpacked\bglyph-windows-x86_64
      blood --version
      ```
      - **macOS:** Xcode Command Line Tools 16.3+ (`brew install harfbuzz` optional for extra CLI cross-checks).
-     - **Linux (`ubuntu-24.04`):** Clang 19+, `lld`, `libwayland-dev`, `libxkbcommon-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libfreetype-dev`, `libharfbuzz-dev`, `harfbuzz-bin`, `libfontconfig1-dev`, `libdbus-1-dev`, `libvulkan-dev`, and `wgpu-native` v29 (via `BLOOD_CC` wrapper; see `.github/workflows/ci.yml`).
+     - **Linux (`ubuntu-24.04`):** Clang 19+, `lld`, `libwayland-dev`, `libxkbcommon-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libfreetype-dev`, `libharfbuzz-dev`, `libharfbuzz-bin`, `libfontconfig1-dev`, `libdbus-1-dev`, `libvulkan-dev`, and `wgpu-native` v29 (via `BLOOD_CC` wrapper; see `.github/workflows/ci.yml`).
    - **Windows x64:** Unpack `blood-0.0.26-windows-x86_64.zip` into `$BLOOD_HOME\toolchains\v0.0.26`, initialize Visual Studio 2022 `vcvars64.bat` (MSVC x64 + Windows SDK) and LLVM Clang 16+ (`clang.exe` / `lld-link.exe`), and place `hb-shape.exe` on `PATH` for shaping verification.
 2. **Check, lint, test, and build `bglyph`:**
    ```sh

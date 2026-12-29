@@ -77,11 +77,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          trap 'rc=$?; echo "::error title=Linux Setup Failed::Linux dependency setup failed at line $LINENO (exit $rc)"; exit $rc' ERR
+          sudo apt-get -o DPkg::Lock::Timeout=60 update
+          sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends \
             ca-certificates curl unzip xz-utils pkg-config \
             libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libfreetype-dev libharfbuzz-dev harfbuzz-bin libfontconfig1-dev \
+            libfreetype-dev libharfbuzz-dev libharfbuzz-bin libfontconfig1-dev \
             libdbus-1-dev libvulkan-dev mesa-vulkan-drivers xvfb
 
           if ! command -v clang-19 >/dev/null 2>&1; then

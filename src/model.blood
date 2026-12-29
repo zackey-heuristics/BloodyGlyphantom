@@ -560,6 +560,18 @@ pub fn user_settings_path() -> Option<str> needs { std.sys.Env } {
             return .Some(std.path.join(xdg.trim(), "bloodyglyphantom/settings.json"))
         }
     }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(app_data) {
+            if !app_data.trim().is_empty() {
+                return .Some(std.path.join(app_data.trim(), "BloodyGlyphantom/settings.json"))
+            }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(up) {
+            if !up.trim().is_empty() {
+                return .Some(std.path.join(up.trim(), ".config/bloodyglyphantom/settings.json"))
+            }
+        }
+    }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.trim().is_empty() {
             if std.os.target() is .MacOs {

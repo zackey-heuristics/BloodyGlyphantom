@@ -119,7 +119,7 @@ cd .\unpacked\bglyph-windows-x86_64
      blood --version
      ```
      - **macOS:** Xcode Command Line Tools 16.3 以上（補助検証用に `brew install harfbuzz` 任意）。
-     - **Linux (`ubuntu-24.04`):** Clang 19 以上、`lld`、`libwayland-dev`、`libxkbcommon-dev`、`libxcb1-dev`、`libxcb-randr0-dev`、`libfreetype-dev`、`libharfbuzz-dev`、`harfbuzz-bin`、`libfontconfig1-dev`、`libdbus-1-dev`、`libvulkan-dev`、および `wgpu-native` v29（`BLOOD_CC` ラッパー設定例は `.github/workflows/ci.yml` を参照）。
+     - **Linux (`ubuntu-24.04`):** Clang 19 以上、`lld`、`libwayland-dev`、`libxkbcommon-dev`、`libxcb1-dev`、`libxcb-randr0-dev`、`libfreetype-dev`、`libharfbuzz-dev`、`libharfbuzz-bin`、`libfontconfig1-dev`、`libdbus-1-dev`、`libvulkan-dev`、および `wgpu-native` v29（`BLOOD_CC` ラッパー設定例は `.github/workflows/ci.yml` を参照）。
    - **Windows x64:** 公式配布物 `blood-0.0.26-windows-x86_64.zip` を `$BLOOD_HOME\toolchains\v0.0.26` に展開し、Visual Studio 2022 `vcvars64.bat`（MSVC x64 + Windows SDK）と LLVM Clang 16 以上（`clang.exe` / `lld-link.exe`）を有効化します（組版検証には `hb-shape.exe` を `PATH` に配置）。
 2. **検査・リント・自動テスト・実行ファイルのビルド：**
    ```sh
