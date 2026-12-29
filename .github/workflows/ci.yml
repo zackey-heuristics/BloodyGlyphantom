@@ -118,98 +118,128 @@ jobs:
           )
           echo "Downloading wgpu-native v29 from $WGPU_URL"
           curl -fL --retry 3 "$WGPU_URL" -o "$RUNNER_TEMP/wgpu.zip"
-          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$WGPU_PREFIX"
-          test -f "$WGPU_PREFIX/lib/libwgpu_native.so"
+          sudo unzip -oq "$RUNNER_TEMP/wgpu.zip" -d /usr/local
+          test -f /usr/local/include/webgpu/webgpu.h
+          test -f /usr/local/lib/libwgpu_native.so
+          sudo ldconfig
 
-          WRAPPER_DIR="$RUNNER_TEMP/wgpu-cc"
-          mkdir -p "$WRAPPER_DIR"
-          cat << EOF > "$WRAPPER_DIR/wgpu-clang"
-          #!/bin/sh
-          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$WGPU_PREFIX/include" -L"$WGPU_PREFIX/lib" -Wl,-rpath,"$WGPU_PREFIX/lib" "\$@"
-          EOF
-          chmod +x "$WRAPPER_DIR/wgpu-clang"
+          echo "WGPU_NATIVE_PREFIX=/usr/local" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
 
-          echo "WGPU_NATIVE_PREFIX=$WGPU_PREFIX" >> "$GITHUB_ENV"
-          echo "BLOOD_CC=$WRAPPER_DIR/wgpu-clang" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$WGPU_PREFIX/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+      - name: Cache pinned LLVM 21.1.8 toolchain (Windows)
+        id: cache-win-llvm
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: C:\blood-ci-tools\llvm-21.1.8
+          key: win-llvm-21.1.8-x64-749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47
 
-      - name: Configure Windows MSVC x64 SDK, LLVM Clang/lld-link, and HarfBuzz CLI
+      - name: Configure Windows MSVC x64 SDK, LLVM 21.1.8 Clang/lld-link, and HarfBuzz CLI
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path -LiteralPath $VsWhere)) {
-            throw "vswhere.exe not found on Windows runner"
-          }
-          $VsPath = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
-          $VcVars = Join-Path $VsPath "VC\Auxiliary\Build\vcvars64.bat"
-          if (-not (Test-Path -LiteralPath $VcVars)) {
-            throw "vcvars64.bat not found at $VcVars"
-          }
-
-          $EnvLines = cmd.exe /c "`"$VcVars`" >nul && set"
-          foreach ($Line in $EnvLines) {
-            if ($Line -match "^([^=]+)=(.*)$") {
-              $Name = $Matches[1]
-              $Val  = $Matches[2]
-              if ($Name -in @("PATH", "Path")) {
-                $Val -split ";" | Where-Object { $_ } | ForEach-Object { Add-Content -LiteralPath $env:GITHUB_PATH -Value $_ }
-              } elseif ($Name -in @("INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkBinPath", "UniversalCRTSdkDir", "UCRTVersion")) {
-                Add-Content -LiteralPath $env:GITHUB_ENV -Value "$Name=$Val"
-              }
-            }
-          }
-
-          $ClangCandidates = @(
-            "C:\Program Files\LLVM\bin\clang.exe",
-            (Join-Path $VsPath "VC\Tools\Llvm\x64\bin\clang.exe")
-          )
-          $ClangExe = $ClangCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $ClangExe) {
-            $ClangExe = (Get-Command clang.exe -ErrorAction Stop).Source
-          }
-          $ClangDir = Split-Path -Parent $ClangExe
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value $ClangDir
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$ClangExe"
-          & $ClangExe --version
-
-          # Download official HarfBuzz win64 binary bundle for hb-shape.exe verification
-          $Headers = @{
-            "Authorization" = "Bearer $($env:GH_TOKEN)"
-            "User-Agent"    = "bglyph-ci"
-          }
-          $HbUrl = $null
           try {
-            $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/harfbuzz/harfbuzz/releases?per_page=10" -Headers $Headers
-            foreach ($Rel in $Releases) {
-              foreach ($Asset in $Rel.assets) {
-                if ($Asset.name -match "^harfbuzz-win64-.*\.zip$") {
-                  $HbUrl = $Asset.browser_download_url
-                  break
-                }
-              }
-              if ($HbUrl) { break }
+            $VsWhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $VsWhere)) {
+              throw "vswhere.exe not found on Windows runner"
             }
+            $VsPath = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+            if ([string]::IsNullOrWhiteSpace($VsPath)) {
+              throw "No Visual Studio installation with VC.Tools.x86.x64 found"
+            }
+
+            Import-Module (Join-Path $VsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+            $BeforePath = $env:PATH -split ';'
+            Enter-VsDevShell -VsInstallPath $VsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+            $BeforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $BeforePath) { if ($p) { [void]$BeforeSet.Add($p) } }
+            foreach ($p in ($env:PATH -split ';')) {
+              if ($p -and -not $BeforeSet.Contains($p)) {
+                Add-Content -LiteralPath $env:GITHUB_PATH -Value $p
+              }
+            }
+            foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion")) {
+              $val = [System.Environment]::GetEnvironmentVariable($v)
+              if (-not [string]::IsNullOrWhiteSpace($val)) {
+                Add-Content -LiteralPath $env:GITHUB_ENV -Value "$v=$val"
+              }
+            }
+
+            # Provision official pinned LLVM 21.1.8 x86_64-pc-windows-msvc with SHA-256 verification
+            $LlvmVer = "21.1.8"
+            $LlvmSha = "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+            $LlvmRoot = "C:\blood-ci-tools\llvm-$LlvmVer"
+            $LlvmBin  = Join-Path $LlvmRoot "bin"
+            if (-not (Test-Path -LiteralPath (Join-Path $LlvmBin "clang.exe"))) {
+              New-Item -ItemType Directory -Force -Path $LlvmRoot | Out-Null
+              $LlvmArchive = Join-Path $env:RUNNER_TEMP "clang+llvm-$LlvmVer-x86_64-pc-windows-msvc.tar.xz"
+              $LlvmUrl = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LlvmVer/clang+llvm-$LlvmVer-x86_64-pc-windows-msvc.tar.xz"
+              Write-Host "Downloading LLVM $LlvmVer from $LlvmUrl"
+              curl.exe -fsSL --retry 3 --retry-delay 5 -o $LlvmArchive $LlvmUrl
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $LlvmVer" }
+              $ActualLlvmSha = (Get-FileHash -LiteralPath $LlvmArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($ActualLlvmSha -ne $LlvmSha) {
+                throw "LLVM $LlvmVer SHA-256 mismatch: expected $LlvmSha, got $ActualLlvmSha"
+              }
+              tar.exe -xf $LlvmArchive --strip-components=1 -C $LlvmRoot
+              if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM $LlvmVer" }
+              Remove-Item -LiteralPath $LlvmArchive -Force
+            }
+            $ClangExe = Join-Path $LlvmBin "clang.exe"
+            $LldExe   = Join-Path $LlvmBin "lld-link.exe"
+            $LlvmDll  = Join-Path $LlvmBin "LLVM-C.dll"
+            foreach ($req in @($ClangExe, $LldExe, $LlvmDll)) {
+              if (-not (Test-Path -LiteralPath $req)) { throw "Missing LLVM binary: $req" }
+            }
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $LlvmBin
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_CC=$ClangExe"
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_LLVM_DLL=$LlvmDll"
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_LIBLLVM=$LlvmDll"
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_WIN_DIRECT_LLD=1"
+            & $ClangExe --version
+
+            # Download official HarfBuzz win64 binary bundle for hb-shape.exe verification
+            $Headers = @{
+              "Authorization" = "Bearer $($env:GH_TOKEN)"
+              "User-Agent"    = "bglyph-ci"
+            }
+            $HbUrl = $null
+            try {
+              $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/harfbuzz/harfbuzz/releases?per_page=10" -Headers $Headers
+              foreach ($Rel in $Releases) {
+                foreach ($Asset in $Rel.assets) {
+                  if ($Asset.name -match "^harfbuzz-win64-.*\.zip$") {
+                    $HbUrl = $Asset.browser_download_url
+                    break
+                  }
+                }
+                if ($HbUrl) { break }
+              }
+            } catch {
+              Write-Warning "GitHub API lookup fell back to pinned HarfBuzz release: $_"
+            }
+            if (-not $HbUrl) {
+              $HbUrl = "https://github.com/harfbuzz/harfbuzz/releases/download/11.0.0/harfbuzz-win64-11.0.0.zip"
+            }
+            Write-Host "Downloading HarfBuzz win64 from $HbUrl"
+            $HbZip = Join-Path $env:RUNNER_TEMP "harfbuzz-win64.zip"
+            $HbDir = Join-Path $env:RUNNER_TEMP "harfbuzz-win64"
+            Invoke-WebRequest -Uri $HbUrl -OutFile $HbZip
+            Expand-Archive -LiteralPath $HbZip -DestinationPath $HbDir -Force
+            $HbExe = Get-ChildItem -Path $HbDir -Recurse -Filter "hb-shape.exe" | Select-Object -First 1
+            if (-not $HbExe) {
+              throw "hb-shape.exe not found inside extracted HarfBuzz archive"
+            }
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $HbExe.DirectoryName
+            & $HbExe.FullName --version
           } catch {
-            Write-Warning "GitHub API lookup fell back to pinned HarfBuzz release: $_"
+            $Msg = ($_.Exception.Message) -replace "\r?\n", "%0A"
+            Write-Host "::error title=Windows Toolchain Setup Failed::$Msg"
+            throw
           }
-          if (-not $HbUrl) {
-            $HbUrl = "https://github.com/harfbuzz/harfbuzz/releases/download/11.0.0/harfbuzz-win64-11.0.0.zip"
-          }
-          Write-Host "Downloading HarfBuzz win64 from $HbUrl"
-          $HbZip = Join-Path $env:RUNNER_TEMP "harfbuzz-win64.zip"
-          $HbDir = Join-Path $env:RUNNER_TEMP "harfbuzz-win64"
-          Invoke-WebRequest -Uri $HbUrl -OutFile $HbZip
-          Expand-Archive -LiteralPath $HbZip -DestinationPath $HbDir -Force
-          $HbExe = Get-ChildItem -Path $HbDir -Recurse -Filter "hb-shape.exe" | Select-Object -First 1
-          if (-not $HbExe) {
-            throw "hb-shape.exe not found inside extracted HarfBuzz archive"
-          }
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value $HbExe.DirectoryName
-          & $HbExe.FullName --version
 
       - name: Cache Blood package store
         uses: actions/cache@v4
