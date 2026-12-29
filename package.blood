@@ -16,10 +16,13 @@ Package {
     ffi: Ffi {
         symbols: [
             "bglyph_has_coretext"
+            "bglyph_native_renderer_kind"
             "bglyph_ct_shape"
-            "bglyph_ct_render_rgba"
+            "bglyph_render_prepare_rgba"
+            "bglyph_render_read_rgba"
             "bglyph_qr_decode_rgba"
             "bglyph_detect_os_locale"
+            "blood_ui_post_event"
         ]
         common: Link {
             c_sources: [
@@ -42,7 +45,16 @@ Package {
             ]
         }
         linux: Link {
-            libs: ["m"]
+            c_flags: [
+                "-I/usr/include/freetype2"
+                "-I/usr/include/harfbuzz"
+                "-I/usr/local/include"
+            ]
+            libs: [
+                "m"
+                "optional=harfbuzz"
+                "optional=freetype"
+            ]
         }
     }
 }

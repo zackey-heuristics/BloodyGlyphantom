@@ -174,6 +174,7 @@ priv fn parse_csv_list(raw: str) -> Vec<str> {
 /// Runs the CLI command given full `argv` (`std.os.args()`, which excludes `argv[0]` program name in Blood).
 pub fn run_cli(args: [str]) -> u8 needs {
     std.sys.Host,
+    std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
     ui.desktop.Host,
@@ -366,13 +367,22 @@ priv fn cmd_init(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
 
 priv fn cmd_gui(sub: [str], explicit_lang: Option<bglyph.i18n.Lang>) -> u8 needs {
     std.sys.Host,
+    std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
     ui.desktop.Host,
     ui.desktop.DesktopSys,
 } {
-    let proj_opt: Option<str> = if sub.len() > 0 { .Some(sub[0].clone()) } else { .None }
-    bglyph.gui.run_desktop_gui(proj_opt, explicit_lang)
+    let proj_opt: Option<str> = .None
+    let smoke_first_frame = (std.sys.Env.var("BGLYPH_GUI_SMOKE") == .Some("1"))
+    for arg in sub {
+        if arg == "--smoke-first-frame" {
+            smoke_first_frame = true
+        } else if proj_opt.is_none() {
+            proj_opt = .Some(arg.clone())
+        }
+    }
+    bglyph.gui.run_desktop_gui_opts(proj_opt, explicit_lang, smoke_first_frame)
 }
 
 priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -683,7 +693,9 @@ priv fn cmd_diff(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
 }
 
 priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Stdio,
     bglyph.platform.PlatformSys,
 } {
@@ -764,8 +776,8 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
     if out_png.is_empty() {
         return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--out", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out"])))
     }
-    if !bglyph.platform.has_coretext() {
-        return fail_cli(json_mode, "preview", EXIT_DEPENDENCY_MISSING, "", single_error("RENDERER_UNAVAILABLE", "coretext", "Core Text rasterizer is unavailable on this host."))
+    if !bglyph.verify_font.has_any_renderer() {
+        return fail_cli(json_mode, "preview", EXIT_DEPENDENCY_MISSING, "", single_error("RENDERER_UNAVAILABLE", "renderer", "No font shaper/rasterizer is available on this host (install HarfBuzz hb-shape)."))
     }
 
     let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
@@ -799,7 +811,7 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         proj
     }
 
-    let compiled = match bglyph.compiler.compile_project_fonts(dir, effective_proj, lang) {
+    let compiled = match bglyph.compiler.compile_project_ttf(dir, effective_proj, lang) {
         .Ok(c) => c,
         .Err(diags) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, diags),
     }
@@ -807,18 +819,19 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
     let bg_rgb: u32 = if dark_bg { 0x181A1F } else { 0xFFFFFF }
     let fg_rgb: u32 = if dark_bg { 0xF4F6FA } else { 0x000000 }
 
-    let bmp = bglyph.platform.render_coretext_rgba(
+    let bmp = match bglyph.verify_font.render_font_any_rgba(
         compiled.ttf_bytes,
         sample_text.clone(),
         size_px,
         liga_on,
         bg_rgb,
         fg_rgb,
-    ) catch {
-        err => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("RENDER_FAILED", "--text", "Core Text rendering failed: $err")),
+    ) {
+        .Ok(b) => b,
+        .Err(err) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("RENDER_FAILED", "--text", "Font rendering failed: $err")),
     }
 
-    let shaped_gids = (try bglyph.platform.shape_coretext_gids(compiled.ttf_bytes, sample_text, liga_on)).ok() ?? []
+    let shaped_gids = bglyph.verify_font.shape_font_any_gids(compiled.ttf_bytes, sample_text, liga_on).ok() ?? []
     let img_obj = image.Image { w: bmp.width, h: bmp.height, pixels: bmp.rgba }
     let .Some(png_bytes) = (try image.png_encode(img_obj)).ok() else {
         return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("PNG_ENCODE_FAILED", "--out", "PNG encoding failed"))
@@ -995,12 +1008,31 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
     }
 
-    let compiled = match bglyph.compiler.compile_project_fonts(dir.clone(), proj, lang) {
-        .Ok(c) => c,
-        .Err(diags) => {
-            let code = if bglyph.model.has_errors(diags) { EXIT_INPUT_ERROR } else { EXIT_BUILD_FAILED }
-            return fail_cli(json_mode, "build", code, rev, diags)
-        },
+    let (ttf_only, woff2_bytes): (bglyph.compiler.CompiledTtf, Vec<u8>) = if want_woff2 {
+        match bglyph.compiler.compile_project_fonts(dir.clone(), proj, lang) {
+            .Ok(cf) => (
+                bglyph.compiler.CompiledTtf {
+                    ttf_bytes: cf.ttf_bytes,
+                    base_metadata: cf.base_metadata,
+                    diagnostics: cf.diagnostics,
+                    appended_glyph_count: cf.appended_glyph_count,
+                    active_rule_count: cf.active_rule_count,
+                },
+                cf.woff2_bytes,
+            ),
+            .Err(diags) => {
+                let code = if bglyph.model.has_errors(diags) { EXIT_INPUT_ERROR } else { EXIT_BUILD_FAILED }
+                return fail_cli(json_mode, "build", code, rev, diags)
+            },
+        }
+    } else {
+        match bglyph.compiler.compile_project_ttf(dir.clone(), proj, lang) {
+            .Ok(c) => (c, []),
+            .Err(diags) => {
+                let code = if bglyph.model.has_errors(diags) { EXIT_INPUT_ERROR } else { EXIT_BUILD_FAILED }
+                return fail_cli(json_mode, "build", code, rev, diags)
+            },
+        }
     }
 
     if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
@@ -1012,20 +1044,20 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
 
     if want_ttf {
         let p = std.path.join(out_dir.clone(), "$stem.ttf")
-        if (try std.sys.Fs.write_atomic(p.clone(), compiled.ttf_bytes)).is_err() {
+        if (try std.sys.Fs.write_atomic(p.clone(), ttf_only.ttf_bytes)).is_err() {
             return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
         }
         artifacts.push(p)
     }
     if want_woff2 {
         let p = std.path.join(out_dir.clone(), "$stem.woff2")
-        if (try std.sys.Fs.write_atomic(p.clone(), compiled.woff2_bytes)).is_err() {
+        if (try std.sys.Fs.write_atomic(p.clone(), woff2_bytes)).is_err() {
             return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
         }
         artifacts.push(p)
     }
 
-    let lic_files = bglyph.compiler.collect_distribution_license_files(dir, proj, compiled.base_metadata)
+    let lic_files = bglyph.compiler.collect_distribution_license_files(dir, proj, ttf_only.base_metadata)
     for lf in lic_files {
         let lp = std.path.join(out_dir.clone(), lf.filename)
         if (try std.sys.Fs.write_atomic(lp.clone(), lf.contents)).is_ok() {
@@ -1033,10 +1065,10 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         }
     }
 
-    let base_lic_summary = if compiled.base_metadata.license_description.is_empty() {
+    let base_lic_summary = if ttf_only.base_metadata.license_description.is_empty() {
         bglyph.i18n.tr(lang, "cli.license.unknown")
     } else {
-        compiled.base_metadata.license_description.clone()
+        ttf_only.base_metadata.license_description.clone()
     }
     let lic_banner = bglyph.i18n.fmt(lang, "cli.license.notice", [base_lic_summary.clone()])
 
@@ -1044,22 +1076,22 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
             dw.field_str("family", proj.font.family)
-            dw.field_u64("activeRules", compiled.active_rule_count)
-            dw.field_u64("appendedGlyphs", compiled.appended_glyph_count)
-            dw.field_u64("ttfBytes", compiled.ttf_bytes.len())
-            dw.field_u64("woff2Bytes", compiled.woff2_bytes.len())
-            dw.field_str("baseFontCopyright", compiled.base_metadata.copyright)
+            dw.field_u64("activeRules", ttf_only.active_rule_count)
+            dw.field_u64("appendedGlyphs", ttf_only.appended_glyph_count)
+            dw.field_u64("ttfBytes", if want_ttf { ttf_only.ttf_bytes.len() } else { 0u64 })
+            dw.field_u64("woff2Bytes", woff2_bytes.len())
+            dw.field_str("baseFontCopyright", ttf_only.base_metadata.copyright)
             dw.field_str("baseFontLicense", base_lic_summary)
             dw.field_str("licenseNotice", lic_banner)
         }
-        emit_json_envelope(true, "build", EXIT_OK, rev, compiled.diagnostics, artifacts, .Some(dw.finish()))
+        emit_json_envelope(true, "build", EXIT_OK, rev, ttf_only.diagnostics, artifacts, .Some(dw.finish()))
     } else {
-        write_stdout("Built '${proj.font.family}' (${compiled.active_rule_count} active rules, +${compiled.appended_glyph_count} glyphs) -> '$out_dir':\n")
+        write_stdout("Built '${proj.font.family}' (${ttf_only.active_rule_count} active rules, +${ttf_only.appended_glyph_count} glyphs) -> '$out_dir':\n")
         for a in artifacts {
             write_stdout("  - $a\n")
         }
         write_stdout("\n$lic_banner\n")
-        print_human_diagnostics(compiled.diagnostics, false)
+        print_human_diagnostics(ttf_only.diagnostics, false)
     }
     EXIT_OK
 }
@@ -1100,9 +1132,13 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
     if json_mode {
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
+            dw.field_str("rendererBackend", rep.renderer_backend)
+            dw.field_bool("inProcessPreview", rep.in_process_preview)
+            dw.field_u64("rulesVerifiedCount", rep.rules_verified_count)
             dw.field_bool("licensePreserved", rep.license_preserved)
             dw.field_bool("ttfWoff2ShapingEqual", rep.ttf_woff2_shaping_equal)
             dw.field_bool("harfbuzzChecked", rep.harfbuzz_checked)
+            dw.field_u64("harfbuzzCheckedCount", rep.harfbuzz_checked_count)
             dw.field_bool("otsChecked", rep.ots_checked)
             dw.key("qrChecks")
             dw.array { mut dw =>

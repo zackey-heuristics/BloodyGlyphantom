@@ -3,6 +3,7 @@
 Thumbs.db
 
 # Blood build outputs and local stores
+/artifacts/
 /bin/
 /build/
 /target/

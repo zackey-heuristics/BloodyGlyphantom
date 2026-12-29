@@ -8,6 +8,14 @@ pub struct ValidationReport {
     pub base_metadata: Option<bglyph.ttf_core.FontLicenseMetadata>
 }
 
+pub struct CompiledTtf {
+    pub ttf_bytes: Vec<u8>
+    pub base_metadata: bglyph.ttf_core.FontLicenseMetadata
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+    pub appended_glyph_count: u64
+    pub active_rule_count: u64
+}
+
 pub struct CompiledFonts {
     pub ttf_bytes: Vec<u8>
     pub woff2_bytes: Vec<u8>
@@ -15,6 +23,71 @@ pub struct CompiledFonts {
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub appended_glyph_count: u64
     pub active_rule_count: u64
+}
+
+pub struct LightBaseSummary {
+    pub base_rel_path: str
+    pub metadata: bglyph.ttf_core.FontLicenseMetadata
+    pub num_glyphs: u16
+    pub upem: u16
+    pub ascent: i16
+    pub descent: i16
+    pub cmap: Map<u32, u16>
+}
+
+priv struct CachedBaseFontEntry {
+    full_path: str
+    digest_hex: str
+    parsed: bglyph.ttf_core.ParsedBaseFont
+}
+
+/// Reusable incremental compilation cache for background workers: avoids re-parsing unchanged
+/// base `.ttf` tables and re-compiling unchanged QR and PNG/JPEG glyph contours across edits,
+/// while invalidating immediately whenever an asset's byte digest changes on disk.
+pub struct CompileCache {
+    priv base_entry: Option<CachedBaseFontEntry>
+    priv qr_cache: Map<str, bglyph.contour.GlyphOutline>
+    priv image_cache: Map<str, bglyph.image_glyph.ImageGlyphResult>
+}
+
+pub fn new_compile_cache() -> CompileCache {
+    CompileCache {
+        base_entry: .None,
+        qr_cache: Map.new(),
+        image_cache: Map.new(),
+    }
+}
+
+pub fn extract_light_base_summary(base_rel_path: str, parsed: view bglyph.ttf_core.ParsedBaseFont) -> LightBaseSummary {
+    LightBaseSummary {
+        base_rel_path: base_rel_path.clone(),
+        metadata: parsed.metadata.clone(),
+        num_glyphs: parsed.num_glyphs,
+        upem: parsed.upem,
+        ascent: parsed.ascent,
+        descent: parsed.descent,
+        cmap: parsed.cmap.clone(),
+    }
+}
+
+pub fn load_light_base_summary(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+) -> (Option<LightBaseSummary>, Option<Vec<u8>>, Vec<bglyph.model.Diagnostic>) needs { std.sys.Fs } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if !bglyph.model.is_safe_relative_path(proj.font.base) {
+        let _ = load_and_diagnose_base_font(project_dir, proj, lang, mut diags)
+        return (.None, .None, diags)
+    }
+    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
+    let raw_opt = (try std.sys.Fs.read(base_full)).ok()
+    if load_and_diagnose_base_font(project_dir, proj, lang, mut diags) is .Some(parsed) {
+        let summary = extract_light_base_summary(proj.font.base, parsed)
+        (.Some(summary), move raw_opt, move diags)
+    } else {
+        (.None, .None, move diags)
+    }
 }
 
 pub struct LicenseArtifact {
@@ -132,15 +205,16 @@ priv fn sample_unconflated_variant(s: str) -> Option<str> {
 }
 
 priv fn gids_key_str(gids: [u16]) -> str {
-    let parts: Vec<str> = Vec.with_capacity(gids.len())
-    for g in gids {
-        parts.push("$g")
+    let b = std.bytes.Bytes.with_capacity(gids.len() * 6)
+    for i in 0..gids.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_u64(gids[i].to_u64())
     }
-    std.text.join(parts, ",")
+    (try b.to_str()).ok() ?? ""
 }
 
-priv fn map_string_gids_checked(
-    base: view bglyph.ttf_core.ParsedBaseFont,
+priv fn map_string_gids_with_cmap(
+    cmap: view Map<u32, u16>,
     text: str,
     rule_id: str,
     field: str,
@@ -152,7 +226,7 @@ priv fn map_string_gids_checked(
     let ok = true
     for ch in text.chars() {
         let u: u32 = ch
-        if base.cmap.lookup(u) is .Some(gid) {
+        if (try cmap.get(u)).ok() is .Some(gid) {
             if gid == 0 {
                 ok = false
             } else {
@@ -174,6 +248,18 @@ priv fn map_string_gids_checked(
         }
     }
     if ok { .Some(gids) } else { .None }
+}
+
+priv fn map_string_gids_checked(
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    text: str,
+    rule_id: str,
+    field: str,
+    is_input: bool,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<Vec<u16>> {
+    map_string_gids_with_cmap(base.cmap, text, rule_id, field, is_input, lang, mut diags)
 }
 
 priv fn load_and_diagnose_base_font(
@@ -720,17 +806,86 @@ priv fn validate_and_plan_rules(
         }
     }
 
-    // Analyze overlapping enabled triggers (prefix overlap & suffix-prefix chain overlap with concrete examples!)
+    // Analyze overlapping enabled triggers in O(N * L) via GID prefix index
+    analyze_overlapping_triggers(active_triggers, lang, mut diags)
+
+    plans
+}
+
+priv fn analyze_overlapping_triggers(
+    active_triggers: view Vec<ActiveTriggerPlan>,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if active_triggers.len() <= 1 { return }
+
+    // Map every GID prefix of every trigger `b_ix` to its owner indices
+    let prefix_buckets: Map<str, Vec<u64>> = Map.new()
+    for b_ix in 0..active_triggers.len() {
+        let .Some(tb) = active_triggers.get_view(b_ix) else { continue }
+        let buf = std.bytes.Bytes.with_capacity(tb.input_gids.len() * 6)
+        for p_end in 0..tb.input_gids.len() {
+            if p_end > 0 { buf.push_byte(',') }
+            buf.push_u64(tb.input_gids[p_end].to_u64())
+            let pkey = std.text.from_utf8_lossy(buf.view_of())
+            if prefix_buckets.remove(pkey.clone()) is .Some(list) {
+                list.push(b_ix)
+                prefix_buckets.insert(pkey, move list)
+            } else {
+                prefix_buckets.insert(pkey, [b_ix])
+            }
+        }
+    }
+
     for a_ix in 0..active_triggers.len() {
-        for b_ix in 0..active_triggers.len() {
-            if a_ix == b_ix { continue }
-            let a = active_triggers.get_view(a_ix)
-            let b = active_triggers.get_view(b_ix)
-            let .Some(ta) = a else { continue }
-            let .Some(tb) = b else { continue }
+        let .Some(ta) = active_triggers.get_view(a_ix) else { continue }
+        let la = ta.input_gids.len()
+        if la == 0 { continue }
+
+        let cand_set: Set<u64> = Set.new()
+        let cands: Vec<u64> = []
+        let best_chain_k: Map<u64, u64> = Map.new()
+
+        // 1. Candidates where ta's full GID sequence is a prefix of tb
+        let full_key = gids_key_str(ta.input_gids)
+        if prefix_buckets.get_view(full_key) is .Some(b_list) {
+            for bi in 0..b_list.len() {
+                let b_ix = b_list[bi]
+                if b_ix != a_ix && cand_set.insert(b_ix) {
+                    cands.push(b_ix)
+                }
+            }
+        }
+
+        // 2. Candidates where a proper suffix of ta (length k in 1..la) is a proper prefix of tb
+        if la >= 2 {
+            for k in 1..la {
+                let suf_slice = ta.input_gids.view_of()[(la - k)..la]
+                let suf_key = gids_key_str(suf_slice)
+                if prefix_buckets.get_view(suf_key) is .Some(b_list) {
+                    for bi in 0..b_list.len() {
+                        let b_ix = b_list[bi]
+                        if b_ix == a_ix { continue }
+                        let .Some(tb) = active_triggers.get_view(b_ix) else { continue }
+                        if tb.input_gids.len() >= 2 && k < tb.input_gids.len() {
+                            if cand_set.insert(b_ix) {
+                                cands.push(b_ix)
+                            }
+                            let prev_k = (try best_chain_k.get(b_ix)).ok() ?? 0u64
+                            if k > prev_k {
+                                best_chain_k.insert(b_ix, k)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cands.sort()
+        for b_ix in cands {
+            let .Some(tb) = active_triggers.get_view(b_ix) else { continue }
             if ta.input_str == tb.input_str { continue }
 
-            // 1. Prefix overlap: ta is strict prefix of tb
             if tb.input_str.starts_with(ta.input_str) {
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Warning,
@@ -745,24 +900,8 @@ priv fn validate_and_plan_rules(
                     ]),
                     suggestion: bglyph.i18n.tr(lang, "diag.overlap.fix"),
                 })
-            } else if ta.input_gids.len() >= 2 && tb.input_gids.len() >= 2 {
-                // 2. Suffix of ta overlaps prefix of tb (find maximal proper overlap k in 1..min(lenA, lenB))
-                let max_k = std.num.min<u64>(ta.input_gids.len() - 1, tb.input_gids.len() - 1)
-                let found_k: u64 = 0
-                for k in 1..=max_k {
-                    let match_ok = true
-                    for pos in 0..k {
-                        if ta.input_gids[ta.input_gids.len() - k + pos] != tb.input_gids[pos] {
-                            match_ok = false
-                            break
-                        }
-                    }
-                    if match_ok {
-                        found_k = k
-                    }
-                }
+            } else if (try best_chain_k.get(b_ix)).ok() is .Some(found_k) {
                 if found_k > 0 {
-                    // Build concrete overlapping example string by appending non-overlapping tail of tb to ta
                     let tail_chars: Vec<u32> = []
                     for ch in tb.input_str.chars() {
                         let u: u32 = ch
@@ -790,8 +929,303 @@ priv fn validate_and_plan_rules(
             }
         }
     }
+}
 
-    plans
+/// Fast zero-disk-I/O structural and cmap validation for immediate UI-thread editing feedback.
+pub fn validate_project_light(
+    proj: view bglyph.model.Project,
+    base_summary: Option<view LightBaseSummary>,
+    lang: bglyph.i18n.Lang,
+) -> Vec<bglyph.model.Diagnostic> {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+
+    if proj.font.family.trim().is_empty() {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "EMPTY_FAMILY_NAME",
+            rule_id: "",
+            field: "font.family",
+            message: bglyph.i18n.tr(lang, "diag.empty_family"),
+            suggestion: bglyph.i18n.tr(lang, "diag.empty_family.fix"),
+        })
+    }
+    if !bglyph.model.is_safe_relative_path(proj.font.base) {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSAFE_ASSET_PATH",
+            rule_id: "",
+            field: "font.base",
+            message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [proj.font.base.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+        })
+    } else if base_summary is .Some(bs) {
+        if !proj.font.family.trim().is_empty() && proj.font.family.trim() == bs.metadata.family.trim() {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Warning,
+                code: "SAME_FAMILY_AS_BASE",
+                rule_id: "",
+                field: "font.family",
+                message: bglyph.i18n.fmt(lang, "diag.same_family_as_base", [proj.font.family.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.same_family_as_base.fix"),
+            })
+        }
+    }
+
+    let seen_ids: Set<str> = Set.new()
+    let seen_triggers: Map<str, str> = Map.new()
+    let seen_gid_keys: Map<str, (str, str)> = Map.new()
+    let active_triggers: Vec<ActiveTriggerPlan> = []
+
+    for i in 0..proj.rules.len() {
+        let .Some(rule) = proj.rules.get_view(i) else { continue }
+        let field_base = "rules[$i]"
+
+        if rule.id.trim().is_empty() {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "EMPTY_RULE_ID",
+                rule_id: "",
+                field: "$field_base.id",
+                message: bglyph.i18n.tr(lang, "diag.empty_rule_id"),
+                suggestion: "",
+            })
+        } else if !seen_ids.insert(rule.id.clone()) {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "DUPLICATE_RULE_ID",
+                rule_id: rule.id.clone(),
+                field: "$field_base.id",
+                message: bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
+            })
+        }
+
+        if !rule.enabled { continue }
+
+        if rule.input.is_empty() {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "EMPTY_TRIGGER",
+                rule_id: rule.id.clone(),
+                field: "$field_base.input",
+                message: bglyph.i18n.fmt(lang, "diag.empty_trigger", [rule.id.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.empty_trigger.fix"),
+            })
+            continue
+        }
+        if rule.input.contains("\n") || rule.input.contains("\r") {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "MULTILINE_TRIGGER",
+                rule_id: rule.id.clone(),
+                field: "$field_base.input",
+                message: bglyph.i18n.fmt(lang, "diag.multiline_trigger", [rule.id.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.multiline_trigger.fix"),
+            })
+            continue
+        }
+        if seen_triggers.get_view(rule.input) is .Some(prev_id) {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "DUPLICATE_TRIGGER",
+                rule_id: rule.id.clone(),
+                field: "$field_base.input",
+                message: bglyph.i18n.fmt(lang, "diag.dup_trigger", [rule.input.clone(), prev_id.to_owned(), rule.id.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.dup_trigger.fix"),
+            })
+        } else {
+            seen_triggers.insert(rule.input.clone(), rule.id.clone())
+        }
+
+        let has_cjk = false
+        let has_han = false
+        let has_hira = false
+        let has_kata = false
+        let has_latin = false
+        let has_space = false
+        let has_combining = false
+        for ch in rule.input.chars() {
+            let u: u32 = ch
+            if is_cjk_char(u) { has_cjk = true }
+            if is_han_char(u) { has_han = true }
+            if is_hiragana_char(u) { has_hira = true }
+            if is_katakana_char(u) { has_kata = true }
+            if is_latin_or_ascii_alnum(u) { has_latin = true }
+            if u == 0x20 || u == 0x3000 || u == 0x09 { has_space = true }
+            if is_variation_or_combining(u) { has_combining = true }
+        }
+        if (has_cjk && has_latin) || (has_cjk && has_space) {
+            let alt = suggest_single_script_trigger(rule.input)
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Warning,
+                code: "MIXED_SCRIPT_RUN_WARNING",
+                rule_id: rule.id.clone(),
+                field: "$field_base.input",
+                message: bglyph.i18n.fmt(lang, "diag.mixed_script", [rule.input.clone(), rule.id.clone()]),
+                suggestion: bglyph.i18n.fmt(lang, "diag.mixed_script.fix", [alt]),
+            })
+        } else if (has_han && (has_hira || has_kata)) || (has_hira && has_kata) {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Info,
+                code: "KANJI_KANA_BLINK_RUN_HINT",
+                rule_id: rule.id.clone(),
+                field: "$field_base.input",
+                message: bglyph.i18n.fmt(lang, "diag.kanji_kana_run", [rule.input.clone(), rule.id.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.kanji_kana_run.fix"),
+            })
+        }
+        if has_combining {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Warning,
+                code: "COMBINING_OR_VARIATION_INPUT",
+                rule_id: rule.id.clone(),
+                field: "$field_base.input",
+                message: bglyph.i18n.fmt(lang, "diag.norm_combining", [rule.input.clone(), rule.id.clone()]),
+                suggestion: "",
+            })
+        }
+        if sample_unconflated_variant(rule.input) is .Some(variant_ex) {
+            if !seen_triggers.contains(variant_ex) {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Info,
+                    code: "NORMALIZATION_VARIANT_HINT",
+                    rule_id: rule.id.clone(),
+                    field: "$field_base.input",
+                    message: bglyph.i18n.fmt(lang, "diag.norm_variant", [rule.input.clone(), rule.id.clone(), variant_ex.clone()]),
+                    suggestion: bglyph.i18n.fmt(lang, "diag.norm_variant.fix", [variant_ex]),
+                })
+            }
+        }
+
+        if base_summary is .Some(bs) {
+            if map_string_gids_with_cmap(bs.cmap, rule.input, rule.id, "$field_base.input", true, lang, mut diags) is .Some(igids) {
+                if igids.len() > MAX_TRIGGER_GLYPHS {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "TRIGGER_TOO_LONG",
+                        rule_id: rule.id.clone(),
+                        field: "$field_base.input",
+                        message: bglyph.i18n.fmt(lang, "diag.trigger_too_long", [rule.id.clone(), "${igids.len()}", "$MAX_TRIGGER_GLYPHS"]),
+                        suggestion: bglyph.i18n.fmt(lang, "diag.trigger_too_long.fix", ["$MAX_TRIGGER_GLYPHS"]),
+                    })
+                } else {
+                    let gkey = gids_key_str(igids)
+                    if seen_gid_keys.get_view(gkey) is .Some(prev_pair) {
+                        if prev_pair.1 != rule.input {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "GID_SEQUENCE_COLLISION",
+                                rule_id: rule.id.clone(),
+                                field: "$field_base.input",
+                                message: bglyph.i18n.fmt(lang, "diag.gid_collision", [prev_pair.1.clone(), prev_pair.0.clone(), rule.input.clone(), rule.id.clone()]),
+                                suggestion: bglyph.i18n.tr(lang, "diag.dup_trigger.fix"),
+                            })
+                        }
+                    } else {
+                        seen_gid_keys.insert(gkey, (rule.id.clone(), rule.input.clone()))
+                    }
+                    active_triggers.push(ActiveTriggerPlan {
+                        rule_idx: i,
+                        rule_id: rule.id.clone(),
+                        input_str: rule.input.clone(),
+                        input_gids: move igids,
+                    })
+                }
+            }
+        }
+
+        match rule.output {
+            .Text { value, .. } => {
+                if value.is_empty() {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "EMPTY_OUTPUT_VALUE",
+                        rule_id: rule.id.clone(),
+                        field: "$field_base.output.value",
+                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
+                        suggestion: "",
+                    })
+                } else if base_summary is .Some(bs) {
+                    if map_string_gids_with_cmap(bs.cmap, value, rule.id, "$field_base.output.value", false, lang, mut diags) is .Some(ogids) {
+                        if ogids.len() > MAX_EXPANSION_GLYPHS {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "OUTPUT_TEXT_TOO_LONG",
+                                rule_id: rule.id.clone(),
+                                field: "$field_base.output.value",
+                                message: bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${ogids.len()}", "$MAX_EXPANSION_GLYPHS"]),
+                                suggestion: bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
+                            })
+                        }
+                    }
+                }
+            },
+            .Url { value, .. } => {
+                if value.is_empty() {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "EMPTY_OUTPUT_VALUE",
+                        rule_id: rule.id.clone(),
+                        field: "$field_base.output.value",
+                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
+                        suggestion: "",
+                    })
+                } else {
+                    if !value.starts_with("https://") && !value.starts_with("http://") {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Warning,
+                            code: "URL_SCHEME_WARNING",
+                            rule_id: rule.id.clone(),
+                            field: "$field_base.output.value",
+                            message: bglyph.i18n.fmt(lang, "diag.url_scheme", [value.clone(), rule.id.clone()]),
+                            suggestion: "",
+                        })
+                    }
+                    if base_summary is .Some(bs) {
+                        if map_string_gids_with_cmap(bs.cmap, value, rule.id, "$field_base.output.value", false, lang, mut diags) is .Some(ogids) {
+                            if ogids.len() > MAX_EXPANSION_GLYPHS {
+                                diags.push(bglyph.model.Diagnostic {
+                                    severity: .Error,
+                                    code: "OUTPUT_TEXT_TOO_LONG",
+                                    rule_id: rule.id.clone(),
+                                    field: "$field_base.output.value",
+                                    message: bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${ogids.len()}", "$MAX_EXPANSION_GLYPHS"]),
+                                    suggestion: bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
+                                })
+                            }
+                        }
+                    }
+                }
+            },
+            .Image { path, .. } => {
+                if !bglyph.model.is_safe_relative_path(path) {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "UNSAFE_ASSET_PATH",
+                        rule_id: rule.id.clone(),
+                        field: "$field_base.output.path",
+                        message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [path.clone()]),
+                        suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+                    })
+                }
+            },
+            .Qr { value, .. } => {
+                if value.is_empty() {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "EMPTY_OUTPUT_VALUE",
+                        rule_id: rule.id.clone(),
+                        field: "$field_base.output.value",
+                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
+                        suggestion: "",
+                    })
+                }
+            },
+        }
+    }
+
+    analyze_overlapping_triggers(active_triggers, lang, mut diags)
+    diags
 }
 
 pub fn validate_project(
@@ -847,21 +1281,12 @@ pub fn verify_type4_longest_first_order(lookup_blob: [u8]) -> bool {
     true
 }
 
-/// Compiles `proj` into both desktop `.ttf` and web `.woff2` font binaries via the single shared core.
-pub fn compile_project_fonts(
-    project_dir: str,
-    proj: view bglyph.model.Project,
+priv fn assemble_ttf_from_plans(
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    family: str,
+    plans: [CompiledRulePlan],
     lang: bglyph.i18n.Lang,
-) -> Result<CompiledFonts, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
-    let diags: Vec<bglyph.model.Diagnostic> = []
-    let .Some(base) = load_and_diagnose_base_font(project_dir, proj, lang, mut diags) else {
-        return .Err(diags)
-    }
-    let plans = validate_and_plan_rules(project_dir, proj, .Some(base), lang, mut diags)
-    if bglyph.model.has_errors(diags) {
-        return .Err(diags)
-    }
-
+) -> Result<Vec<u8>, bglyph.model.Diagnostic> {
     let appended: Vec<bglyph.contour.GlyphOutline> = Vec.with_capacity(plans.len())
     let multi_ligs: Vec<bglyph.ttf_minimal.LigRule> = []
     let single_triggers: Vec<(u16, u16)> = []
@@ -891,28 +1316,20 @@ pub fn compile_project_fonts(
         }
     }
 
-    // Build lookups in strict single-pass non-refiring order:
-    // 1. Multi-glyph Type 4 ligatures -> intermediate/output GID (>= base.num_glyphs)
-    // 2. Single-glyph Type 1 triggers -> intermediate/output GID (>= base.num_glyphs)
-    // 3. Single-glyph Type 1 expansions (intermediate GID -> 1 base GID)
-    // 4. Multi-glyph Type 2 expansions (intermediate GID -> >=2 base GIDs)
     let lookups: Vec<Vec<u8>> = []
     if !multi_ligs.is_empty() {
         let l4 = bglyph.ttf_minimal.build_lookup_type4(multi_ligs) catch {
-            _ => {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "GSUB_BUILD_ERROR",
-                    rule_id: "",
-                    field: "rules",
-                    message: "GSUB LookupType 4 subtable exceeded 64 KiB offset limit.",
-                    suggestion: "Reduce the number of rules in a single font.",
-                })
-                return .Err(diags)
-            },
+            _ => return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "GSUB_BUILD_ERROR",
+                rule_id: "",
+                field: "rules",
+                message: "GSUB LookupType 4 subtable exceeded 64 KiB offset limit.",
+                suggestion: "Reduce the number of rules in a single font.",
+            }),
         }
         if !verify_type4_longest_first_order(l4) {
-            diags.push(bglyph.model.Diagnostic {
+            return .Err(bglyph.model.Diagnostic {
                 severity: .Error,
                 code: "GSUB_ORDER_INVARIANT_FAILED",
                 rule_id: "",
@@ -920,79 +1337,449 @@ pub fn compile_project_fonts(
                 message: "Internal GSUB Type 4 candidate ordering invariant failed.",
                 suggestion: "",
             })
-            return .Err(diags)
         }
         lookups.push(move l4)
     }
     if !single_triggers.is_empty() {
         let l1 = bglyph.ttf_minimal.build_lookup_type1(single_triggers) catch {
-            _ => {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "GSUB_BUILD_ERROR",
-                    rule_id: "",
-                    field: "rules",
-                    message: "GSUB LookupType 1 trigger subtable exceeded 64 KiB.",
-                    suggestion: "",
-                })
-                return .Err(diags)
-            },
+            _ => return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "GSUB_BUILD_ERROR",
+                rule_id: "",
+                field: "rules",
+                message: "GSUB LookupType 1 trigger subtable exceeded 64 KiB.",
+                suggestion: "",
+            }),
         }
         lookups.push(move l1)
     }
     if !single_expansions.is_empty() {
         let l1_exp = bglyph.ttf_minimal.build_lookup_type1(single_expansions) catch {
-            _ => {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "GSUB_BUILD_ERROR",
-                    rule_id: "",
-                    field: "rules",
-                    message: "GSUB LookupType 1 expansion subtable exceeded 64 KiB.",
-                    suggestion: "",
-                })
-                return .Err(diags)
-            },
+            _ => return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "GSUB_BUILD_ERROR",
+                rule_id: "",
+                field: "rules",
+                message: "GSUB LookupType 1 expansion subtable exceeded 64 KiB.",
+                suggestion: "",
+            }),
         }
         lookups.push(move l1_exp)
     }
     if !multi_expansions.is_empty() {
         let l2 = bglyph.ttf_minimal.build_lookup_type2(multi_expansions) catch {
-            _ => {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "GSUB_BUILD_ERROR",
-                    rule_id: "",
-                    field: "rules",
-                    message: "GSUB LookupType 2 expansion subtable exceeded 64 KiB.",
-                    suggestion: "",
-                })
-                return .Err(diags)
-            },
+            _ => return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "GSUB_BUILD_ERROR",
+                rule_id: "",
+                field: "rules",
+                message: "GSUB LookupType 2 expansion subtable exceeded 64 KiB.",
+                suggestion: "",
+            }),
         }
         lookups.push(move l2)
     }
 
     let ttf_bytes = bglyph.ttf_core.build_derived_ttf(
         base,
-        proj.font.family,
+        family,
         appended,
         lookups,
     ) catch {
-        err => {
+        err => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "GSUB_INCOMPATIBLE",
+            rule_id: "",
+            field: "font.base",
+            message: "Failed to merge rules into base font cleanly: $err",
+            suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+        }),
+    }
+    .Ok(ttf_bytes)
+}
+
+/// Compiles `proj` into a static `.ttf` WITHOUT running WOFF2 Brotli compression.
+/// Used by `bglyph preview`, `bglyph build --format ttf`, and live GUI preview.
+pub fn compile_project_ttf(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let .Some(base) = load_and_diagnose_base_font(project_dir, proj, lang, mut diags) else {
+        return .Err(diags)
+    }
+    let plans = validate_and_plan_rules(project_dir, proj, .Some(base), lang, mut diags)
+    if bglyph.model.has_errors(diags) {
+        return .Err(diags)
+    }
+    let active_cnt = plans.len()
+    let ttf_bytes = match assemble_ttf_from_plans(base, proj.font.family, plans, lang) {
+        .Ok(b) => b,
+        .Err(d) => {
+            diags.push(d)
+            return .Err(diags)
+        },
+    }
+    .Ok(CompiledTtf {
+        ttf_bytes: move ttf_bytes,
+        base_metadata: base.metadata,
+        diagnostics: move diags,
+        appended_glyph_count: active_cnt,
+        active_rule_count: active_cnt,
+    })
+}
+
+/// Incremental cached `.ttf` compiler for interactive GUI worker threads:
+/// reuses parsed base font tables when the base font's byte digest is unchanged, and reuses
+/// compiled QR and image contours keyed by exact content digest + parameters.
+pub fn compile_project_ttf_cached(
+    mut cache: CompileCache,
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if proj.font.family.trim().is_empty() {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "EMPTY_FAMILY_NAME",
+            rule_id: "",
+            field: "font.family",
+            message: bglyph.i18n.tr(lang, "diag.empty_family"),
+            suggestion: bglyph.i18n.tr(lang, "diag.empty_family.fix"),
+        })
+    }
+    if !bglyph.model.is_safe_relative_path(proj.font.base) {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSAFE_ASSET_PATH",
+            rule_id: "",
+            field: "font.base",
+            message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [proj.font.base.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+        })
+        return .Err(diags)
+    }
+
+    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
+    let exists = (try std.sys.Fs.exists(base_full)).ok() ?? false
+    if !exists {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "BASE_FONT_NOT_FOUND",
+            rule_id: "",
+            field: "font.base",
+            message: bglyph.i18n.fmt(lang, "diag.base_not_found", [proj.font.base.clone()]),
+            suggestion: bglyph.i18n.fmt(lang, "diag.base_not_found.fix", [proj.font.base.clone()]),
+        })
+        return .Err(diags)
+    }
+    let .Some(base_raw) = (try std.sys.Fs.read(base_full)).ok() else {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "BASE_FONT_IO_ERROR",
+            rule_id: "",
+            field: "font.base",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [proj.font.base.clone(), "read failed"]),
+            suggestion: "",
+        })
+        return .Err(diags)
+    }
+    let base_hash = std.enc.hex_str(std.hash.blake3(base_raw)[0..16])
+    let cache_hit = if cache.base_entry is .Some(ent) {
+        ent.full_path == base_full && ent.digest_hex == base_hash
+    } else {
+        false
+    }
+    if !cache_hit {
+        cache.base_entry = .None
+        let _ = load_and_diagnose_base_font(project_dir, proj, lang, mut diags)
+        if bglyph.model.has_errors(diags) {
+            return .Err(diags)
+        }
+        let parsed = bglyph.ttf_core.parse_base_ttf(base_raw) catch {
+            err => {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "CORRUPT_BASE_FONT",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_corrupt", [proj.font.base.clone(), "$err"]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                })
+                return .Err(diags)
+            },
+        }
+        cache.base_entry = .Some(CachedBaseFontEntry {
+            full_path: base_full,
+            digest_hex: base_hash,
+            parsed: move parsed,
+        })
+    } else if cache.base_entry is .Some(ent) {
+        if !proj.font.family.trim().is_empty() && proj.font.family.trim() == ent.parsed.metadata.family.trim() {
             diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "GSUB_INCOMPATIBLE",
+                severity: .Warning,
+                code: "SAME_FAMILY_AS_BASE",
                 rule_id: "",
-                field: "font.base",
-                message: "Failed to merge rules into base font cleanly: $err",
-                suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                field: "font.family",
+                message: bglyph.i18n.fmt(lang, "diag.same_family_as_base", [proj.font.family.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.same_family_as_base.fix"),
             })
+        }
+    }
+
+    let .Some(base_ent) = cache.base_entry else {
+        return .Err(diags)
+    }
+
+    // Plan rules using cached QR & content-hashed image contours
+    let light_summary = extract_light_base_summary(proj.font.base, base_ent.parsed)
+    let structural_diags = validate_project_light(proj, .Some(light_summary), lang)
+    for sd in move structural_diags {
+        // Avoid duplicating EMPTY_FAMILY_NAME / SAME_FAMILY_AS_BASE already checked above
+        if sd.code != "EMPTY_FAMILY_NAME" && sd.code != "SAME_FAMILY_AS_BASE" {
+            diags.push(move sd)
+        }
+    }
+
+    let plans: Vec<CompiledRulePlan> = []
+    let next_gid: u32 = base_ent.parsed.num_glyphs.to_u32()
+    let upem = base_ent.parsed.upem
+    let ascent = base_ent.parsed.ascent
+    let descent = base_ent.parsed.descent
+
+    let tmp_diags: Vec<bglyph.model.Diagnostic> = []
+    for i in 0..proj.rules.len() {
+        let .Some(rule) = proj.rules.get_view(i) else { continue }
+        if !rule.enabled || rule.input.is_empty() || rule.input.contains("\n") || rule.input.contains("\r") {
+            continue
+        }
+        let field_base = "rules[$i]"
+        let input_gids_opt = map_string_gids_checked(base_ent.parsed, rule.input, rule.id, "$field_base.input", true, lang, mut tmp_diags)
+        if input_gids_opt is .Some(ig) {
+            if ig.len() > MAX_TRIGGER_GLYPHS { continue }
+        }
+
+        match rule.output {
+            .Text { value, .. } => {
+                if !value.is_empty() {
+                    if map_string_gids_checked(base_ent.parsed, value, rule.id, "$field_base.output.value", false, lang, mut tmp_diags) is .Some(ogids) {
+                        if ogids.len() <= MAX_EXPANSION_GLYPHS {
+                            if input_gids_opt is .Some(igids) {
+                                if next_gid <= 65535 {
+                                    let mid_gid = next_gid.to_u16()
+                                    next_gid += 1
+                                    plans.push(CompiledRulePlan {
+                                        rule_id: rule.id.clone(),
+                                        input_gids: igids,
+                                        mid_or_final_gid: mid_gid,
+                                        outline: bglyph.contour.empty_outline(upem),
+                                        expansion_gids: .Some(ogids),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .Url { value, .. } => {
+                if !value.is_empty() {
+                    if map_string_gids_checked(base_ent.parsed, value, rule.id, "$field_base.output.value", false, lang, mut tmp_diags) is .Some(ogids) {
+                        if ogids.len() <= MAX_EXPANSION_GLYPHS {
+                            if input_gids_opt is .Some(igids) {
+                                if next_gid <= 65535 {
+                                    let mid_gid = next_gid.to_u16()
+                                    next_gid += 1
+                                    plans.push(CompiledRulePlan {
+                                        rule_id: rule.id.clone(),
+                                        input_gids: igids,
+                                        mid_or_final_gid: mid_gid,
+                                        outline: bglyph.contour.empty_outline(upem),
+                                        expansion_gids: .Some(ogids),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .Image { path, threshold, .. } => {
+                if bglyph.model.is_safe_relative_path(path) {
+                    let img_full = bglyph.model.resolve_asset_path(project_dir, path.clone())
+                    let img_exists = (try std.sys.Fs.exists(img_full)).ok() ?? false
+                    if !img_exists {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "IMAGE_ASSET_NOT_FOUND",
+                            rule_id: rule.id.clone(),
+                            field: "$field_base.output.path",
+                            message: bglyph.i18n.fmt(lang, "diag.image_missing", [path.clone(), rule.id.clone()]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+                        })
+                    } else if (try std.sys.Fs.read(img_full)).ok() is .Some(img_bytes) {
+                        let img_hash = std.enc.hex_str(std.hash.blake3(img_bytes)[0..16])
+                        let ikey = "$img_hash:$threshold:$upem:$ascent:$descent"
+                        let cached_res_opt: Option<bglyph.image_glyph.ImageGlyphResult> = if (try cache.image_cache.get(ikey.clone())).ok() is .Some(hit) {
+                            .Some(hit)
+                        } else {
+                            match try bglyph.image_glyph.compile_image_to_glyph(
+                                img_bytes,
+                                threshold,
+                                bglyph.image_glyph.DEFAULT_MAX_GRID_DIM,
+                                upem,
+                                ascent,
+                                descent,
+                            ) {
+                                .Ok(fresh) => {
+                                    cache.image_cache.insert(ikey, fresh.clone())
+                                    .Some(fresh)
+                                },
+                                .Err(ierr) => {
+                                    match ierr {
+                                        .UnsupportedFormat => diags.push(bglyph.model.Diagnostic {
+                                            severity: .Error,
+                                            code: "UNSUPPORTED_IMAGE_FORMAT",
+                                            rule_id: rule.id.clone(),
+                                            field: "$field_base.output.path",
+                                            message: bglyph.i18n.fmt(lang, "diag.image_format", [path.clone(), rule.id.clone()]),
+                                            suggestion: "",
+                                        }),
+                                        _ => diags.push(bglyph.model.Diagnostic {
+                                            severity: .Error,
+                                            code: "CORRUPT_IMAGE_ASSET",
+                                            rule_id: rule.id.clone(),
+                                            field: "$field_base.output.path",
+                                            message: bglyph.i18n.fmt(lang, "diag.image_corrupt", [path.clone(), rule.id.clone()]),
+                                            suggestion: "",
+                                        }),
+                                    }
+                                    .None
+                                },
+                            }
+                        }
+                        if cached_res_opt is .Some(res) {
+                            if res.empty_after_threshold {
+                                diags.push(bglyph.model.Diagnostic {
+                                    severity: .Warning,
+                                    code: "IMAGE_EMPTY_AFTER_THRESHOLD",
+                                    rule_id: rule.id.clone(),
+                                    field: "$field_base.output.threshold",
+                                    message: bglyph.i18n.fmt(lang, "diag.image_empty", [path.clone(), rule.id.clone(), "$threshold"]),
+                                    suggestion: bglyph.i18n.tr(lang, "diag.image_empty.fix"),
+                                })
+                            }
+                            if res.high_complexity {
+                                let pts = res.outline.point_count()
+                                let cnts = res.outline.contour_count()
+                                diags.push(bglyph.model.Diagnostic {
+                                    severity: .Warning,
+                                    code: "IMAGE_HIGH_COMPLEXITY",
+                                    rule_id: rule.id.clone(),
+                                    field: "$field_base.output.path",
+                                    message: bglyph.i18n.fmt(lang, "diag.image_complex", [path.clone(), rule.id.clone(), "$pts", "$cnts"]),
+                                    suggestion: bglyph.i18n.tr(lang, "diag.image_complex.fix"),
+                                })
+                            }
+                            if input_gids_opt is .Some(igids) {
+                                if next_gid <= 65535 {
+                                    let fgid = next_gid.to_u16()
+                                    next_gid += 1
+                                    plans.push(CompiledRulePlan {
+                                        rule_id: rule.id.clone(),
+                                        input_gids: igids,
+                                        mid_or_final_gid: fgid,
+                                        outline: res.outline,
+                                        expansion_gids: .None,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .Qr { value, ecc, .. } => {
+                if !value.is_empty() {
+                    let qkey = "${ecc.as_str()}:$upem:$ascent:$descent:$value"
+                    let qr_outline_opt: Option<bglyph.contour.GlyphOutline> = if (try cache.qr_cache.get(qkey.clone())).ok() is .Some(qhit) {
+                        .Some(qhit)
+                    } else {
+                        let qpair: Option<(bglyph.qr.QrMatrix, bglyph.contour.GlyphOutline)> =
+                            try bglyph.qr.qr_to_glyph(value, ecc, 4, upem, ascent, descent)
+                        if qpair is .Some(qp) {
+                            cache.qr_cache.insert(qkey, qp.1.clone())
+                            .Some(qp.1)
+                        } else {
+                            .None
+                        }
+                    }
+                    match qr_outline_opt {
+                        .Some(qout) => {
+                            if input_gids_opt is .Some(igids) {
+                                if next_gid <= 65535 {
+                                    let fgid = next_gid.to_u16()
+                                    next_gid += 1
+                                    plans.push(CompiledRulePlan {
+                                        rule_id: rule.id.clone(),
+                                        input_gids: igids,
+                                        mid_or_final_gid: fgid,
+                                        outline: qout,
+                                        expansion_gids: .None,
+                                    })
+                                }
+                            }
+                        },
+                        .None => {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "QR_PAYLOAD_TOO_LARGE",
+                                rule_id: rule.id.clone(),
+                                field: "$field_base.output.value",
+                                message: bglyph.i18n.fmt(lang, "diag.qr_too_large", [rule.id.clone(), "${value.len()}", ecc.as_str()]),
+                                suggestion: bglyph.i18n.tr(lang, "diag.qr_too_large.fix"),
+                            })
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    if bglyph.model.has_errors(diags) {
+        return .Err(diags)
+    }
+
+    let active_cnt = plans.len()
+    let meta_clone = base_ent.parsed.metadata.clone()
+    let ttf_bytes = match assemble_ttf_from_plans(base_ent.parsed, proj.font.family, plans, lang) {
+        .Ok(b) => b,
+        .Err(d) => {
+            diags.push(d)
             return .Err(diags)
         },
     }
 
-    let woff2_bytes = bglyph.woff2.encode_woff2(ttf_bytes) catch {
+    .Ok(CompiledTtf {
+        ttf_bytes: move ttf_bytes,
+        base_metadata: move meta_clone,
+        diagnostics: move diags,
+        appended_glyph_count: active_cnt,
+        active_rule_count: active_cnt,
+    })
+}
+
+/// Compiles `proj` into both desktop `.ttf` and web `.woff2` font binaries via the single shared core.
+pub fn compile_project_fonts(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+) -> Result<CompiledFonts, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let ttf_res = match compile_project_ttf(project_dir, proj, lang) {
+        .Ok(t) => t,
+        .Err(diags) => return .Err(diags),
+    }
+    let diags = ttf_res.diagnostics
+    let woff2_bytes = bglyph.woff2.encode_woff2(ttf_res.ttf_bytes) catch {
         err => {
             diags.push(bglyph.model.Diagnostic {
                 severity: .Error,
@@ -1007,12 +1794,12 @@ pub fn compile_project_fonts(
     }
 
     .Ok(CompiledFonts {
-        ttf_bytes: move ttf_bytes,
+        ttf_bytes: ttf_res.ttf_bytes,
         woff2_bytes: move woff2_bytes,
-        base_metadata: base.metadata,
+        base_metadata: ttf_res.base_metadata,
         diagnostics: move diags,
-        appended_glyph_count: appended.len(),
-        active_rule_count: plans.len(),
+        appended_glyph_count: ttf_res.appended_glyph_count,
+        active_rule_count: ttf_res.active_rule_count,
     })
 }
 

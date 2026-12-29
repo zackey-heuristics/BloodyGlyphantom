@@ -1,12 +1,12 @@
 # BloodyGlyphantom (`bglyph`)
 
-[日本語の説明書はこちら (README.ja.md)](./README.ja.md) | [AI Agent Proposal Guide (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [Architecture & Design Log (docs/DESIGN.md)](./docs/DESIGN.md)
+[日本語の説明書はこちら (README.ja.md)](./README.ja.md) | [AI Agent Proposal Guide (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [Architecture & Profiling Log (docs/DESIGN.md)](./docs/DESIGN.md)
 
-**BloodyGlyphantom** (`bglyph`) is a bilingual (English and Japanese) desktop application and CLI written in **[Blood](https://blood-lang.org/)** for collaboratively authoring static OpenType fonts (`.ttf` and `.woff2`) that react to specific literal words or phrases.
+**BloodyGlyphantom** (`bglyph`) is a bilingual (English and Japanese) native desktop application and CLI written in **[Blood](https://blood-lang.org/)** for collaboratively authoring static OpenType fonts (`.ttf` and `.woff2`) that react to specific literal words or phrases.
 
 When a player or reader installs or views a document set in a generated font, normal text renders identically to the base typeface. The moment a registered trigger phrase appears—either typed live or applied to an existing manuscript—the text-shaping engine itself transforms that run into replacement text, a visual URL, a binarized floor-plan or diagram (`glyf` contours compiled from PNG/JPEG), or a scannable QR code.
 
-**Zero runtime dependencies on the player side:** matching and rendering happen entirely inside standard OpenType shaping engines (macOS Core Text, HarfBuzz, Safari/WebKit, Chromium/Blink, Firefox/Gecko). No custom app, JavaScript replacement script, network connection, LLM inference, external asset, or configuration file is needed or distributed to players.
+**Zero runtime dependencies on the player side:** matching and rendering happen entirely inside standard OpenType shaping engines (macOS Core Text, HarfBuzz, Safari/WebKit, Chromium/Blink, Firefox/Gecko, DirectWrite). No custom app, JavaScript replacement script, network connection, LLM inference, external asset, or configuration file is needed or distributed to players.
 
 ---
 
@@ -28,12 +28,15 @@ When a player or reader installs or views a document set in a generated font, no
 
 ---
 
-## Supported Environments
+## Supported Environments & Verification Scope
 
-| Platform / Target | Status | Notes |
-|---|---|---|
-| macOS arm64 (Apple Silicon) | **Verified** | Full Blood `0.0.26` build, CLI, native GPU GUI (`pkg/ui`), in-process Core Text shaping & rasterization, `quirc` QR decoding, HarfBuzz `hb-shape`, Safari/WebKit (`WKWebView` with `allowsContentJavaScript = false`) & Chromium (`ArchiveSeven.woff2` passing Chromium OTS on zero-JS HTML/CSS page + `quirc` QR decode) verified. |
-| Linux (`x86_64` / `aarch64`) | Source-portable design (Unverified in this environment) | Core font compiler, WOFF2 codec, QR encoder/`quirc` decoder, and model/CLI isolate macOS Core Text behind `#ifdef __APPLE__` and use `hb-shape` when Core Text is absent. Not marked verified until executed on a Linux host. |
+Continuous integration (`.github/workflows/ci.yml`) builds and verifies `bglyph` natively across all three desktop operating systems on pinned **Blood `0.0.26`**:
+
+| Platform / Target | CI Runner | Verified Scope | Notes |
+|---|---|---|---|
+| **macOS ARM64** (Apple Silicon) | `macos-15` | `blood check/lint/test`, CLI E2E, GUI state & async worker coalescing tests, native Cocoa/Metal `.app` + CLI build, in-process **Core Text** shaping & rasterization, `hb-shape`, `quirc` QR decoding (`64..512 px`), Safari/WebKit & Chromium WOFF2+CSS verification. | Full local + CI verification, including onscreen GPU first-frame launch (`--smoke-first-frame`) and `BloodyGlyphantom.app`. |
+| **Linux x86_64** | `ubuntu-24.04` | `blood check/lint/test`, CLI E2E, GUI state & async worker tests, native Wayland/X11 + `wgpu-native` v29 binary link, in-process **FreeType + HarfBuzz** shaping & rasterization, `hb-shape` CLI check, `quirc` QR decoding (`64..512 px`). | Live human Japanese OS IME candidate-window composition is not exercised in headless CI. |
+| **Windows x64** | `windows-2025` | `blood check/lint/test`, CLI E2E (including UTF-8 paths with spaces and Japanese characters), GUI state & async worker tests, native Win32/D3D12/DirectWrite `bglyph.exe` link (zero external DLLs), external **`hb-shape.exe`** + pure-Blood TrueType `glyf` outline rasterizer, `quirc` QR decoding (`64..512 px`). | Blood `0.0.26` Windows target is experimental; font preview rasterization uses `hb-shape.exe` on `PATH` + pure-Blood `glyf` scanline rasterization (`inProcessPreview: false`). |
 
 ### Supported Font Formats (v1)
 
@@ -43,30 +46,100 @@ When a player or reader installs or views a document set in a generated font, no
 
 ---
 
-## Prerequisites & Build Instructions
+## GitHub Actions CI & Prebuilt Artifacts
+
+### Triggering GitHub Actions
+
+The workflow at [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs automatically on:
+- Every `push` to `main`
+- Every `pull_request` targeting `main`
+- Manual **`workflow_dispatch`** from the repository's **Actions → CI → Run workflow** button on GitHub
+
+Each OS job downloads the official Blood `0.0.26` release archive, verifies its SHA-256 checksum, runs `blood check`, `blood lint`, `blood test`, builds the native binary, runs isolated CLI & JSON contract verification (including proposal revision conflicts and `quirc` QR decoding of `第七倉庫`), extracts the packaged artifact outside the repository to re-verify standalone execution, and uploads OS/CPU-specific release archives:
+
+- `bglyph-macos-arm64` → contains `bglyph-macos-arm64.tar.gz` (`bglyph` CLI + `BloodyGlyphantom.app` + sample assets + licenses)
+- `bglyph-linux-x86_64` → contains `bglyph-linux-x86_64.tar.gz` (`bglyph` CLI/GUI + `lib/libwgpu_native.so` + sample assets + licenses)
+- `bglyph-windows-x86_64` → contains `bglyph-windows-x86_64.zip` (`bglyph.exe` + sample assets + licenses)
+
+### Downloading, Extracting, and Running CI Artifacts
+
+Note: GitHub's artifact download UI wraps uploaded files in an outer `.zip` container. Unpack the outer `.zip` first, then extract the inner archive on macOS/Linux so executable permissions (`+x`) are preserved:
+
+#### macOS ARM64
+```sh
+unzip bglyph-macos-arm64.zip
+tar -xzf bglyph-macos-arm64.tar.gz
+cd bglyph-macos-arm64
+
+# If macOS Gatekeeper quarantined the downloaded archive:
+xattr -dr com.apple.quarantine ./bglyph ./BloodyGlyphantom.app 2>/dev/null || true
+
+./bglyph --version
+./bglyph init ./my-archive
+./bglyph build ./my-archive/project.json --out ./my-archive/dist
+open ./BloodyGlyphantom.app
+```
+
+#### Linux x86_64
+```sh
+unzip bglyph-linux-x86_64.zip
+tar -xzf bglyph-linux-x86_64.tar.gz
+cd bglyph-linux-x86_64
+
+export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+./bglyph --version
+./bglyph init ./my-archive
+./bglyph build ./my-archive/project.json --out ./my-archive/dist
+./bglyph gui ./my-archive/project.json
+```
+
+#### Windows x64 (PowerShell 7)
+```powershell
+# Note: GitHub's artifact download gives bglyph-windows-x86_64.zip (containing bglyph-windows-x86_64.zip or extracted folder)
+Expand-Archive -Path .\bglyph-windows-x86_64.zip -DestinationPath .\unpacked -Force
+# If nested zip is present inside .\unpacked:
+if (Test-Path .\unpacked\bglyph-windows-x86_64.zip) {
+  Expand-Archive -Path .\unpacked\bglyph-windows-x86_64.zip -DestinationPath .\unpacked -Force
+}
+cd .\unpacked\bglyph-windows-x86_64
+
+.\bglyph.exe --version
+.\bglyph.exe init .\my-archive
+.\bglyph.exe build .\my-archive\project.json --out .\my-archive\dist
+# Optional: place HarfBuzz hb-shape.exe on PATH for 'bglyph.exe verify' / 'preview'
+.\bglyph.exe gui .\my-archive\project.json
+```
+
+---
+
+## Building from Source
 
 1. **Install the pinned Blood toolchain (`v0.0.26`):**
-   ```sh
-   curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
-   export PATH="$HOME/.blood/bin:$PATH"
-   blood --version
-   ```
-   Requires Xcode Command Line Tools (Clang 16+) on macOS.
-2. **Optional verification utilities** (detected automatically by `bglyph doctor`):
-   ```sh
-   brew install harfbuzz
-   ```
-3. **Check, lint, test, and build `bglyph`:**
+   - **macOS / Linux:**
+     ```sh
+     curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+     export PATH="$HOME/.blood/bin:$PATH"
+     blood --version
+     ```
+     - **macOS:** Xcode Command Line Tools 16.3+ (`brew install harfbuzz` optional for extra CLI cross-checks).
+     - **Linux (`ubuntu-24.04`):** Clang 19+, `lld`, `libwayland-dev`, `libxkbcommon-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libfreetype-dev`, `libharfbuzz-dev`, `harfbuzz-bin`, `libfontconfig1-dev`, `libdbus-1-dev`, `libvulkan-dev`, and `wgpu-native` v29 (via `BLOOD_CC` wrapper; see `.github/workflows/ci.yml`).
+   - **Windows x64:** Unpack `blood-0.0.26-windows-x86_64.zip` into `$BLOOD_HOME\toolchains\v0.0.26`, initialize Visual Studio 2022 `vcvars64.bat` (MSVC x64 + Windows SDK) and LLVM Clang 16+ (`clang.exe` / `lld-link.exe`), and place `hb-shape.exe` on `PATH` for shaping verification.
+2. **Check, lint, test, and build `bglyph`:**
    ```sh
    blood check
    blood lint
    blood test
    blood build bglyph.main -o build/bglyph
    ```
-4. **(macOS) Build standalone `BloodyGlyphantom.app` bundle:**
+3. **(macOS) Build standalone `BloodyGlyphantom.app` bundle:**
    ```sh
    ./scripts/bundle_macos_app.sh build
    open build/BloodyGlyphantom.app
+   ```
+4. **Run the UI responsiveness benchmark suite (`5`, `100`, and `1,000` rules):**
+   ```sh
+   blood build bglyph.ui_bench.main -o build/bglyph-ui-bench
+   ./build/bglyph-ui-bench
    ```
 
 ---
@@ -104,14 +177,14 @@ cd archive
 ../build/bglyph --lang ja verify project.json --out dist --json
 ```
 
-### B. Via Desktop GUI (No Terminal Needed After Launch)
+### B. Via Desktop GUI (Instant Non-Blocking Live Preview)
 
 Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`):
 
-1. **Top bar:** Create a **New Sample**, **Open...** an existing `project.json`, **Save** (`Cmd+S`), **Save As...** (`Cmd+Shift+S`), **Undo/Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Validate**, **Export TTF + WOFF2** (`Cmd+E`), or switch UI language between **English** and **日本語** (persisted in user settings outside the project without losing unsaved edits).
-2. **Left pane:** Search rules, add (`Cmd+N`), duplicate, enable/disable, or delete rules, and see warning/error badges at a glance.
+1. **Top bar:** Create a **New Sample**, **Open...** an existing `project.json`, **Save** (`Cmd+S`), **Save As...** (`Cmd+Shift+S`), **Undo/Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Validate**, **Export TTF + WOFF2** (`Cmd+E`, executed asynchronously in the background without blocking ongoing edits), or switch UI language between **English** and **日本語**.
+2. **Left pane:** Search and scroll virtualized rule lists smoothly even at 1,000+ rules, add (`Cmd+N`), duplicate, enable/disable, or delete rules, and see `O(1)` warning/error badges at a glance.
 3. **Center pane:** Edit the literal trigger and rule output (`text`, `url`, `image` with file picker & binarization threshold slider `0..255`, or `qr` with payload & ECC `L`/`M`/`Q`/`H`), inspect & selectively trial-build/apply `*.proposal.json` items, and click any diagnostic card to jump straight to the affected rule.
-4. **Right pane:** Test your font live via Core Text in-process rendering—switch between **Try Phrase** and **Paste Manuscript**, toggle `liga` on/off, adjust pixel size (`18..256 px`), switch light/dark background, or compare side-by-side against the unmodified base font.
+4. **Right pane:** Test your font live via background compilation and real font shaping (zero WOFF2 compression during live preview; single-slot latest-wins coalescing during rapid typing or slider drags). Switch between **Try Phrase** and **Paste Manuscript**, toggle `liga` on/off, adjust pixel size (`18..256 px`), switch light/dark background, or compare side-by-side against the unmodified base font.
 
 ### C. Browser Verification (Pure CSS + Local WOFF2, JavaScript Disabled)
 

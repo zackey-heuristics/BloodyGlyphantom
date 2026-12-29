@@ -547,8 +547,18 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.preview.heading",
-            en: "Live Font Shaping Preview (Core Text)",
-            ja: "実フォント組版プレビュー（Core Text 直接描画）",
+            en: "Live Font Shaping Preview",
+            ja: "実フォント組版プレビュー",
+        },
+        Entry {
+            key: "gui.preview.updating",
+            en: "Updating preview...",
+            ja: "プレビュー更新中...",
+        },
+        Entry {
+            key: "gui.export.running",
+            en: "Exporting TTF + WOFF2 in background...",
+            ja: "バックグラウンドで TTF + WOFF2 を書き出し中...",
         },
         Entry {
             key: "gui.preview.mode_word",

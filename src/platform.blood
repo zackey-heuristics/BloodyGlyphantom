@@ -1,8 +1,10 @@
 namespace bglyph.platform
 
-pub extern service PlatformSys {
+pub shareable extern service PlatformSys {
     fn has_coretext() -> i32 = "bglyph_has_coretext"
+    fn native_renderer_kind() -> i32 = "bglyph_native_renderer_kind"
     fn detect_os_locale(mut out_buf: [u8]) -> i32 = "bglyph_detect_os_locale"
+    fn post_ui_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
     fn ct_shape(
         font: [u8],
         text: [u8],
@@ -10,17 +12,19 @@ pub extern service PlatformSys {
         mut out_gids: [u16],
         mut out_advances: [i32],
     ) -> i32 = "bglyph_ct_shape"
-    fn ct_render_rgba(
+    fn render_prepare_rgba(
         font: [u8],
         text: [u8],
         font_px: i32,
         liga_enabled: i32,
         bg_rgb: u32,
         fg_rgb: u32,
-        mut out_rgba: [u8],
         mut out_w: i32,
         mut out_h: i32,
-    ) -> i32 = "bglyph_ct_render_rgba"
+    ) -> i32 = "bglyph_render_prepare_rgba"
+    fn render_read_rgba(
+        mut out_rgba: [u8],
+    ) -> i32 = "bglyph_render_read_rgba"
     fn qr_decode_rgba(
         rgba: [u8],
         w: i32,
@@ -54,6 +58,20 @@ pub enum PlatformError {
 
 pub fn has_coretext() -> bool needs { PlatformSys } {
     PlatformSys.has_coretext() == 1
+}
+
+/// Returns true when an in-process native shaper + rasterizer is compiled in
+/// (`1` = macOS Core Text, `2` = Linux FreeType + HarfBuzz).
+pub fn has_in_process_renderer() -> bool needs { PlatformSys } {
+    PlatformSys.native_renderer_kind() > 0
+}
+
+pub fn in_process_renderer_name() -> str needs { PlatformSys } {
+    match PlatformSys.native_renderer_kind() {
+        1 => "coretext",
+        2 => "freetype-harfbuzz",
+        _ => "none",
+    }
 }
 
 pub fn detect_os_locale_tag() -> Option<str> needs { PlatformSys } {
@@ -106,6 +124,8 @@ pub fn shape_coretext_gids(font_bytes: [u8], text: str, liga: bool) -> Vec<u16> 
     out
 }
 
+/// Renders UTF-8 text into an exact-sized RGBA8 buffer (`w * h * 4` bytes) without
+/// pre-allocating a 16 MiB zero-filled buffer per call.
 pub fn render_coretext_rgba(
     font_bytes: [u8],
     text: str,
@@ -114,27 +134,20 @@ pub fn render_coretext_rgba(
     bg_rgb: u32,
     fg_rgb: u32,
 ) -> RenderedBitmap needs { PlatformSys } fails { PlatformError } {
-    let px = font_px.to_u64()
-    let est_w = std.num.min<u64>(4096, std.num.max<u64>(px * 4, px * (text.len() + 2)))
-    let est_h = std.num.min<u64>(4096, px * 4 + 128)
-    let cap_bytes = std.num.max<u64>(est_w * est_h * 4, 2048 * 2048 * 4)
-    let buf: Vec<u8> = Vec.filled(cap_bytes, 0)
     let out_w: i32 = 0
     let out_h: i32 = 0
-    let bslice = buf.slice_mut(0, cap_bytes)
-    let rc = PlatformSys.ct_render_rgba(
+    let byte_count = PlatformSys.render_prepare_rgba(
         font_bytes,
         std.bytes.of_str(text),
         font_px.to_i32(),
         if liga { 1 } else { 0 },
         bg_rgb,
         fg_rgb,
-        mut bslice,
         mut out_w,
         mut out_h,
     )
-    if rc < 0 {
-        match rc {
+    if byte_count < 0 {
+        match byte_count {
             -1 => fail PlatformError.InvalidFont,
             -2 => fail PlatformError.InvalidUtf8,
             -3 => fail PlatformError.BufferTooSmall,
@@ -142,12 +155,17 @@ pub fn render_coretext_rgba(
             _ => fail PlatformError.OutOfMemory,
         }
     }
-    let used = rc.to_u64()
-    let trimmed = buf.view_of()[0..used].to_vec()
+    let exact_len = byte_count.to_u64()
+    let buf: Vec<u8> = Vec.filled(exact_len, 0)
+    let bslice = buf.slice_mut(0, exact_len)
+    let copied = PlatformSys.render_read_rgba(mut bslice)
+    if copied < 0 {
+        fail PlatformError.OutOfMemory
+    }
     RenderedBitmap {
         width: out_w.to_u32(),
         height: out_h.to_u32(),
-        rgba: move trimmed,
+        rgba: move buf,
     }
 }
 
@@ -170,6 +188,8 @@ pub fn decode_qr_from_rgba(bmp: view RenderedBitmap) -> Option<str> needs { Plat
         }
     }
     let n = rc.to_u64()
-    let text = std.text.from_utf8_slice(payload.view_of()[0..n]) catch { _ => fail PlatformError.InvalidUtf8 }
+    let .Some(text) = (try std.text.from_utf8_slice(payload.view_of()[0..n])).ok() else {
+        fail PlatformError.InvalidUtf8
+    }
     .Some(text)
 }

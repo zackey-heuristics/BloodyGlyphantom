@@ -10,7 +10,7 @@ BIN_PATH="$OUT_DIR/bglyph"
 APP_DIR="$OUT_DIR/BloodyGlyphantom.app"
 
 mkdir -p "$OUT_DIR"
-blood build bglyph.main -o "$BIN_PATH"
+"${BLOOD_BIN:-blood}" build bglyph.main -o "$BIN_PATH"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"

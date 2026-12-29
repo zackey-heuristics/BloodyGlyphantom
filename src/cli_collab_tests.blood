@@ -3,6 +3,7 @@ namespace bglyph.cli
 test "end-to-end collaborative workflow, bilingual CLI diagnostics, deterministic builds, conflict detection, and undo" {
     provide {
         std.sys.Host,
+        std.tasks.PoolTasks,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
         ui.desktop.Host = ui.desktop.Host.Memory,
@@ -45,7 +46,7 @@ test "end-to-end collaborative workflow, bilingual CLI diagnostics, deterministi
         // 5. diff & preview with proposal (without mutating project.json!)
         assert run_cli(["diff", proj_path.clone(), "--proposal", prop_file.clone(), "--json"]) == EXIT_OK
         let proposed_png = std.path.join(proj_dir.clone(), "proposed.png")
-        if bglyph.platform.has_coretext() {
+        if bglyph.verify_font.has_any_renderer() {
             assert run_cli([
                 "preview",
                 proj_path.clone(),

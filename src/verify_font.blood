@@ -26,31 +26,301 @@ pub struct VerifyReport {
     pub ok: bool
     pub ttf_path: str
     pub woff2_path: str
+    pub renderer_backend: str
+    pub in_process_preview: bool
+    pub rules_verified_count: u64
     pub license_preserved: bool
     pub ttf_woff2_shaping_equal: bool
     pub harfbuzz_checked: bool
+    pub harfbuzz_checked_count: u64
     pub ots_checked: bool
     pub qr_checks: Vec<QrSizeCheck>
     pub diagnostics: Vec<bglyph.model.Diagnostic>
 }
 
 pub fn find_executable_on_path(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let is_win = std.os.target() is .Windows
+    let sep = if is_win { ";" } else { ":" }
+    let suffixes: Vec<str> = if is_win && !binary.ends_with(".exe") {
+        [".exe", "", ".cmd", ".bat"]
+    } else {
+        [""]
+    }
+
     if std.sys.Env.var("PATH") is .Some(path_var) {
-        for dir in path_var.split(":") {
+        for raw_dir in path_var.split(sep) {
+            let dir = raw_dir.trim()
             if dir.is_empty() { continue }
-            let cand = std.path.join(dir, binary)
+            for suf in suffixes {
+                let cand = std.path.join(dir, "$binary$suf")
+                if (try std.sys.Fs.exists(cand)).ok() ?? false {
+                    return .Some(cand)
+                }
+            }
+        }
+    }
+    if !is_win {
+        for fallback_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            let cand = std.path.join(fallback_dir, binary)
             if (try std.sys.Fs.exists(cand)).ok() ?? false {
                 return .Some(cand)
             }
         }
     }
-    for fallback_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        let cand = std.path.join(fallback_dir, binary)
-        if (try std.sys.Fs.exists(cand)).ok() ?? false {
-            return .Some(cand)
+    .None
+}
+
+priv fn os_temp_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("TEMP") is .Some(t) {
+            if !t.trim().is_empty() { return t.trim() }
+        }
+        if std.sys.Env.var("TMP") is .Some(t2) {
+            if !t2.trim().is_empty() { return t2.trim() }
+        }
+        "."
+    } else {
+        if std.sys.Env.var("TMPDIR") is .Some(t) {
+            if !t.trim().is_empty() { return t.trim() }
+        }
+        "/tmp"
+    }
+}
+
+priv fn ensure_sfnt_ttf_bytes(font_bytes: [u8]) -> Result<Vec<u8>, str> {
+    if font_bytes.len() >= 4
+        && font_bytes[0] == 'w'
+        && font_bytes[1] == 'O'
+        && font_bytes[2] == 'F'
+        && font_bytes[3] == '2'
+    {
+        match try bglyph.woff2.decode_woff2_to_ttf(font_bytes) {
+            .Ok(decoded) => .Ok(decoded),
+            .Err(e) => .Err("WOFF2 decode failed: $e"),
+        }
+    } else {
+        .Ok(font_bytes.to_vec())
+    }
+}
+
+pub fn active_shaper_backend() -> str needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    if bglyph.platform.has_in_process_renderer() {
+        bglyph.platform.in_process_renderer_name()
+    } else if find_executable_on_path("hb-shape").is_some() {
+        "hb-shape+glyf-raster"
+    } else {
+        "none"
+    }
+}
+
+pub fn has_any_renderer() -> bool needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    active_shaper_backend() != "none"
+}
+
+pub struct ShaperEnvConfig {
+    pub hb_bin: Option<str>
+    pub temp_dir: str
+}
+
+pub fn resolve_shaper_env_config() -> ShaperEnvConfig needs { std.sys.Env, std.sys.Fs } {
+    ShaperEnvConfig {
+        hb_bin: find_executable_on_path("hb-shape"),
+        temp_dir: os_temp_dir(),
+    }
+}
+
+pub fn shape_font_any_with_cfg(
+    cfg: view ShaperEnvConfig,
+    font_bytes: [u8],
+    text: str,
+    liga: bool,
+) -> Result<Vec<bglyph.platform.ShapedGlyph>, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    if font_bytes.is_empty() { return .Err("empty font bytes") }
+    if text.is_empty() { return .Ok([]) }
+
+    if bglyph.platform.has_in_process_renderer() {
+        if bglyph.platform.has_coretext() {
+            return match try bglyph.platform.shape_coretext(font_bytes, text, liga) {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err("Core Text shape failed: $e"),
+            }
+        } else {
+            let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+                .Ok(b) => b,
+                .Err(msg) => return .Err(msg),
+            }
+            return match try bglyph.platform.shape_coretext(raw_ttf, text, liga) {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err("FreeType/HarfBuzz shape failed: $e"),
+            }
         }
     }
-    .None
+
+    let .Some(hb_bin_ref) = cfg.hb_bin else {
+        return .Err("No shaping engine available (install HarfBuzz hb-shape)")
+    }
+    let hb_bin = hb_bin_ref.clone()
+    let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    let tag = std.enc.hex_str(std.hash.blake3(raw_ttf)[0..8])
+    let stamp = std.perf.now_ns()
+    let tmp_path = std.path.join(cfg.temp_dir.clone(), "bglyph_hb_${tag}_$stamp.ttf")
+    if (try std.sys.Fs.write(tmp_path.clone(), raw_ttf)).is_err() {
+        return .Err("Failed to write temporary font for hb-shape at '$tmp_path'")
+    }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+
+    let args: Vec<str> = if liga {
+        ["--no-glyph-names", tmp_path.clone(), text.clone()]
+    } else {
+        ["--no-glyph-names", "--features=-liga", tmp_path.clone(), text.clone()]
+    }
+    let cmd = std.sys.Command {
+        args,
+        ..std.sys.command(hb_bin)
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else {
+        return .Err("hb-shape exited with non-zero status")
+    }
+    .Ok(bglyph.glyf_raster.parse_hb_shape_stdout(out.stdout))
+}
+
+/// Shapes `text` against `font_bytes` (TTF or WOFF2) across macOS (Core Text),
+/// Linux (in-process FreeType+HarfBuzz or `hb-shape`), and Windows (`hb-shape.exe`).
+pub fn shape_font_any(
+    font_bytes: [u8],
+    text: str,
+    liga: bool,
+) -> Result<Vec<bglyph.platform.ShapedGlyph>, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let cfg = resolve_shaper_env_config()
+    shape_font_any_with_cfg(cfg, font_bytes, text, liga)
+}
+
+pub fn shape_font_any_gids_with_cfg(
+    cfg: view ShaperEnvConfig,
+    font_bytes: [u8],
+    text: str,
+    liga: bool,
+) -> Result<Vec<u16>, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    match shape_font_any_with_cfg(cfg, font_bytes, text, liga) {
+        .Ok(shaped) => {
+            let gids: Vec<u16> = Vec.with_capacity(shaped.len())
+            for item in shaped {
+                gids.push(item.gid)
+            }
+            .Ok(gids)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn shape_font_any_gids(
+    font_bytes: [u8],
+    text: str,
+    liga: bool,
+) -> Result<Vec<u16>, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let cfg = resolve_shaper_env_config()
+    shape_font_any_gids_with_cfg(cfg, font_bytes, text, liga)
+}
+
+pub fn render_font_any_rgba_with_cfg(
+    cfg: view ShaperEnvConfig,
+    font_bytes: [u8],
+    text: str,
+    font_px: u32,
+    liga: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+) -> Result<bglyph.platform.RenderedBitmap, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    if font_bytes.is_empty() { return .Err("empty font bytes") }
+
+    if bglyph.platform.has_in_process_renderer() {
+        if bglyph.platform.has_coretext() {
+            return match try bglyph.platform.render_coretext_rgba(font_bytes, text, font_px, liga, bg_rgb, fg_rgb) {
+                .Ok(bmp) => .Ok(bmp),
+                .Err(e) => .Err("Core Text rasterize failed: $e"),
+            }
+        } else {
+            let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+                .Ok(b) => b,
+                .Err(msg) => return .Err(msg),
+            }
+            return match try bglyph.platform.render_coretext_rgba(raw_ttf, text, font_px, liga, bg_rgb, fg_rgb) {
+                .Ok(bmp) => .Ok(bmp),
+                .Err(e) => .Err("FreeType/HarfBuzz rasterize failed: $e"),
+            }
+        }
+    }
+
+    let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    let lines_shaped: Vec<Vec<bglyph.platform.ShapedGlyph>> = []
+    for raw_line in text.split("\n") {
+        let clean_line = if raw_line.ends_with("\r") && raw_line.len() > 0 {
+            let v: view str = raw_line[0..(raw_line.len() - 1)]
+            v.to_owned()
+        } else {
+            raw_line
+        }
+        if clean_line.is_empty() {
+            lines_shaped.push([])
+        } else {
+            match shape_font_any_with_cfg(cfg, raw_ttf, clean_line, liga) {
+                .Ok(sh) => lines_shaped.push(move sh),
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    if bglyph.glyf_raster.rasterize_shaped_lines_rgba(raw_ttf, lines_shaped, font_px, bg_rgb, fg_rgb) is .Some(bmp) {
+        .Ok(bmp)
+    } else {
+        .Err("TrueType glyf outline rasterizer failed")
+    }
+}
+
+/// Renders `text` against `font_bytes` (TTF or WOFF2) into an RGBA8 bitmap across macOS, Linux, and Windows.
+pub fn render_font_any_rgba(
+    font_bytes: [u8],
+    text: str,
+    font_px: u32,
+    liga: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+) -> Result<bglyph.platform.RenderedBitmap, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let cfg = resolve_shaper_env_config()
+    render_font_any_rgba_with_cfg(cfg, font_bytes, text, font_px, liga, bg_rgb, fg_rgb)
 }
 
 priv fn run_synthetic_pipeline_self_check(ct_ok: bool) -> bool needs { bglyph.platform.PlatformSys } {
@@ -92,10 +362,20 @@ priv fn run_synthetic_pipeline_self_check(ct_ok: bool) -> bool needs { bglyph.pl
     let .Ok(roundtrip_ttf) = try bglyph.woff2.decode_woff2_to_ttf(w2) else { return false }
     if roundtrip_ttf.is_empty() { return false }
 
-    if ct_ok {
+    if bglyph.platform.has_in_process_renderer() {
         let gids = (try bglyph.platform.shape_coretext_gids(ttf, "AB", true)).ok() ?? []
         if gids != [3] { return false }
         let .Some(bmp) = (try bglyph.platform.render_coretext_rgba(ttf, "AB", 192, true, 0xFFFFFF, 0x000000)).ok() else {
+            return false
+        }
+        let decoded = (try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None
+        if decoded != .Some(qr_payload) { return false }
+    } else {
+        // Test pure-Blood glyf scanline rasterizer + quirc QR decode even without Core Text / FreeType!
+        let synthetic_line: Vec<bglyph.platform.ShapedGlyph> = [
+            bglyph.platform.ShapedGlyph { gid: 3, advance: 1000 },
+        ]
+        let .Some(bmp) = bglyph.glyf_raster.rasterize_shaped_lines_rgba(ttf, [synthetic_line], 192, 0xFFFFFF, 0x000000) else {
             return false
         }
         let decoded = (try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None
@@ -107,25 +387,28 @@ priv fn run_synthetic_pipeline_self_check(ct_ok: bool) -> bool needs { bglyph.pl
 pub fn run_doctor() -> DoctorReport needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
     let items: Vec<DoctorItem> = []
     let ct_ok = bglyph.platform.has_coretext()
+    let inproc_ok = bglyph.platform.has_in_process_renderer()
+    let inproc_name = bglyph.platform.in_process_renderer_name()
     let hb_opt = find_executable_on_path("hb-shape")
     let ots_opt = find_executable_on_path("ots-sanitize")
     let self_ok = run_synthetic_pipeline_self_check(ct_ok)
 
-    // On macOS Core Text is built in; on Linux hb-shape covers CLI shaping checks.
-    let shaper_ok = (ct_ok || hb_opt.is_some()) && self_ok
+    // macOS requires Core Text; Linux/Windows require either in-process FreeType+HarfBuzz or hb-shape CLI.
+    let mac_ok = !(std.os.target() is .MacOs) || ct_ok
+    let shaper_ok = mac_ok && (inproc_ok || hb_opt.is_some()) && self_ok
 
     items.push(DoctorItem {
         name: "pipeline-self-check",
         required: true,
         available: self_ok,
-        detail: if self_ok { "In-memory sfnt/GSUB/QR/WOFF2 compilation & decode verified" } else { "In-memory pipeline self-check failed" },
+        detail: if self_ok { "In-memory sfnt/GSUB/QR/WOFF2 compilation & quirc decode verified" } else { "In-memory pipeline self-check failed" },
     })
 
     items.push(DoctorItem {
-        name: "coretext",
+        name: "in-process-renderer",
         required: std.os.target() is .MacOs,
-        available: ct_ok,
-        detail: if ct_ok { "In-process macOS Core Text shaper and rasterizer active" } else { "Not running on macOS" },
+        available: inproc_ok,
+        detail: if inproc_ok { "In-process shaper & rasterizer active ($inproc_name)" } else { "Using hb-shape + pure-Blood glyf scanline rasterizer" },
     })
     items.push(DoctorItem {
         name: "quirc",
@@ -175,15 +458,22 @@ pub fn find_sample_base_font_dir() -> Option<str> needs { std.sys.Env, std.sys.F
     candidates.push("assets/sample")
     candidates.push("../assets/sample")
     candidates.push("../../assets/sample")
-    if std.os.args().len() > 0 {
-        // Also check relative to executable path if invoked by path
-        if std.sys.Env.arg(0) is .Some(arg0) {
-            if (try std.path.parent(arg0)).ok() is .Some(bin_dir) {
-                if !bin_dir.is_empty() {
-                    candidates.push(std.path.join(bin_dir.clone(), "assets/sample"))
-                    candidates.push(std.path.join(bin_dir.clone(), "../assets/sample"))
-                    candidates.push(std.path.join(bin_dir, "../Resources/assets/sample"))
-                }
+    if std.os.argv0_bytes() is .Some(arg0_b) {
+        let arg0 = std.text.from_utf8_lossy(arg0_b.view_of())
+        let exe_path = if (try std.path.parent(arg0.clone())).ok() is .Some(p0) {
+            if !p0.is_empty() {
+                arg0
+            } else {
+                find_executable_on_path(arg0.clone()) ?? arg0
+            }
+        } else {
+            arg0
+        }
+        if (try std.path.parent(exe_path)).ok() is .Some(bin_dir) {
+            if !bin_dir.is_empty() {
+                candidates.push(std.path.join(bin_dir.clone(), "assets/sample"))
+                candidates.push(std.path.join(bin_dir.clone(), "../assets/sample"))
+                candidates.push(std.path.join(bin_dir, "../Resources/assets/sample"))
             }
         }
     }
@@ -455,14 +745,37 @@ pub fn verify_built_fonts(
         }
     }
 
-    let shaping_equal = true
+    let renderer_backend = active_shaper_backend()
+    let in_process_preview = bglyph.platform.has_in_process_renderer()
+    let rules_verified_count: u64 = 0
+    let shaping_equal = false
     let qr_checks: Vec<QrSizeCheck> = []
 
-    if bglyph.platform.has_coretext() && !ttf_bytes.is_empty() {
+    if (std.os.target() is .MacOs) && !bglyph.platform.has_coretext() {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CORETEXT_REQUIRED_ON_MACOS",
+            rule_id: "",
+            field: "renderer",
+            message: "Core Text shaper/rasterizer must be active on macOS.",
+            suggestion: "",
+        })
+    }
+
+    if renderer_backend == "none" {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "SHAPER_UNAVAILABLE",
+            rule_id: "",
+            field: "renderer",
+            message: "No OpenType shaper is available to verify built fonts (install HarfBuzz hb-shape).",
+            suggestion: "",
+        })
+    } else if !ttf_bytes.is_empty() {
+        shaping_equal = true
         // Check normal unregistered text + existing ligatures against base font
         if !base_bytes.is_empty() {
             let probe_normal = "Normal English text, find office, 登録されていない通常の文章。"
-            // Only compare if none of the active triggers appear inside `probe_normal`
             let collides = false
             for r in proj.rules {
                 if r.enabled && !r.input.is_empty() && probe_normal.contains(r.input) {
@@ -471,31 +784,72 @@ pub fn verify_built_fonts(
                 }
             }
             if !collides {
-                let b_sh = (try bglyph.platform.shape_coretext(base_bytes, probe_normal, true)).ok() ?? []
-                let d_sh = (try bglyph.platform.shape_coretext(ttf_bytes, probe_normal, true)).ok() ?? []
-                if b_sh != d_sh {
-                    shaping_equal = false
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "BASE_SHAPING_DRIFT",
-                        rule_id: "",
-                        field: "GSUB",
-                        message: "Unregistered text GIDs or glyph advances differed from the base font.",
-                        suggestion: "",
-                    })
+                match (shape_font_any(base_bytes, probe_normal, true), shape_font_any(ttf_bytes, probe_normal, true)) {
+                    (.Ok(b_sh), .Ok(d_sh)) => {
+                        if b_sh.is_empty() || b_sh != d_sh {
+                            shaping_equal = false
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "BASE_SHAPING_DRIFT",
+                                rule_id: "",
+                                field: "GSUB",
+                                message: "Unregistered text GIDs or glyph advances differed from the base font.",
+                                suggestion: "",
+                            })
+                        }
+                    },
+                    _ => {
+                        shaping_equal = false
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "SHAPING_EXEC_FAILED",
+                            rule_id: "",
+                            field: "GSUB",
+                            message: "Shaper failed while verifying normal unregistered text.",
+                            suggestion: "",
+                        })
+                    },
                 }
             }
         }
 
         for r in proj.rules {
             if r.input.is_empty() || r.input.contains("\n") { continue }
-            let ttf_on = (try bglyph.platform.shape_coretext(ttf_bytes, r.input, true)).ok() ?? []
-            let ttf_off = (try bglyph.platform.shape_coretext(ttf_bytes, r.input, false)).ok() ?? []
+            let ttf_on = match shape_font_any(ttf_bytes, r.input, true) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    shaping_equal = false
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "SHAPING_EXEC_FAILED",
+                        rule_id: r.id.clone(),
+                        field: "input",
+                        message: "Shaper failed for '${r.input}': $msg",
+                        suggestion: "",
+                    })
+                    continue
+                },
+            }
+            let ttf_off = match shape_font_any(ttf_bytes, r.input, false) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    shaping_equal = false
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "SHAPING_EXEC_FAILED",
+                        rule_id: r.id.clone(),
+                        field: "input",
+                        message: "Shaper (liga=off) failed for '${r.input}': $msg",
+                        suggestion: "",
+                    })
+                    continue
+                },
+            }
 
             if !woff2_bytes.is_empty() && !decoded_woff2_ttf.is_empty() {
-                let w2_direct = (try bglyph.platform.shape_coretext(woff2_bytes, r.input, true)).ok() ?? []
-                let w2_reloaded = (try bglyph.platform.shape_coretext(decoded_woff2_ttf, r.input, true)).ok() ?? []
-                if ttf_on != w2_direct || ttf_on != w2_reloaded {
+                let w2_direct = shape_font_any(woff2_bytes, r.input, true).ok() ?? []
+                let w2_reloaded = shape_font_any(decoded_woff2_ttf, r.input, true).ok() ?? []
+                if ttf_on.is_empty() || ttf_on != w2_direct || ttf_on != w2_reloaded {
                     shaping_equal = false
                     diags.push(bglyph.model.Diagnostic {
                         severity: .Error,
@@ -509,7 +863,6 @@ pub fn verify_built_fonts(
             }
 
             if !r.enabled {
-                // Disabled rule must NOT react (unless another enabled rule matches it)
                 let other_matches = false
                 for other in proj.rules {
                     if other.enabled && !other.input.is_empty() && r.input.contains(other.input) {
@@ -530,18 +883,38 @@ pub fn verify_built_fonts(
                 continue
             }
 
-            // Enabled QR rule: render at 64, 128, 256, and 512 px and decode via independent quirc!
+            // Enabled rule MUST alter glyph sequence compared to liga=off (unless trigger==output text)
+            let is_identity_text = match r.output {
+                .Text { value, .. } => value == r.input,
+                .Url { value, .. } => value == r.input,
+                _ => false,
+            }
+            if !is_identity_text && ttf_on == ttf_off {
+                shaping_equal = false
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "RULE_DID_NOT_FIRE",
+                    rule_id: r.id.clone(),
+                    field: "input",
+                    message: "Enabled rule '${r.id}' produced identical GIDs with liga=on and liga=off.",
+                    suggestion: "",
+                })
+            } else {
+                rules_verified_count += 1
+            }
+
+            // Enabled QR rule: render at 64, 128, 256, and 512 px from the generated font and decode via quirc!
             if r.output is .Qr { value, .. } {
-                let ok64 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 64, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                let ok64 = if render_font_any_rgba(ttf_bytes, r.input, 64, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
                     ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
                 } else { false }
-                let ok128 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 128, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                let ok128 = if render_font_any_rgba(ttf_bytes, r.input, 128, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
                     ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
                 } else { false }
-                let ok256 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 256, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                let ok256 = if render_font_any_rgba(ttf_bytes, r.input, 256, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
                     ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
                 } else { false }
-                let ok512 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 512, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                let ok512 = if render_font_any_rgba(ttf_bytes, r.input, 512, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
                     ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
                 } else { false }
 
@@ -579,8 +952,9 @@ pub fn verify_built_fonts(
         }
     }
 
-    // Optional HarfBuzz `hb-shape` check
+    // HarfBuzz `hb-shape` CLI verification (strictly checking process exit status and output!)
     let hb_checked = false
+    let hb_checked_count: u64 = 0
     if ttf_exists {
         if find_executable_on_path("hb-shape") is .Some(hb_bin) {
             hb_checked = true
@@ -596,17 +970,31 @@ pub fn verify_built_fonts(
                 }
                 let out_on: Option<std.sys.Output> = try std.sys.Process.run(cmd_on)
                 let out_off: Option<std.sys.Output> = try std.sys.Process.run(cmd_off)
-                if out_on is .Some(on_res) && out_off is .Some(off_res) {
-                    if on_res.stdout == off_res.stdout {
+                match (out_on, out_off) {
+                    (.Some(on_res), .Some(off_res)) => {
+                        if on_res.stdout.trim().is_empty() || on_res.stdout == off_res.stdout {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "HARFBUZZ_RULE_DID_NOT_FIRE",
+                                rule_id: r.id.clone(),
+                                field: "input",
+                                message: "HarfBuzz hb-shape produced empty or identical GIDs with liga=on and liga=off for '${r.input}'.",
+                                suggestion: "",
+                            })
+                        } else {
+                            hb_checked_count += 1
+                        }
+                    },
+                    _ => {
                         diags.push(bglyph.model.Diagnostic {
                             severity: .Error,
-                            code: "HARFBUZZ_RULE_DID_NOT_FIRE",
+                            code: "HARFBUZZ_EXEC_FAILED",
                             rule_id: r.id.clone(),
-                            field: "input",
-                            message: "HarfBuzz hb-shape produced identical GIDs with liga=on and liga=off for '${r.input}'.",
+                            field: "hb-shape",
+                            message: "HarfBuzz hb-shape failed or exited with non-zero status on '${r.input}'.",
                             suggestion: "",
                         })
-                    }
+                    },
                 }
             }
         }
@@ -646,14 +1034,40 @@ pub fn verify_built_fonts(
         }
     }
 
-    let ok = !bglyph.model.has_errors(diags) && ttf_exists && license_preserved && shaping_equal
+    let any_verifiable_rule = false
+    for r in proj.rules {
+        if r.enabled && !r.input.is_empty() && !r.input.contains("\n") {
+            let is_identity = match r.output {
+                .Text { value, .. } => value == r.input,
+                .Url { value, .. } => value == r.input,
+                _ => false,
+            }
+            if !is_identity {
+                any_verifiable_rule = true
+                break
+            }
+        }
+    }
+
+    let non_vacuous_rules_ok = !any_verifiable_rule || rules_verified_count > 0
+    let non_vacuous_hb_ok = !hb_checked || !any_verifiable_rule || hb_checked_count > 0
+    let ok = !bglyph.model.has_errors(diags)
+        && ttf_exists
+        && license_preserved
+        && shaping_equal
+        && non_vacuous_rules_ok
+        && non_vacuous_hb_ok
     VerifyReport {
         ok,
         ttf_path,
         woff2_path,
+        renderer_backend,
+        in_process_preview,
+        rules_verified_count,
         license_preserved,
         ttf_woff2_shaping_equal: shaping_equal,
         harfbuzz_checked: hb_checked,
+        harfbuzz_checked_count: hb_checked_count,
         ots_checked,
         qr_checks: move qr_checks,
         diagnostics: move diags,

@@ -1,8 +1,11 @@
 namespace bglyph.platform
 
-test "in-process Core Text shaper, rasterizer, and quirc QR decoder verify synthetic reactive font" {
+test "cross-platform shaper, rasterizer, and quirc QR decoder verify synthetic reactive font" {
     provide { std.sys.Host, PlatformSys } {
-        if !has_coretext() { return }
+        if (std.os.target() is .MacOs) {
+            assert has_coretext()
+        }
+        assert bglyph.verify_font.has_any_renderer()
 
         let qr_url = "https://example.com/archive/7"
         let qr_pair = bglyph.qr.qr_to_glyph(qr_url, .M, 4, 1000, 800, -200)?
@@ -43,16 +46,29 @@ test "in-process Core Text shaper, rasterizer, and quirc QR decoder verify synth
             [],
         )?
 
-        assert shape_coretext_gids(font_bytes, "第七倉庫", true)? == [5u16]
-        assert shape_coretext_gids(font_bytes, "第七倉庫", false)? == [1u16, 2u16, 3u16, 4u16]
+        assert bglyph.verify_font.shape_font_any_gids(font_bytes, "第七倉庫", true) == .Ok([5u16])
+        assert bglyph.verify_font.shape_font_any_gids(font_bytes, "第七倉庫", false) == .Ok([1u16, 2u16, 3u16, 4u16])
 
-        let qr128 = render_coretext_rgba(font_bytes, "第七倉庫", 128, true, 0xFFFFFF, 0x000000)?
+        // Verify both active platform renderer AND fallback pure-Blood glyf scanline rasterizer decode cleanly via quirc!
+        let .Ok(qr128) = bglyph.verify_font.render_font_any_rgba(font_bytes, "第七倉庫", 128, true, 0xFFFFFF, 0x000000) else {
+            assert false; return
+        }
         assert decode_qr_from_rgba(qr128)? == .Some(qr_url.clone())
 
-        let qr256 = render_coretext_rgba(font_bytes, "第七倉庫", 256, true, 0xFFFFFF, 0x000000)?
+        let .Ok(qr256) = bglyph.verify_font.render_font_any_rgba(font_bytes, "第七倉庫", 256, true, 0xFFFFFF, 0x000000) else {
+            assert false; return
+        }
         assert decode_qr_from_rgba(qr256)? == .Some(qr_url.clone())
 
-        let qr512 = render_coretext_rgba(font_bytes, "第七倉庫", 512, true, 0xFFFFFF, 0x000000)?
-        assert decode_qr_from_rgba(qr512)? == .Some(qr_url)
+        let .Ok(qr512) = bglyph.verify_font.render_font_any_rgba(font_bytes, "第七倉庫", 512, true, 0xFFFFFF, 0x000000) else {
+            assert false; return
+        }
+        assert decode_qr_from_rgba(qr512)? == .Some(qr_url.clone())
+
+        let fallback_line: Vec<ShapedGlyph> = [ShapedGlyph { gid: 5, advance: 1000 }]
+        let .Some(glyf_bmp) = bglyph.glyf_raster.rasterize_shaped_lines_rgba(font_bytes, [fallback_line], 192, 0xFFFFFF, 0x000000) else {
+            assert false; return
+        }
+        assert decode_qr_from_rgba(glyf_bmp)? == .Some(qr_url)
     }
 }

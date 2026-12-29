@@ -141,66 +141,68 @@ test "comprehensive trigger matrix: partial, consecutive, mid-sentence, overlap,
         let base_bytes = std.sys.Fs.read(std.path.join(proj_dir.clone(), "assets/base.ttf"))?
         let ttf = compiled.ttf_bytes
 
-        if bglyph.platform.has_coretext() {
+        assert bglyph.verify_font.has_any_renderer()
+        {
             // Helper: base font GIDs for an expected output string
-            let g_short = bglyph.platform.shape_coretext_gids(base_bytes, "【短】", true)?
-            let g_long = bglyph.platform.shape_coretext_gids(base_bytes, "地下二階を調べてください。", true)?
+            let g_short = bglyph.verify_font.shape_font_any_gids(base_bytes, "【短】", true).ok() ?? []
+            let g_long = bglyph.verify_font.shape_font_any_gids(base_bytes, "地下二階を調べてください。", true).ok() ?? []
+            assert !g_short.is_empty() && !g_long.is_empty()
 
             // 1. Partial input: "旧" (no match), "旧市" (short match), "旧市庁" (short match + "庁"), "旧市庁舎" (long match wins!)
-            assert bglyph.platform.shape_coretext_gids(ttf, "旧", true)? == bglyph.platform.shape_coretext_gids(base_bytes, "旧", true)?
-            assert bglyph.platform.shape_coretext_gids(ttf, "旧市", true)? == g_short
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "旧", true) == bglyph.verify_font.shape_font_any_gids(base_bytes, "旧", true)
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市", true) == .Ok(g_short.clone())
             let expected_partial3: Vec<u16> = []
             Vec.append_copy(mut expected_partial3, g_short)
-            Vec.append_copy(mut expected_partial3, bglyph.platform.shape_coretext_gids(base_bytes, "庁", true)?)
-            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁", true)? == expected_partial3
-            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎", true)? == g_long
+            Vec.append_copy(mut expected_partial3, bglyph.verify_font.shape_font_any_gids(base_bytes, "庁", true).ok() ?? [])
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市庁", true) == .Ok(expected_partial3)
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市庁舎", true) == .Ok(g_long.clone())
 
             // 2. Consecutive occurrences: "旧市庁舎旧市庁舎"
             let expected_double: Vec<u16> = []
-            Vec.append_copy(mut expected_double, g_long)
-            Vec.append_copy(mut expected_double, g_long)
-            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎旧市庁舎", true)? == expected_double
+            Vec.append_copy(mut expected_double, g_long.clone())
+            Vec.append_copy(mut expected_double, g_long.clone())
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市庁舎旧市庁舎", true) == .Ok(expected_double)
 
             // 3. Mid-sentence occurrence
             let expected_sent: Vec<u16> = []
-            Vec.append_copy(mut expected_sent, bglyph.platform.shape_coretext_gids(base_bytes, "昨日、", true)?)
+            Vec.append_copy(mut expected_sent, bglyph.verify_font.shape_font_any_gids(base_bytes, "昨日、", true).ok() ?? [])
             Vec.append_copy(mut expected_sent, g_long)
-            Vec.append_copy(mut expected_sent, bglyph.platform.shape_coretext_gids(base_bytes, "を確認。", true)?)
-            assert bglyph.platform.shape_coretext_gids(ttf, "昨日、旧市庁舎を確認。", true)? == expected_sent
+            Vec.append_copy(mut expected_sent, bglyph.verify_font.shape_font_any_gids(base_bytes, "を確認。", true).ok() ?? [])
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "昨日、旧市庁舎を確認。", true) == .Ok(expected_sent)
 
             // 4. Case sensitivity: "warehouse" triggers, "Warehouse" stays untouched
-            assert bglyph.platform.shape_coretext_gids(ttf, "warehouse", true)?
-                == bglyph.platform.shape_coretext_gids(base_bytes, "Check the second basement.", true)?
-            assert bglyph.platform.shape_coretext(ttf, "Warehouse", true)?
-                == bglyph.platform.shape_coretext(base_bytes, "Warehouse", true)?
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "warehouse", true)
+                == bglyph.verify_font.shape_font_any_gids(base_bytes, "Check the second basement.", true)
+            assert bglyph.verify_font.shape_font_any(ttf, "Warehouse", true)
+                == bglyph.verify_font.shape_font_any(base_bytes, "Warehouse", true)
 
             // 5. Single-char vs multi-char trigger
-            assert bglyph.platform.shape_coretext_gids(ttf, "★", true)?
-                == bglyph.platform.shape_coretext_gids(base_bytes, "星印", true)?
-            assert bglyph.platform.shape_coretext_gids(ttf, "★七", true)?
-                == bglyph.platform.shape_coretext_gids(base_bytes, "七番星", true)?
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "★", true)
+                == bglyph.verify_font.shape_font_any_gids(base_bytes, "星印", true)
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "★七", true)
+                == bglyph.verify_font.shape_font_any_gids(base_bytes, "七番星", true)
 
             // 6. Identical outputs
-            let g_closed = bglyph.platform.shape_coretext_gids(base_bytes, "封鎖中", true)?
-            assert bglyph.platform.shape_coretext_gids(ttf, "北口", true)? == g_closed
-            assert bglyph.platform.shape_coretext_gids(ttf, "南口", true)? == g_closed
+            let g_closed = bglyph.verify_font.shape_font_any_gids(base_bytes, "封鎖中", true)
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "北口", true) == g_closed
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "南口", true) == g_closed
 
             // 7. Non-refiring when output equals another trigger
-            assert bglyph.platform.shape_coretext_gids(ttf, "暗号甲", true)?
-                == bglyph.platform.shape_coretext_gids(base_bytes, "暗号乙", true)?
-            assert bglyph.platform.shape_coretext_gids(ttf, "暗号乙", true)?
-                == bglyph.platform.shape_coretext_gids(base_bytes, "最終応答", true)?
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "暗号甲", true)
+                == bglyph.verify_font.shape_font_any_gids(base_bytes, "暗号乙", true)
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "暗号乙", true)
+                == bglyph.verify_font.shape_font_any_gids(base_bytes, "最終応答", true)
 
             // 8. Disabled rule & liga=off
-            assert bglyph.platform.shape_coretext(ttf, "無効語句", true)?
-                == bglyph.platform.shape_coretext(base_bytes, "無効語句", true)?
-            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎", false)?
-                == bglyph.platform.shape_coretext_gids(base_bytes, "旧市庁舎", false)?
+            assert bglyph.verify_font.shape_font_any(ttf, "無効語句", true)
+                == bglyph.verify_font.shape_font_any(base_bytes, "無効語句", true)
+            assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市庁舎", false)
+                == bglyph.verify_font.shape_font_any_gids(base_bytes, "旧市庁舎", false)
 
             // 9. Exact GID and position/advance equality on normal text + existing `fi` ligatures
             let normal_paragraph = "The first official archive file (No. 42) remains intact. 通常の議事録文章と句読点、数字12345。"
-            assert bglyph.platform.shape_coretext(ttf, normal_paragraph, true)?
-                == bglyph.platform.shape_coretext(base_bytes, normal_paragraph, true)?
+            assert bglyph.verify_font.shape_font_any(ttf, normal_paragraph, true)
+                == bglyph.verify_font.shape_font_any(base_bytes, normal_paragraph, true)
         }
 
         // 10. HarfBuzz forced single-run test on mixed-script "管理番号A-031"
@@ -245,6 +247,7 @@ test "comprehensive trigger matrix: partial, consecutive, mid-sentence, overlap,
 test "bilingual diagnostic parity, GUI<->CLI round-trip byte equality, IME preedit safety, and persisted language setting" {
     provide {
         std.sys.Host,
+        std.tasks.PoolTasks,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
         ui.desktop.Host = ui.desktop.Host.Memory,

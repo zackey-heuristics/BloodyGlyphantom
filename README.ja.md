@@ -1,12 +1,12 @@
 # BloodyGlyphantom（ブラッディグリファントム / `bglyph`）
 
-[English README (README.md)](./README.md) | [AI エージェント向け提案ガイド (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [設計・実装記録 (docs/DESIGN.md)](./docs/DESIGN.md)
+[English README (README.md)](./README.md) | [AI エージェント向け提案ガイド (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [設計・プロファイリング記録 (docs/DESIGN.md)](./docs/DESIGN.md)
 
-**BloodyGlyphantom**（コマンド名 `bglyph`）は、特定の言葉に反応する静的 OpenType フォント（`.ttf` および `.woff2`）を人間と AI が共同制作できるデスクトップアプリおよび CLI ツールです。実装言語には **[Blood](https://blood-lang.org/)** を採用し、日本語と英語の両方の表示言語で同一の機能を提供します。
+**BloodyGlyphantom**（コマンド名 `bglyph`）は、特定の言葉に反応する静的 OpenType フォント（`.ttf` および `.woff2`）を人間と AI が共同制作できるネイティブデスクトップアプリおよび CLI ツールです。実装言語には **[Blood](https://blood-lang.org/)** を採用し、日本語と英語の両方の表示言語で同一の機能を提供します。
 
 制作したフォントをプレイヤーや読者が文書に適用すると、登録されていない通常の文章はベース書体とまったく同じように読めます。一方、「第七倉庫」や「旧市庁舎」「warehouse」など登録された語句を入力した瞬間、あるいは既存の議事録テキストにその書体を適用した瞬間に、OpenType 組版エンジン自身の `GSUB` 置換と埋め込み `glyf` 輪郭によって、隠された文章・表示用 URL・見取り図（PNG/JPEG から二値化・輪郭化した字形）・読み取り可能な QR コードが現れます。
 
-**プレイヤー側の追加ソフトは一切不要：** 判定と表示はすべて標準の組版エンジン（macOS Core Text、HarfBuzz、Safari/WebKit、Chromium/Blink、Firefox/Gecko 等）の内部だけで完結します。専用ビューア、JavaScript 置換、通信、LLM 推論、外部画像ファイル、設定ファイルの配布は不要です。
+**プレイヤー側の追加ソフトは一切不要：** 判定と表示はすべて標準の組版エンジン（macOS Core Text、HarfBuzz、Safari/WebKit、Chromium/Blink、Firefox/Gecko、DirectWrite 等）の内部だけで完結します。専用ビューア、JavaScript 置換、通信、LLM 推論、外部画像ファイル、設定ファイルの配布は不要です。
 
 ---
 
@@ -28,12 +28,15 @@
 
 ---
 
-## 対応環境
+## 対応環境と OS ごとの確認範囲
 
-| 環境 | 状態 | 備考 |
-|---|---|---|
-| macOS arm64 (Apple Silicon) | **動作確認済み** | Blood `0.0.26` によるビルド、CLI、ネイティブ GPU GUI (`pkg/ui`)、プロセス内 Core Text 組版・ラスタライズ、`quirc` による QR 復号、HarfBuzz `hb-shape`、Safari/WebKit（`allowsContentJavaScript = false`）および Chromium（OTS 通過・スクリプト無しの WOFF2+CSS 描画と QR 復号）を確認済み。 |
-| Linux (`x86_64` / `aarch64`) | 移植性を考慮した分離構成（本環境では未実行） | コアのフォント生成器・WOFF2 変換・QR 生成／`quirc` 復号・CLI は OS 依存（Core Text）を `#ifdef __APPLE__` で分離済みですが、実機未実行のため動作確認済みとは扱いません。 |
+GitHub Actions（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）により、固定バージョンの **Blood `0.0.26`** を用いて macOS・Linux・Windows の 3 OS 上でネイティブビルドおよび継続的テストを実行します。
+
+| 環境 | CI ランナー | 検証範囲 | 備考 |
+|---|---|---|---|
+| **macOS ARM64** (Apple Silicon) | `macos-15` | `blood check/lint/test`、CLI 一連動作、GUI 状態・非同期ワーカー集約テスト、Cocoa/Metal `.app`＋CLI ビルド、プロセス内 **Core Text** 組版・描画、`hb-shape`、`quirc` QR 復号（`64..512 px`）、Safari/WebKit および Chromium での WOFF2+CSS 検証。 | 実機での実ウィンドウ初回描画（`--smoke-first-frame`）および `BloodyGlyphantom.app` を確認済み。 |
+| **Linux x86_64** | `ubuntu-24.04` | `blood check/lint/test`、CLI 一連動作、GUI 状態・非同期ワーカーテスト、Wayland/X11 + `wgpu-native` v29 ネイティブリンク、プロセス内 **FreeType + HarfBuzz** 組版・描画、`hb-shape` 検証、`quirc` QR 復号（`64..512 px`）。 | ヘッドレス CI 上では人間による OS 日本語 IME 候補ウィンドウの実操作は未実施。 |
+| **Windows x64** | `windows-2025` | `blood check/lint/test`、空白・日本語を含む UTF-8 パスでの CLI 一連動作、GUI 状態・非同期ワーカーテスト、Win32/D3D12/DirectWrite `bglyph.exe` リンク（外部 DLL 依存ゼロ）、外部 **`hb-shape.exe`**＋純 Blood TrueType `glyf` 輪郭ラスタライザによる実描画、`quirc` QR 復号（`64..512 px`）。 | Blood `0.0.26` の Windows 対応は実験段階。画像描画は `PATH` 上の `hb-shape.exe` と純 Blood `glyf` ラスタライザを使用（`inProcessPreview: false`）。 |
 
 ### 対応フォント形式（初版）
 
@@ -43,30 +46,97 @@
 
 ---
 
-## ビルドと起動手順
+## GitHub Actions の起動方法と Artifact の入手・実行手順
+
+### ワークフローの起動条件
+
+[`.github/workflows/ci.yml`](./.github/workflows/ci.yml) は以下の条件で自動実行されます。
+- `main` ブランチへの `push`
+- `main` ブランチ向けの `pull_request`
+- GitHub リポジトリ画面の **Actions → CI → Run workflow** ボタンからの手動実行（`workflow_dispatch`）
+
+各ジョブ完了後、実行ページの **Artifacts** 欄から OS・CPU 別の配布アーカイブを入手できます。
+- `bglyph-macos-arm64`（内部に実行権限を保持した `bglyph-macos-arm64.tar.gz`：`bglyph` CLI、`BloodyGlyphantom.app`、サンプル素材、各種ライセンス文書）
+- `bglyph-linux-x86_64`（内部に実行権限を保持した `bglyph-linux-x86_64.tar.gz`：`bglyph` 実行ファイル、`lib/libwgpu_native.so`、サンプル素材、各種ライセンス文書）
+- `bglyph-windows-x86_64`（`bglyph-windows-x86_64.zip`：`bglyph.exe`、サンプル素材、各種ライセンス文書）
+
+### Artifact の展開と実行
+
+※ GitHub の Web 画面から Artifact をダウンロードすると外側に `.zip` が付きます。macOS・Linux では外側の `.zip` を解凍した後、内側の `.tar.gz` を `tar -xzf` で展開すると実行権限（`+x`）がそのまま保持されます。
+
+#### macOS ARM64
+```sh
+unzip bglyph-macos-arm64.zip
+tar -xzf bglyph-macos-arm64.tar.gz
+cd bglyph-macos-arm64
+
+# ブラウザ経由のダウンロードで検疫属性が付与されている場合：
+xattr -dr com.apple.quarantine ./bglyph ./BloodyGlyphantom.app 2>/dev/null || true
+
+./bglyph --version
+./bglyph init ./my-archive
+./bglyph build ./my-archive/project.json --out ./my-archive/dist
+open ./BloodyGlyphantom.app
+```
+
+#### Linux x86_64
+```sh
+unzip bglyph-linux-x86_64.zip
+tar -xzf bglyph-linux-x86_64.tar.gz
+cd bglyph-linux-x86_64
+
+export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+./bglyph --version
+./bglyph init ./my-archive
+./bglyph build ./my-archive/project.json --out ./my-archive/dist
+./bglyph gui ./my-archive/project.json
+```
+
+#### Windows x64（PowerShell 7）
+```powershell
+Expand-Archive -Path .\bglyph-windows-x86_64.zip -DestinationPath .\unpacked -Force
+if (Test-Path .\unpacked\bglyph-windows-x86_64.zip) {
+  Expand-Archive -Path .\unpacked\bglyph-windows-x86_64.zip -DestinationPath .\unpacked -Force
+}
+cd .\unpacked\bglyph-windows-x86_64
+
+.\bglyph.exe --version
+.\bglyph.exe init .\my-archive
+.\bglyph.exe build .\my-archive\project.json --out .\my-archive\dist
+# verify / preview コマンドを使う場合は HarfBuzz の hb-shape.exe を PATH に追加してください
+.\bglyph.exe gui .\my-archive\project.json
+```
+
+---
+
+## ソースからのビルドと起動手順
 
 1. **固定バージョンの Blood ツールチェーン（`v0.0.26`）を導入：**
-   ```sh
-   curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
-   export PATH="$HOME/.blood/bin:$PATH"
-   blood --version
-   ```
-   macOS では Xcode Command Line Tools（Clang 16 以上）が必要です。
-2. **補助検証ツール（任意・`bglyph doctor` で自動検出）：**
-   ```sh
-   brew install harfbuzz
-   ```
-3. **検査・リント・自動テスト・実行ファイルのビルド：**
+   - **macOS / Linux:**
+     ```sh
+     curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+     export PATH="$HOME/.blood/bin:$PATH"
+     blood --version
+     ```
+     - **macOS:** Xcode Command Line Tools 16.3 以上（補助検証用に `brew install harfbuzz` 任意）。
+     - **Linux (`ubuntu-24.04`):** Clang 19 以上、`lld`、`libwayland-dev`、`libxkbcommon-dev`、`libxcb1-dev`、`libxcb-randr0-dev`、`libfreetype-dev`、`libharfbuzz-dev`、`harfbuzz-bin`、`libfontconfig1-dev`、`libdbus-1-dev`、`libvulkan-dev`、および `wgpu-native` v29（`BLOOD_CC` ラッパー設定例は `.github/workflows/ci.yml` を参照）。
+   - **Windows x64:** 公式配布物 `blood-0.0.26-windows-x86_64.zip` を `$BLOOD_HOME\toolchains\v0.0.26` に展開し、Visual Studio 2022 `vcvars64.bat`（MSVC x64 + Windows SDK）と LLVM Clang 16 以上（`clang.exe` / `lld-link.exe`）を有効化します（組版検証には `hb-shape.exe` を `PATH` に配置）。
+2. **検査・リント・自動テスト・実行ファイルのビルド：**
    ```sh
    blood check
    blood lint
    blood test
    blood build bglyph.main -o build/bglyph
    ```
-4. **（macOS）ローカルで開ける `BloodyGlyphantom.app` の作成：**
+3. **（macOS）ローカルで開ける `BloodyGlyphantom.app` の作成：**
    ```sh
    ./scripts/bundle_macos_app.sh build
    open build/BloodyGlyphantom.app
+   ```
+4. **UI 応答性ベンチマークの実行（5件・100件・1,000件データセット）：**
+   ```sh
+   blood build bglyph.ui_bench.main -o build/bglyph-ui-bench
+   ./build/bglyph-ui-bench
    ```
 
 ---
@@ -104,14 +174,14 @@ cd archive
 ../build/bglyph --lang ja verify project.json --out dist --json
 ```
 
-### B. デスクトップ GUI の開き方と操作（端末不要で完結）
+### B. デスクトップ GUI の開き方と操作（非同期ライブプレビュー）
 
 `./build/bglyph gui`（または `open build/BloodyGlyphantom.app`）で起動します。
 
-1. **上部バー：** 新規サンプル作成、既存 `project.json` を開く、保存（`Cmd+S`）、別名保存（`Cmd+Shift+S`）、取り消し／やり直し（`Cmd+Z` / `Cmd+Shift+Z`）、検証、**TTF + WOFF2 書き出し**（`Cmd+E`）、および **日本語 / English** の表示言語切り替え（プロジェクト外の利用者設定に保存され、未保存の編集や選択中ルールを維持したまま即座に切り替わります）。
-2. **左ペイン：** ルールの検索・絞り込み、追加（`Cmd+N`）、複製、有効／無効切り替え、削除、警告・エラー印の確認。
-3. **中央ペイン：** 反応する語句（トリガー）と出力種別（`text` / `url` / `image`〔ファイル選択＋二値化しきい値スライダー〕 / `qr`〔誤り訂正レベル L/M/Q/H〕）の編集、AI・CLI 変更提案の部分選択チェック・**選択分を仮ビルド**・一括適用・却下、および診断カードからの該当ルールへのジャンプ。
-4. **右ペイン：** 生成フォントをプロセス内の Core Text で直接ロードした実描画プレビュー。「一語を試す」「原稿を貼る」の切り替え、合字（`liga`）のオン・オフ、文字サイズ調整、明暗背景切り替え、元書体との並列比較を備えています。原文や表示サイズだけを変えた場合はコンパイル済みフォントをキャッシュ再利用します。
+1. **上部バー：** 新規サンプル作成、既存 `project.json` を開く、保存（`Cmd+S`）、別名保存（`Cmd+Shift+S`）、取り消し／やり直し（`Cmd+Z` / `Cmd+Shift+Z`）、検証、**TTF + WOFF2 書き出し**（`Cmd+E`：バックグラウンドで実行され、書き出し中も次のルール編集を継続可能）、および **日本語 / English** の表示言語切り替え（未保存の編集や選択中ルールを維持したまま即座に切り替わります）。
+2. **左ペイン：** 1,000 件超のルールでも可視行のみを描画する仮想化リストにより軽快に検索・スクロール・選択が可能。追加（`Cmd+N`）、複製、有効／無効切り替え、削除、`O(1)` 診断バッジの確認。
+3. **中央ペイン：** 反応する語句（トリガー）と出力種別（`text` / `url` / `image`〔ファイル選択＋二値化しきい値スライダー〕 / `qr`〔誤り訂正レベル L/M/Q/H〕）の編集、AI・CLI 変更提案の部分選択チェック・**選択分を仮ビルド**・一括適用・却下、および診断カードからの該当ルールへの自動スクロールジャンプ。
+4. **右ペイン：** バックグラウンドワーカーによる実フォント組版プレビュー（ライブプレビュー中の WOFF2 圧縮はゼロ、連続入力やスライダードラッグ時は最新要求1件に自動集約）。「一語を試す」「原稿を貼る」の切り替え、合字（`liga`）のオン・オフ、文字サイズ調整、明暗背景切り替え、元書体との並列比較を備えています。
 
 ### C. ブラウザでの確認（ローカル WOFF2 + CSS のみ、JavaScript 無効対応）
 

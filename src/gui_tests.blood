@@ -1,6 +1,25 @@
 namespace bglyph.gui
 
-test "headless bilingual GUI covers project edit, font reuse cache, language switch & persistence, proposal selective apply, undo/redo, external conflict, narrow width, and export" {
+priv fn refresh_compiled_preview(mut s: GuiState) -> (Option<bglyph.platform.RenderedBitmap>, Option<bglyph.platform.RenderedBitmap>) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let .Some(job) = take_pending_preview_job(mut s) else {
+        return (.None, .None)
+    }
+    let ctx = move s.sync_worker_ctx
+    let res = execute_preview_job(mut ctx, job)
+    s.sync_worker_ctx = move ctx
+    let _ = apply_preview_result(mut s, move res)
+    let m = move s.pending_main_bitmap
+    let b = move s.pending_base_bitmap
+    s.pending_main_bitmap = .None
+    s.pending_base_bitmap = .None
+    (move m, move b)
+}
+
+test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache, language switch parity, proposal selective apply, undo/redo, external conflict, narrow width, and export" {
     provide {
         std.sys.Host,
         bglyph.platform.PlatformSys,
@@ -27,36 +46,61 @@ test "headless bilingual GUI covers project edit, font reuse cache, language swi
         let shell_fake = ui.FakeShell {}
         let _ = scene_wide.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
 
-        // Test responsive narrow window (< 1020 pt) in English with long labels!
+        // Test responsive narrow window (< 1020 pt); switch to Preview tab (compact_tab = 1) so preview is visible
         let cmds = ui.Cmds.new<Msg>()
         gui_update(mut s, .ViewportChanged { w: 720.0, h: 640.0 }, mut cmds)
+        gui_update(mut s, .SetCompactTab { idx: 1 }, mut cmds)
         let scene_narrow = ui.Scene.open<Msg>(128, 720.0, 640.0)
         let _ = scene_narrow.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
 
-        // 2. Preview compilation and font reuse cache: changing preview text must NOT recompile the font!
+        // 2. Preview compilation and font reuse cache: changing preview text/toggles/size must do 0 TTF rebuilds & 0 WOFF2!
+        reset_gui_perf_stats(mut s)
         let _ = refresh_compiled_preview(mut s)
         let gen_after_first_compile = s.cached_font_gen
         assert gen_after_first_compile == s.rules_generation
         assert s.cached_ttf_bytes.is_some()
+        assert s.perf_stats.ttf_builds == 1
+        assert s.perf_stats.woff2_builds == 0
 
+        reset_gui_perf_stats(mut s)
         gui_update(mut s, .SetPreviewWord { text: "第七倉庫と旧市庁舎" }, mut cmds)
-        assert s.rules_generation == gen_after_first_compile
-        assert s.preview_dirty
         let _ = refresh_compiled_preview(mut s)
+        gui_update(mut s, .SetPreviewSize { val: 64.0 }, mut cmds)
+        let _ = refresh_compiled_preview(mut s)
+        gui_update(mut s, .TogglePreviewDarkBg, mut cmds)
+        let _ = refresh_compiled_preview(mut s)
+        gui_update(mut s, .SelectRule { index: 1 }, mut cmds)
+        let _ = refresh_compiled_preview(mut s)
+        assert s.rules_generation == gen_after_first_compile
         assert s.cached_font_gen == gen_after_first_compile
+        assert s.perf_stats.ttf_builds == 0
+        assert s.perf_stats.woff2_builds == 0
 
-        // 3. Edit rule while unsaved, then switch UI language Ja -> En: unsaved edit and selection MUST survive!
+        // 3. Edit rule while unsaved, then switch UI language Ja -> En: unsaved edit, selection, and compiled TTF bytes MUST match!
         gui_update(mut s, .SelectRule { index: 1 }, mut cmds)
         gui_update(mut s, .SetRuleTextValue { text: "Check room B2-7 immediately." }, mut cmds)
         assert s.unsaved
         assert s.selected_rule_idx == 1
         assert s.rules_generation > gen_after_first_compile
+        let _ = refresh_compiled_preview(mut s)
+        let ttf_ja = s.cached_ttf_bytes.clone() ?? []
+        assert !ttf_ja.is_empty()
 
+        reset_gui_perf_stats(mut s)
         gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
         assert s.lang == .En
         assert s.unsaved
         assert s.selected_rule_idx == 1
         let _ = scene_narrow.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+        assert s.perf_stats.ttf_builds == 0
+        assert s.perf_stats.woff2_builds == 0
+
+        // Verify compiling under En vs Ja produces byte-for-byte identical TTF output!
+        let en_ttf = match bglyph.compiler.compile_project_ttf(proj_dir.clone(), s.project, .En) {
+            .Ok(c) => c.ttf_bytes,
+            .Err(_) => { assert false; return },
+        }
+        assert ttf_ja == en_ttf
 
         // 4. Undo and Redo restore exact rule states!
         gui_update(mut s, .UndoEdit, mut cmds)
@@ -102,12 +146,12 @@ test "headless bilingual GUI covers project edit, font reuse cache, language swi
 
         load_proposal_file_into_state(mut s, prop_path)
         assert s.proposals.len() >= 1
-        // Deselect second operation ("skip_me") and trial-build + apply only first operation ("reply")!
         gui_update(mut s, .ToggleProposalOp { op_index: 1 }, mut cmds)
         gui_update(mut s, .TrialBuildSelectedProposal, mut cmds)
         assert s.trial_proposal_active
         let _ = refresh_compiled_preview(mut s)
         assert s.cached_ttf_bytes.is_some()
+        assert s.perf_stats.woff2_builds == 0
 
         gui_update(mut s, .ApplySelectedProposal, mut cmds)
         assert s.project.rules.len() == 6
@@ -118,13 +162,286 @@ test "headless bilingual GUI covers project edit, font reuse cache, language swi
         std.sys.Fs.write_atomic(proj_path, std.bytes.of_str(bglyph.model.encode_project_pretty(ext_proj)))?
         gui_update(mut s, .CheckExternalDisk, mut cmds)
         assert s.external_conflict_revision.is_some()
-        assert s.project.rules.len() == 6 // Unsaved GUI edits preserved intact!
+        assert s.project.rules.len() == 6
 
-        // 7. Export TTF + WOFF2 directly from GUI state and verify output files!
+        // 7. Export TTF + WOFF2 directly from GUI state, verify output files, and assert preview TTF == exported TTF shaping!
+        let _ = refresh_compiled_preview(mut s)
+        let preview_ttf = s.cached_ttf_bytes.clone() ?? []
+        assert !preview_ttf.is_empty()
+
         let gui_dist = std.path.join(proj_dir, "gui_dist")
         export_fonts_from_state(mut s, gui_dist.clone())
-        assert std.sys.Fs.exists(std.path.join(gui_dist.clone(), "ArchiveSeven.ttf"))?
+        assert s.perf_stats.woff2_builds == 1
+        let exported_ttf_path = std.path.join(gui_dist.clone(), "ArchiveSeven.ttf")
+        assert std.sys.Fs.exists(exported_ttf_path.clone())?
         assert std.sys.Fs.exists(std.path.join(gui_dist.clone(), "ArchiveSeven.woff2"))?
         assert std.sys.Fs.exists(std.path.join(gui_dist, "FONT_LICENSE_NOTICE.txt"))?
+
+        let exported_ttf = std.sys.Fs.read(exported_ttf_path)?
+        if bglyph.verify_font.has_any_renderer() {
+            for r in s.project.rules {
+                if !r.enabled || r.input.is_empty() { continue }
+                let sh_pv = bglyph.verify_font.shape_font_any(preview_ttf, r.input, true)
+                let sh_ex = bglyph.verify_font.shape_font_any(exported_ttf, r.input, true)
+                assert sh_pv.is_ok()
+                assert sh_pv == sh_ex
+            }
+        }
+    }
+}
+
+test "responsive 720/1020/1280pt transitions, virtualized rule scrolling, hidden-tab preview suppression, and bounded O(1) undo history" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Memory,
+        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-virt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("virt_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        let _ = refresh_compiled_preview(mut s)
+
+        // Add 60 edits (> MAX_UNDO_HISTORY = 50) to verify bounded VecDeque undo history and 65-rule virtualization
+        for i in 0..60 {
+            gui_update(mut s, .AddRule, mut cmds)
+            gui_update(mut s, .SetRuleInput { text: "仮想行テスト_${i + 1}" }, mut cmds)
+        }
+        assert s.project.rules.len() == 65
+        assert s.undo_stack.len() == MAX_UNDO_HISTORY
+        assert s.rule_scroll_row + VISIBLE_RULE_ROWS >= 65
+
+        let scene = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+        let fake_shell = ui.FakeShell {}
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        // Test wheel & slider scrolling and diagnostic jump auto-scroll
+        gui_update(mut s, .ScrollRulesToRow { row: 0.0 }, mut cmds)
+        assert s.rule_scroll_row == 0
+        gui_update(mut s, .ScrollRulesWheel { dy: 230.0, precise: true }, mut cmds)
+        assert s.rule_scroll_row == 5
+        gui_update(mut s, .JumpToDiagnosticRule { rule_id: s.project.rules[58].id.clone() }, mut cmds)
+        assert s.selected_rule_idx == 58
+        assert s.rule_scroll_row <= 58 && 58 < s.rule_scroll_row + VISIBLE_RULE_ROWS
+
+        // Compile current 65-rule font once, then enter narrow 720pt mode on Tab 0 (Editor: Preview hidden!)
+        let _ = refresh_compiled_preview(mut s)
+        gui_update(mut s, .ViewportChanged { w: 720.0, h: 640.0 }, mut cmds)
+        gui_update(mut s, .SetCompactTab { idx: 0 }, mut cmds)
+        assert !is_preview_visible(s)
+
+        reset_gui_perf_stats(mut s)
+        // Preview-only edits while Preview tab is hidden must do ZERO TTF builds and ZERO bitmap renders!
+        gui_update(mut s, .SetPreviewWord { text: "隠れている間のプレビュー変更" }, mut cmds)
+        gui_update(mut s, .SetPreviewSize { val: 72.0 }, mut cmds)
+        assert take_pending_preview_job(mut s).is_none()
+        assert s.perf_stats.ttf_builds == 0
+        assert s.perf_stats.preview_renders == 0
+
+        // Switching across 720pt tabs (0 -> 2 -> 0) and resizing 720 -> 1019pt preserves selection, scroll, and edits!
+        let saved_scroll = s.rule_scroll_row
+        gui_update(mut s, .SetCompactTab { idx: 2 }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        gui_update(mut s, .ViewportChanged { w: 1019.0, h: 700.0 }, mut cmds)
+        gui_update(mut s, .SetCompactTab { idx: 0 }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        assert s.selected_rule_idx == 58
+        assert s.rule_scroll_row == saved_scroll
+        assert take_pending_preview_job(mut s).is_none()
+
+        // Crossing 1020pt (or switching to compact_tab 1) reveals Preview and renders bitmap with 0 TTF rebuilds!
+        gui_update(mut s, .ViewportChanged { w: 1020.0, h: 760.0 }, mut cmds)
+        assert is_preview_visible(s)
+        let _ = refresh_compiled_preview(mut s)
+        assert s.perf_stats.ttf_builds == 0
+        assert s.perf_stats.woff2_builds == 0
+        if bglyph.verify_font.has_any_renderer() {
+            assert s.perf_stats.preview_renders == 1
+        }
+    }
+}
+
+test "deliberate out-of-order worker completions, stale result discard after project reload or build failure, and Windows path normalization" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Memory,
+        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("order_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        assert normalize_portable_rel_path("assets\\plan.png") == "assets/plan.png"
+
+        let s = init_gui_state(.Some(proj_path.clone()), .Some(.En))
+        let cmds = ui.Cmds.new<Msg>()
+        let ctx_a = PreviewWorkerCtx.new()
+        let ctx_c = PreviewWorkerCtx.new()
+
+        // 1. Deliberate out-of-order completion: issue Job A, then advance state to B and C, finish C FIRST and A SECOND!
+        gui_update(mut s, .SelectRule { index: 0 }, mut cmds)
+        let .Some(job_a) = take_pending_preview_job(mut s) else { assert false; return }
+
+        gui_update(mut s, .SelectRule { index: 1 }, mut cmds)
+        gui_update(mut s, .SelectRule { index: 4 }, mut cmds) // Rule 4 ("第七倉庫")
+        let .Some(job_c) = take_pending_preview_job(mut s) else { assert false; return }
+        assert job_c.request_id > job_a.request_id
+
+        let res_c = execute_preview_job(mut ctx_c, job_c)
+        let res_a = execute_preview_job(mut ctx_a, job_a)
+
+        // Apply newer Result C first -> MUST succeed!
+        assert apply_preview_result(mut s, move res_c)
+        assert !s.preview_computing
+        assert s.preview_word == "第七倉庫"
+        let gids_c = s.shaped_gid_summary.clone()
+
+        // Now late Result A arrives out-of-order -> MUST be dropped and NEVER overwrite C!
+        assert !apply_preview_result(mut s, move res_a)
+        assert s.perf_stats.stale_results_dropped == 1
+        assert s.preview_word == "第七倉庫"
+        assert s.shaped_gid_summary == gids_c
+
+        // 2. Latest build failure clears cached TTF & preview image so stale success is NEVER shown as current!
+        gui_update(mut s, .SetRuleInput { text: "旧市庁舎\n改行禁止" }, mut cmds) // Multiline trigger error
+        let .Some(job_fail) = take_pending_preview_job(mut s) else { assert false; return }
+        let res_fail = execute_preview_job(mut ctx_c, job_fail)
+        assert !res_fail.compile_ok
+        assert apply_preview_result(mut s, move res_fail)
+        assert s.cached_ttf_bytes.is_none()
+        assert !s.compile_error_msg.is_empty()
+        assert s.pending_clear_main_image
+
+        // 3. Reloading project advances `project_epoch` and drops any in-flight job from the previous epoch!
+        gui_update(mut s, .SetRuleInput { text: "第七倉庫_編集" }, mut cmds)
+        let .Some(job_old_epoch) = take_pending_preview_job(mut s) else { assert false; return }
+        let old_epoch = job_old_epoch.project_epoch
+        gui_update(mut s, .ReloadFromDisk, mut cmds)
+        assert s.project_epoch > old_epoch
+
+        let res_old_epoch = execute_preview_job(mut ctx_a, job_old_epoch)
+        let dropped_before = s.perf_stats.stale_results_dropped
+        assert !apply_preview_result(mut s, move res_old_epoch)
+        assert s.perf_stats.stale_results_dropped == dropped_before + 1
+        assert !s.unsaved
+    }
+}
+
+test "multi-threaded PoolTasks worker coalesces burst edits while running concurrent export without generation mixing or fixed sleep" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Memory,
+        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-async")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("async_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        s.async_worker_active = true
+        let cmds = ui.Cmds.new<Msg>()
+
+        let export_dir = std.path.join(proj_dir, "async_export_g1")
+        scope {
+            let mailbox = std.sync.Shared.new_mutex(WorkerMailbox.new())
+            let wake_ch = std.sync.Channel.new<u8>(1)
+            let wake_sink = wake_ch.sink()
+            let done_ch = std.sync.Channel.new<u8>(1)
+            let done_sink = done_ch.sink()
+
+            let shaper_cfg = bglyph.verify_font.resolve_shaper_env_config()
+            let worker = fork {
+                let mb_w = std.sync.Shared.share(mailbox)
+                defer std.sync.Shared.release_mutex(move mb_w)
+                run_worker_loop(shaper_cfg, mb_w, wake_ch, done_sink)
+            }
+
+            // Enqueue an explicit Export for generation G1 ("Archive Export G1")
+            gui_update(mut s, .SetFamily { text: "Archive Export G1" }, mut cmds)
+            s.pending_export_jobs.push(ExportJob {
+                project_dir: s.project_dir.clone(),
+                project: s.project.clone(),
+                lang: s.lang,
+                out_dir: export_dir.clone(),
+            })
+            s.export_in_flight_count += 1
+            let _ = pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+
+            // Immediately fire 12 rapid live edits (family + threshold drag + text edits) WITHOUT waiting for export!
+            gui_update(mut s, .SetFamily { text: "Archive Live Final" }, mut cmds)
+            let _ = pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            gui_update(mut s, .SelectRule { index: 2 }, mut cmds)
+            for step in 0..10 {
+                gui_update(mut s, .SetRuleThreshold { val: (110 + step * 5).to_f32() }, mut cmds)
+                let _ = pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            }
+            gui_update(mut s, .SelectRule { index: 0 }, mut cmds)
+            gui_update(mut s, .SetRuleTextValue { text: "並列編集中も即座に追従完了" }, mut cmds)
+            let _ = pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+
+            // Wait deterministically on `done_ch` (no sleep!) until both background export and final preview settle
+            let safety_turns: u64 = 0
+            while (s.preview_computing || s.export_in_flight_count > 0) && safety_turns < 64 {
+                let _ = done_ch.recv_timeout(10_000_000_000)
+                let _ = pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+                safety_turns += 1
+            }
+
+            std.sync.Shared.with_mutex(mailbox) { mut mb =>
+                mb.shutdown = true
+                mb.pending_preview = .None
+                mb.pending_exports.clear()
+                mb.pending_disk_check = .None
+            }
+            wake_sink.close()
+            std.sync.Sink.release(move wake_sink)
+            let _ = worker.join_ok()
+            std.sync.Sink.release(move done_sink)
+            std.sync.Channel.release(move wake_ch)
+            std.sync.Channel.release(move done_ch)
+            std.sync.Shared.release_mutex(move mailbox)
+        }
+
+        assert !s.preview_computing
+        assert s.export_in_flight_count == 0
+
+        // Exported files MUST have generation G1 stem ("ArchiveExportG1"), proving zero generation mixing!
+        assert std.sys.Fs.exists(std.path.join(export_dir.clone(), "ArchiveExportG1.ttf"))?
+        assert std.sys.Fs.exists(std.path.join(export_dir.clone(), "ArchiveExportG1.woff2"))?
+        assert !std.sys.Fs.exists(std.path.join(export_dir, "ArchiveLiveFinal.ttf"))?
+
+        // Live editor state MUST reflect the final edit and exactly 1 WOFF2 build (from the explicit export only)!
+        assert s.project.font.family == "Archive Live Final"
+        assert s.unsaved
+        assert s.cached_ttf_bytes.is_some()
+        assert s.compile_error_msg.is_empty()
+        assert s.perf_stats.woff2_builds == 1
     }
 }

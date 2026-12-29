@@ -136,31 +136,34 @@ test "BIZ UDGothic practical font merge, 4 output types, license preservation, e
         assert reloaded_woff2_font.metadata.copyright == base.metadata.copyright
         assert reloaded_woff2_font.metadata.license_description == base.metadata.license_description
 
-        if !bglyph.platform.has_coretext() { return }
+        assert bglyph.verify_font.has_any_renderer()
 
         // Verify Japanese & English triggers, case sensitivity ("Warehouse" untouched!), and existing "fi" ligature + normal GIDs/advances!
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "旧市庁舎", true)? == map_text_gids(base, "地下二階を調べてください。")
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "warehouse", true)? == map_text_gids(base, "Check the second basement.")
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "Warehouse", true)? == bglyph.platform.shape_coretext_gids(base_bytes, "Warehouse", true)?
-        assert bglyph.platform.shape_coretext(derived_ttf, "find office Normal 通常の日本語文章", true)?
-            == bglyph.platform.shape_coretext(base_bytes, "find office Normal 通常の日本語文章", true)?
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "旧市庁舎", true) == .Ok(map_text_gids(base, "地下二階を調べてください。"))
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "warehouse", true) == .Ok(map_text_gids(base, "Check the second basement."))
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "Warehouse", true) == bglyph.verify_font.shape_font_any_gids(base_bytes, "Warehouse", true)
+        assert bglyph.verify_font.shape_font_any(derived_ttf, "find office Normal 通常の日本語文章", true)
+            == bglyph.verify_font.shape_font_any(base_bytes, "find office Normal 通常の日本語文章", true)
 
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "旧庁舎平面図", true)? == [gid_plan]
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "閲覧記録", true)? == map_text_gids(base, "https://example.com/archive/7")
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "第七倉庫", true)? == [gid_qr]
-        assert bglyph.platform.shape_coretext_gids(derived_ttf, "第七倉庫", false)? == map_text_gids(base, "第七倉庫")
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "旧庁舎平面図", true) == .Ok([gid_plan])
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "閲覧記録", true) == .Ok(map_text_gids(base, "https://example.com/archive/7"))
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "第七倉庫", true) == .Ok([gid_qr])
+        assert bglyph.verify_font.shape_font_any_gids(derived_ttf, "第七倉庫", false) == .Ok(map_text_gids(base, "第七倉庫"))
 
-        // Compare TTF vs WOFF2 shaping results (both direct WOFF2 in CoreText and decoded WOFF2->TTF)
+        // Compare TTF vs WOFF2 shaping results across all platforms
         for sample in ["旧市庁舎", "warehouse", "Warehouse", "旧庁舎平面図", "閲覧記録", "第七倉庫", "find office 通常の文"] {
-            let ttf_shaped = bglyph.platform.shape_coretext(derived_ttf, sample, true)?
-            let woff2_direct = bglyph.platform.shape_coretext(woff2_bytes, sample, true)?
-            let woff2_decoded = bglyph.platform.shape_coretext(decoded_from_woff2, sample, true)?
+            let ttf_shaped = bglyph.verify_font.shape_font_any(derived_ttf, sample, true)
+            let woff2_direct = bglyph.verify_font.shape_font_any(woff2_bytes, sample, true)
+            let woff2_decoded = bglyph.verify_font.shape_font_any(decoded_from_woff2, sample, true)
+            assert ttf_shaped.is_ok()
             assert ttf_shaped == woff2_direct
             assert ttf_shaped == woff2_decoded
         }
 
         // Render QR from BIZ UDGothic-derived font and decode via quirc!
-        let qr256 = bglyph.platform.render_coretext_rgba(derived_ttf, "第七倉庫", 256, true, 0xFFFFFF, 0x000000)?
+        let .Ok(qr256) = bglyph.verify_font.render_font_any_rgba(derived_ttf, "第七倉庫", 256, true, 0xFFFFFF, 0x000000) else {
+            assert false; return
+        }
         assert bglyph.platform.decode_qr_from_rgba(qr256)? == .Some("https://example.com/archive/7")
     }
 }

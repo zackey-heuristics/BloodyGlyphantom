@@ -1,0 +1,540 @@
+namespace bglyph.ui_bench
+
+pub struct LatencyStats {
+    pub name: str
+    pub samples: u64
+    pub cold_ms: f64
+    pub p50_ms: f64
+    pub p95_ms: f64
+    pub max_ms: f64
+    pub over_16ms: u64
+    pub over_50ms: u64
+    pub over_100ms: u64
+    pub ttf_builds: u64
+    pub woff2_builds: u64
+    pub renders: u64
+    pub dropped: u64
+}
+
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn fmt_ms(ms: f64) -> str {
+    let hundredths = (ms * 100.0).round().to_i64()
+    let whole = hundredths / 100
+    let rem = hundredths % 100
+    let frac = if rem < 0 { -rem } else { rem }
+    let pad = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac"
+}
+
+priv fn summarize_samples(
+    name: str,
+    cold_ns: u64,
+    move durations_ns: Vec<u64>,
+    stats: bglyph.gui.GuiPerfStats,
+) -> LatencyStats {
+    durations_ns.sort()
+    let n = durations_ns.len()
+    if n == 0 {
+        return LatencyStats {
+            name: name.clone(),
+            samples: 0,
+            cold_ms: ns_to_ms(cold_ns),
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            max_ms: 0.0,
+            over_16ms: 0,
+            over_50ms: 0,
+            over_100ms: 0,
+            ttf_builds: stats.ttf_builds,
+            woff2_builds: stats.woff2_builds,
+            renders: stats.preview_renders,
+            dropped: stats.stale_results_dropped,
+        }
+    }
+    let idx50 = (n - 1) * 50 / 100
+    let idx95 = (n - 1) * 95 / 100
+    let over16: u64 = 0
+    let over50: u64 = 0
+    let over100: u64 = 0
+    for d in durations_ns {
+        if d > 16_700_000 { over16 += 1 }
+        if d > 50_000_000 { over50 += 1 }
+        if d > 100_000_000 { over100 += 1 }
+    }
+    LatencyStats {
+        name: name.clone(),
+        samples: n,
+        cold_ms: ns_to_ms(cold_ns),
+        p50_ms: ns_to_ms(durations_ns[idx50]),
+        p95_ms: ns_to_ms(durations_ns[idx95]),
+        max_ms: ns_to_ms(durations_ns[n - 1]),
+        over_16ms: over16,
+        over_50ms: over50,
+        over_100ms: over100,
+        ttf_builds: stats.ttf_builds,
+        woff2_builds: stats.woff2_builds,
+        renders: stats.preview_renders,
+        dropped: stats.stale_results_dropped,
+    }
+}
+
+priv fn write_out_str(txt: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(txt))
+}
+
+priv fn print_stats_row(st: view LatencyStats) needs { std.sys.Stdio } {
+    write_out_str(
+        "  ${st.name} | n=${st.samples} | cold=${fmt_ms(st.cold_ms)}ms | p50=${fmt_ms(st.p50_ms)}ms | p95=${fmt_ms(st.p95_ms)}ms | max=${fmt_ms(st.max_ms)}ms | >16.7ms=${st.over_16ms} | >50ms=${st.over_50ms} | >100ms=${st.over_100ms} | ttf=${st.ttf_builds} woff2=${st.woff2_builds} render=${st.renders} drop=${st.dropped}\n",
+    )
+}
+
+priv fn bench_temp_root() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("TEMP") is .Some(t) {
+            if !t.trim().is_empty() { return std.path.join(t.trim(), "bglyph-ui-bench-data") }
+        }
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(t2) {
+        if !t2.trim().is_empty() { return std.path.join(t2.trim(), "bglyph-ui-bench-data") }
+    }
+    "/tmp/bglyph-ui-bench-data"
+}
+
+/// Generates a deterministic benchmark project with `rule_count` enabled rules
+/// mixing `text`, `url`, `image` (`assets/plan.png`), and `qr` rules on `BIZUDGothic-Regular.ttf`.
+pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    let proj_dir = std.path.join(base_dir, "bench_$rule_count")
+    let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    if rule_count <= 5 {
+        return proj_path
+    }
+
+    let txt = (try std.sys.Fs.read_text(proj_path)).ok() ?? ""
+    let .Ok(proj) = bglyph.model.parse_project_json(txt, proj_path, .En) else {
+        return proj_path
+    }
+
+    let kanji_digits: [str; 10] = ["零", "壱", "弐", "参", "四", "伍", "六", "七", "八", "九"]
+    for idx in 5..rule_count {
+        let d3 = kanji_digits[(idx / 1000) % 10]
+        let d2 = kanji_digits[(idx / 100) % 10]
+        let d1 = kanji_digits[(idx / 10) % 10]
+        let d0 = kanji_digits[idx % 10]
+        let trig = "記録$d3$d2$d1$d0号"
+        let out: bglyph.model.RuleOutput = if idx % 25 == 0 {
+            .Image { path: "assets/plan.png", threshold: (120 + (idx % 60)).to_u8(), extra_json: [] }
+        } else if idx % 10 == 0 {
+            .Qr { value: "https://example.com/archive/$idx", ecc: .M, extra_json: [] }
+        } else if idx % 4 == 0 {
+            .Url { value: "https://example.com/doc/$idx", extra_json: [] }
+        } else {
+            .Text { value: "調査記録第$d3$d2$d1$d0番の保管庫を確認してください。", extra_json: [] }
+        }
+        proj.rules.push(bglyph.model.Rule {
+            id: "rule_$idx",
+            enabled: true,
+            input: trig,
+            output: move out,
+            extra_json: [],
+        })
+    }
+
+    let encoded = bglyph.model.encode_project_pretty(proj)
+    let _ = try std.sys.Fs.write_atomic(proj_path, std.bytes.of_str(encoded))
+
+    let rev = bglyph.model.compute_project_revision(proj_dir.clone(), proj)
+    let prop_req = bglyph.collab.ChangeRequest {
+        schema_version: 1,
+        base_revision: rev,
+        operations: [
+            .Add {
+                rule: bglyph.model.Rule {
+                    id: "bench_reply",
+                    enabled: true,
+                    input: "あなたはだれですか",
+                    output: .Text { value: "まだ、覚えていたんですね。", extra_json: [] },
+                    extra_json: [],
+                },
+            },
+        ],
+    }
+    if bglyph.collab.create_proposal(proj_dir.clone(), proj, prop_req, .En) is .Ok(prop) {
+        let prop_p = std.path.join(proj_dir, "bench.proposal.json")
+        let _ = try std.sys.Fs.write_atomic(prop_p, std.bytes.of_str(bglyph.collab.encode_proposal_pretty(prop)))
+    }
+    proj_path
+}
+
+/// Measures a single non-blocking UI turn (`event -> gui_update + async mailbox enqueue + invalidated gui_draw`),
+/// returning `(ui_frame_ns, preview_settled_ns_if_waited)`.
+priv fn step_async_turn_and_settle(
+    mut s: bglyph.gui.GuiState,
+    move msg: bglyph.gui.Msg,
+    mut scene: ui.Scene<bglyph.gui.Msg>,
+    mut fake_shell: ui.FakeShell,
+    mailbox: view std.sync.Shared<std.sync.Mutex<bglyph.gui.WorkerMailbox>>,
+    wake_sink: std.sync.Sink<u8>,
+    done_ch: std.sync.Channel<u8>,
+    await_preview: bool,
+) -> (u64, u64) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    bglyph.platform.PlatformSys,
+    ui.desktop.Host,
+} {
+    let t0 = std.perf.now_ns()
+    let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+    bglyph.gui.gui_update(mut s, move msg, mut cmds)
+    let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+    let ui_frame_ns = std.perf.now_ns() - t0
+
+    if !await_preview || !s.preview_computing {
+        s.pending_main_bitmap = .None
+        s.pending_base_bitmap = .None
+        return (ui_frame_ns, ui_frame_ns)
+    }
+
+    while s.preview_computing {
+        let _ = done_ch.recv_timeout(10_000_000_000)
+        if bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0) {
+            s.pending_main_bitmap = .None
+            s.pending_base_bitmap = .None
+            scene.invalidate()
+            let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        }
+    }
+    let settled_ns = std.perf.now_ns() - t0
+    (ui_frame_ns, settled_ns)
+}
+
+priv fn run_suite_for_dataset(proj_path: str, label: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bglyph.platform.PlatformSys,
+    ui.desktop.Host,
+} {
+    write_out_str("\n=== POST-OPTIMIZATION DATASET: $label ($proj_path) ===\n")
+
+    scope {
+        let mailbox = std.sync.Shared.new_mutex(bglyph.gui.WorkerMailbox.new())
+        let wake_ch = std.sync.Channel.new<u8>(1)
+        let wake_sink = wake_ch.sink()
+        let done_ch = std.sync.Channel.new<u8>(1)
+        let done_sink = done_ch.sink()
+
+        let shaper_cfg = bglyph.verify_font.resolve_shaper_env_config()
+        let worker_task = fork {
+            let mb_w = std.sync.Shared.share(mailbox)
+            defer std.sync.Shared.release_mutex(move mb_w)
+            bglyph.gui.run_worker_loop(shaper_cfg, mb_w, wake_ch, done_sink)
+        }
+
+        let t_open0 = std.perf.now_ns()
+        let s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        s.async_worker_active = true
+        let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        let fake_shell = ui.FakeShell {}
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let t_draw0 = std.perf.now_ns()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        let one_draw_ns = std.perf.now_ns() - t_draw0
+        let first_ui_frame_ns = std.perf.now_ns() - t_open0
+
+        while s.preview_computing {
+            let _ = done_ch.recv_timeout(10_000_000_000)
+            if bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0) {
+                s.pending_main_bitmap = .None
+                s.pending_base_bitmap = .None
+                scene.invalidate()
+                let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+            }
+        }
+        let cold_preview_ready_ns = std.perf.now_ns() - t_open0
+
+        let t_lval0 = std.perf.now_ns()
+        bglyph.gui.refresh_light_validation_in_state(mut s)
+        let one_lval_ns = std.perf.now_ns() - t_lval0
+
+        write_out_str(
+            "  Cold open -> First UI frame: ${fmt_ms(ns_to_ms(first_ui_frame_ns))} ms (gui_draw: ${fmt_ms(ns_to_ms(one_draw_ns))} ms, light_validate: ${fmt_ms(ns_to_ms(one_lval_ns))} ms) | Async initial preview ready: ${fmt_ms(ns_to_ms(cold_preview_ready_ns))} ms (woff2=${s.perf_stats.woff2_builds})\n",
+        )
+
+        let rule_n = s.project.rules.len()
+        let iters: u64 = 32
+
+        // 1. Rapid rule selection A -> B -> C
+        {
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .SelectRule { index: 1 % rule_n }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let idx = (i + 2) % rule_n
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, .SelectRule { index: idx }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            print_stats_row(summarize_samples("1. SelectRule [UI frame]    ", cold_ui, move ui_samples, s.perf_stats))
+            print_stats_row(summarize_samples("   SelectRule [Preview done]", cold_pv, move pv_samples, s.perf_stats))
+        }
+
+        // 2a. Compact tab switching (Editor -> Preview -> Proposals) at narrow width 760pt
+        {
+            let scene_narrow = ui.Scene.open<bglyph.gui.Msg>(256, 760.0, 700.0)
+            let (cold_ui, _) = step_async_turn_and_settle(mut s, .ViewportChanged { w: 760.0, h: 700.0 }, mut scene_narrow, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .SetCompactTab { idx: i % 3 }, mut scene_narrow, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+            }
+            print_stats_row(summarize_samples("2a. CompactTab switch [UI]  ", cold_ui, move ui_samples, s.perf_stats))
+        }
+
+        // 2b. Resize across 1020pt breakpoint (960pt <-> 1120pt)
+        {
+            let (cold_ui, _) = step_async_turn_and_settle(mut s, .ViewportChanged { w: 1280.0, h: 820.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let w: f32 = if (i % 2) == 0 { 960.0 } else { 1120.0 }
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .ViewportChanged { w, h: 820.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+            }
+            let _ = step_async_turn_and_settle(mut s, .ViewportChanged { w: 1280.0, h: 820.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            print_stats_row(summarize_samples("2b. Resize 1020pt [UI frame]", cold_ui, move ui_samples, s.perf_stats))
+        }
+
+        // 3. Preview toggles & mode
+        {
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .TogglePreviewLiga, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let msg: bglyph.gui.Msg = match i % 4 {
+                    0 => .TogglePreviewLiga,
+                    1 => .TogglePreviewDarkBg,
+                    2 => .TogglePreviewCompareBase,
+                    _ => .SetPreviewMode { mode_idx: (i / 4) % 2 },
+                }
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, move msg, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            let st_snap = s.perf_stats
+            if s.preview_compare_base {
+                let _ = step_async_turn_and_settle(mut s, .TogglePreviewCompareBase, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            }
+            if !s.preview_liga {
+                let _ = step_async_turn_and_settle(mut s, .TogglePreviewLiga, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            }
+            let _ = step_async_turn_and_settle(mut s, .SetPreviewMode { mode_idx: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            print_stats_row(summarize_samples("3. Preview toggles [UI]     ", cold_ui, move ui_samples, st_snap))
+            print_stats_row(summarize_samples("   Preview toggles [Preview]", cold_pv, move pv_samples, st_snap))
+        }
+
+        // 4a. Preview text typing (0 TTF rebuilds, 0 WOFF2!)
+        {
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .SetPreviewWord { text: "旧市庁舎の調査 0" }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, p_ns) = step_async_turn_and_settle(
+                    mut s,
+                    .SetPreviewWord { text: "旧市庁舎と第七倉庫の調査記録 ${i + 1}" },
+                    mut scene,
+                    mut fake_shell,
+                    mailbox,
+                    wake_sink,
+                    done_ch,
+                    true,
+                )
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            print_stats_row(summarize_samples("4a. Preview typing [UI]     ", cold_ui, move ui_samples, s.perf_stats))
+            print_stats_row(summarize_samples("    Preview typing [Preview]", cold_pv, move pv_samples, s.perf_stats))
+        }
+
+        // 4b. Rule output text editing (cached base TTF + cached image/QR outlines, 0 WOFF2!)
+        {
+            let _ = step_async_turn_and_settle(mut s, .SelectRule { index: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .SetRuleTextValue { text: "地下二階を調査せよ（改訂0）" }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, p_ns) = step_async_turn_and_settle(
+                    mut s,
+                    .SetRuleTextValue { text: "地下二階を調査せよ（改訂${i + 1}）" },
+                    mut scene,
+                    mut fake_shell,
+                    mailbox,
+                    wake_sink,
+                    done_ch,
+                    true,
+                )
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            print_stats_row(summarize_samples("4b. Rule text edit [UI]     ", cold_ui, move ui_samples, s.perf_stats))
+            print_stats_row(summarize_samples("    Rule text edit [Preview]", cold_pv, move pv_samples, s.perf_stats))
+        }
+
+        // 5a-1. Image threshold drag (per-step settled preview)
+        {
+            let _ = step_async_turn_and_settle(mut s, .SelectRule { index: 2 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .SetRuleThreshold { val: 121.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let v = (100 + (i % 80)).to_f32()
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, .SetRuleThreshold { val: v }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            print_stats_row(summarize_samples("5a. Threshold drag [UI]     ", cold_ui, move ui_samples, s.perf_stats))
+            print_stats_row(summarize_samples("    Threshold drag [Preview]", cold_pv, move pv_samples, s.perf_stats))
+        }
+
+        // 5a-2. Continuous burst drag (32 rapid slider events fired at 60Hz+ without waiting -> coalesced preview!)
+        {
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let burst_ui: Vec<u64> = Vec.with_capacity(iters)
+            let t_last_edit: u64 = 0
+            for i in 0..iters {
+                let v = (90 + i * 2).to_f32()
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .SetRuleThreshold { val: v }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+                burst_ui.push(u_ns)
+                t_last_edit = std.perf.now_ns()
+            }
+            while s.preview_computing {
+                let _ = done_ch.recv_timeout(10_000_000_000)
+                if bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0) {
+                    s.pending_main_bitmap = .None
+                    s.pending_base_bitmap = .None
+                    scene.invalidate()
+                    let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+                }
+            }
+            let tail_settle_ns = std.perf.now_ns() - t_last_edit
+            print_stats_row(summarize_samples("5a* Burst 32x drag [UI/ev]  ", tail_settle_ns, move burst_ui, s.perf_stats))
+        }
+
+        // 5b. Preview font size slider drag (24..152 px)
+        {
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .SetPreviewSize { val: 40.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let sz = (28 + (i * 4) % 128).to_f32()
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, .SetPreviewSize { val: sz }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            let st_snap = s.perf_stats
+            let _ = step_async_turn_and_settle(mut s, .SetPreviewSize { val: 48.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            print_stats_row(summarize_samples("5b. Preview size drag [UI]  ", cold_ui, move ui_samples, st_snap))
+            print_stats_row(summarize_samples("    Preview size [Preview]  ", cold_pv, move pv_samples, st_snap))
+        }
+
+        // 5c. Rule list search filter & virtualized scroll
+        {
+            let queries: [str; 8] = ["r", "ru", "rul", "rule_1", "rule_10", "記録", "", "warehouse"]
+            let (cold_ui, _) = step_async_turn_and_settle(mut s, .SetSearchQuery { text: "rule" }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .SetSearchQuery { text: queries[i % 8].clone() }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+                ui_samples.push(u_ns)
+            }
+            let _ = step_async_turn_and_settle(mut s, .SetSearchQuery { text: "" }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+            print_stats_row(summarize_samples("5c. Rule search filter [UI] ", cold_ui, move ui_samples, s.perf_stats))
+
+            let (cold_sc, _) = step_async_turn_and_settle(mut s, .ScrollRulesWheel { dy: 92.0, precise: true }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let sc_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let target_r = ((i * 29) % rule_n).to_f32()
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .ScrollRulesToRow { row: target_r }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+                sc_samples.push(u_ns)
+            }
+            let _ = step_async_turn_and_settle(mut s, .ScrollRulesToRow { row: 0.0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, false)
+            print_stats_row(summarize_samples("5d. Virtualized scroll [UI] ", cold_sc, move sc_samples, s.perf_stats))
+        }
+
+        // 6. Undo / Redo & Proposal Trial-Build toggle
+        {
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .UndoEdit, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let msg: bglyph.gui.Msg = match i % 3 {
+                    0 => .UndoEdit,
+                    1 => .RedoEdit,
+                    _ => .TrialBuildSelectedProposal,
+                }
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, move msg, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            print_stats_row(summarize_samples("6. Undo/Redo/Trial [UI]     ", cold_ui, move ui_samples, s.perf_stats))
+            print_stats_row(summarize_samples("   Undo/Redo/Trial [Preview]", cold_pv, move pv_samples, s.perf_stats))
+        }
+
+        std.sync.Shared.with_mutex(mailbox) { mut mb =>
+            mb.shutdown = true
+            mb.pending_preview = .None
+            mb.pending_exports.clear()
+            mb.pending_disk_check = .None
+        }
+        wake_sink.close()
+        std.sync.Sink.release(move wake_sink)
+        let _ = worker_task.join_ok()
+        std.sync.Sink.release(move done_sink)
+        std.sync.Channel.release(move wake_ch)
+        std.sync.Channel.release(move done_ch)
+        std.sync.Shared.release_mutex(move mailbox)
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Memory,
+        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
+    } {
+        let bench_root = bench_temp_root()
+        let _ = try std.sys.Fs.remove_tree(bench_root.clone())
+        let _ = try std.sys.Fs.make_dir_all(bench_root.clone())
+
+        let p5 = generate_benchmark_project(bench_root.clone(), 5)
+        let p100 = generate_benchmark_project(bench_root.clone(), 100)
+        let p1000 = generate_benchmark_project(bench_root, 1000)
+
+        run_suite_for_dataset(p5, "Archive Seven (5 rules)")
+        run_suite_for_dataset(p100, "Medium Project (100 rules)")
+        run_suite_for_dataset(p1000, "Large Project (1000 rules)")
+        0
+    }
+}

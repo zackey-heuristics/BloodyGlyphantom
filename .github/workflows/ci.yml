@@ -1,0 +1,333 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: ${{ matrix.job_label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-${{ matrix.artifact_id }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job_label: macOS ARM64 (macos-15)
+            runner: macos-15
+            artifact_id: bglyph-macos-arm64
+            blood_version: "0.0.26"
+            blood_archive: blood-0.0.26-macos-arm64.tar.gz
+            blood_sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+            archive_ext: tar.gz
+          - job_label: Linux x86_64 (ubuntu-24.04)
+            runner: ubuntu-24.04
+            artifact_id: bglyph-linux-x86_64
+            blood_version: "0.0.26"
+            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
+            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            archive_ext: tar.gz
+          - job_label: Windows x64 (windows-2025)
+            runner: windows-2025
+            artifact_id: bglyph-windows-x86_64
+            blood_version: "0.0.26"
+            blood_archive: blood-0.0.26-windows-x86_64.zip
+            blood_sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+            archive_ext: zip
+
+    steps:
+      - name: Configure Windows Git line endings before checkout
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install macOS HarfBuzz CLI verifier
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          clang --version
+          if ! command -v hb-shape >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install harfbuzz
+          fi
+          hb-shape --version
+
+      - name: Install Linux Clang 19, GUI/Vulkan/font dev libraries, and wgpu-native v29
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip xz-utils pkg-config \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev harfbuzz-bin libfontconfig1-dev \
+            libdbus-1-dev libvulkan-dev mesa-vulkan-drivers xvfb
+
+          if ! command -v clang-19 >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends clang-19 lld-19 || {
+              curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+              chmod +x /tmp/llvm.sh
+              sudo /tmp/llvm.sh 19
+            }
+          fi
+          clang-19 --version
+          hb-shape --version
+
+          WGPU_PREFIX="$RUNNER_TEMP/wgpu-native"
+          mkdir -p "$WGPU_PREFIX"
+          WGPU_URL=$(python3 - << 'PY'
+          import json, os, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/gfx-rs/wgpu-native/releases?per_page=15",
+              headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "User-Agent": "bglyph-ci"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.load(resp)
+          for rel in releases:
+              tag = rel.get("tag_name", "")
+              if tag.startswith("v29."):
+                  for asset in rel.get("assets", []):
+                      name = asset.get("name", "")
+                      if name == "wgpu-linux-x86_64-release.zip":
+                          print(asset["browser_download_url"])
+                          raise SystemExit(0)
+          print("https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip")
+          PY
+          )
+          echo "Downloading wgpu-native v29 from $WGPU_URL"
+          curl -fL --retry 3 "$WGPU_URL" -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$WGPU_PREFIX"
+          test -f "$WGPU_PREFIX/lib/libwgpu_native.so"
+
+          WRAPPER_DIR="$RUNNER_TEMP/wgpu-cc"
+          mkdir -p "$WRAPPER_DIR"
+          cat << EOF > "$WRAPPER_DIR/wgpu-clang"
+          #!/bin/sh
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$WGPU_PREFIX/include" -L"$WGPU_PREFIX/lib" -Wl,-rpath,"$WGPU_PREFIX/lib" "\$@"
+          EOF
+          chmod +x "$WRAPPER_DIR/wgpu-clang"
+
+          echo "WGPU_NATIVE_PREFIX=$WGPU_PREFIX" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=$WRAPPER_DIR/wgpu-clang" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$WGPU_PREFIX/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Configure Windows MSVC x64 SDK, LLVM Clang/lld-link, and HarfBuzz CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $VsWhere)) {
+            throw "vswhere.exe not found on Windows runner"
+          }
+          $VsPath = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          $VcVars = Join-Path $VsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path -LiteralPath $VcVars)) {
+            throw "vcvars64.bat not found at $VcVars"
+          }
+
+          $EnvLines = cmd.exe /c "`"$VcVars`" >nul && set"
+          foreach ($Line in $EnvLines) {
+            if ($Line -match "^([^=]+)=(.*)$") {
+              $Name = $Matches[1]
+              $Val  = $Matches[2]
+              if ($Name -in @("PATH", "Path")) {
+                $Val -split ";" | Where-Object { $_ } | ForEach-Object { Add-Content -LiteralPath $env:GITHUB_PATH -Value $_ }
+              } elseif ($Name -in @("INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "WindowsSdkBinPath", "UniversalCRTSdkDir", "UCRTVersion")) {
+                Add-Content -LiteralPath $env:GITHUB_ENV -Value "$Name=$Val"
+              }
+            }
+          }
+
+          $ClangCandidates = @(
+            "C:\Program Files\LLVM\bin\clang.exe",
+            (Join-Path $VsPath "VC\Tools\Llvm\x64\bin\clang.exe")
+          )
+          $ClangExe = $ClangCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $ClangExe) {
+            $ClangExe = (Get-Command clang.exe -ErrorAction Stop).Source
+          }
+          $ClangDir = Split-Path -Parent $ClangExe
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $ClangDir
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$ClangExe"
+          & $ClangExe --version
+
+          # Download official HarfBuzz win64 binary bundle for hb-shape.exe verification
+          $Headers = @{
+            "Authorization" = "Bearer $($env:GH_TOKEN)"
+            "User-Agent"    = "bglyph-ci"
+          }
+          $HbUrl = $null
+          try {
+            $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/harfbuzz/harfbuzz/releases?per_page=10" -Headers $Headers
+            foreach ($Rel in $Releases) {
+              foreach ($Asset in $Rel.assets) {
+                if ($Asset.name -match "^harfbuzz-win64-.*\.zip$") {
+                  $HbUrl = $Asset.browser_download_url
+                  break
+                }
+              }
+              if ($HbUrl) { break }
+            }
+          } catch {
+            Write-Warning "GitHub API lookup fell back to pinned HarfBuzz release: $_"
+          }
+          if (-not $HbUrl) {
+            $HbUrl = "https://github.com/harfbuzz/harfbuzz/releases/download/11.0.0/harfbuzz-win64-11.0.0.zip"
+          }
+          Write-Host "Downloading HarfBuzz win64 from $HbUrl"
+          $HbZip = Join-Path $env:RUNNER_TEMP "harfbuzz-win64.zip"
+          $HbDir = Join-Path $env:RUNNER_TEMP "harfbuzz-win64"
+          Invoke-WebRequest -Uri $HbUrl -OutFile $HbZip
+          Expand-Archive -LiteralPath $HbZip -DestinationPath $HbDir -Force
+          $HbExe = Get-ChildItem -Path $HbDir -Recurse -Filter "hb-shape.exe" | Select-Object -First 1
+          if (-not $HbExe) {
+            throw "hb-shape.exe not found inside extracted HarfBuzz archive"
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $HbExe.DirectoryName
+          & $HbExe.FullName --version
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blood-pkg-cache
+          key: blood-pkg-${{ runner.os }}-${{ runner.arch }}-v${{ matrix.blood_version }}-${{ hashFiles('package.blood', 'package.lock') }}
+
+      - name: Install pinned Blood ${{ matrix.blood_version }} with SHA-256 verification (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/${{ matrix.blood_archive }}"
+          ARCHIVE_FILE="$RUNNER_TEMP/${{ matrix.blood_archive }}"
+          curl -fL --retry 3 "$BLOOD_URL" -o "$ARCHIVE_FILE"
+
+          ACTUAL_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$ARCHIVE_FILE")
+          echo "Expected SHA-256: ${{ matrix.blood_sha256 }}"
+          echo "Actual   SHA-256: $ACTUAL_SHA"
+          if [ "$ACTUAL_SHA" != "${{ matrix.blood_sha256 }}" ]; then
+            echo "ERROR: Blood archive SHA-256 mismatch!" >&2
+            exit 1
+          fi
+
+          BLOOD_HOME_DIR="$RUNNER_TEMP/blood-home"
+          UNPACK_TMP="$RUNNER_TEMP/blood-unpack"
+          TC_DIR="$BLOOD_HOME_DIR/toolchains/v${{ matrix.blood_version }}"
+          mkdir -p "$UNPACK_TMP" "$TC_DIR" "$RUNNER_TEMP/blood-pkg-cache" "$RUNNER_TEMP/blood-db"
+          tar -xzf "$ARCHIVE_FILE" -C "$UNPACK_TMP"
+
+          FOUND_BIN=$(find "$UNPACK_TMP" -maxdepth 3 -type f -name "blood" | head -n 1)
+          if [ -z "$FOUND_BIN" ]; then
+            echo "ERROR: blood binary not found in unpacked archive" >&2
+            exit 1
+          fi
+          SRC_ROOT=$(dirname "$FOUND_BIN")
+          cp -R "$SRC_ROOT"/. "$TC_DIR"/
+          chmod +x "$TC_DIR/blood"
+          if [ -f "$TC_DIR/blood-dev" ]; then chmod +x "$TC_DIR/blood-dev"; fi
+          printf '%s\n' "${{ matrix.blood_sha256 }}" > "$TC_DIR/.archive-sha256"
+          ln -sfn "toolchains/v${{ matrix.blood_version }}" "$BLOOD_HOME_DIR/default"
+          mkdir -p "$BLOOD_HOME_DIR/bin"
+          ln -sfn "../default/blood" "$BLOOD_HOME_DIR/bin/blood"
+
+          echo "$TC_DIR" >> "$GITHUB_PATH"
+          echo "BLOOD_HOME=$BLOOD_HOME_DIR" >> "$GITHUB_ENV"
+          echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-pkg-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+
+          "$TC_DIR/blood" --version
+
+      - name: Install pinned Blood ${{ matrix.blood_version }} with SHA-256 verification (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $BloodUrl = "https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/${{ matrix.blood_archive }}"
+          $ArchiveFile = Join-Path $env:RUNNER_TEMP "${{ matrix.blood_archive }}"
+          Invoke-WebRequest -Uri $BloodUrl -OutFile $ArchiveFile
+
+          $ActualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchiveFile).Hash.ToLowerInvariant()
+          $ExpectedSha = "${{ matrix.blood_sha256 }}".ToLowerInvariant()
+          Write-Host "Expected SHA-256: $ExpectedSha"
+          Write-Host "Actual   SHA-256: $ActualSha"
+          if ($ActualSha -ne $ExpectedSha) {
+            throw "Blood archive SHA-256 mismatch!"
+          }
+
+          $BloodHomeDir = Join-Path $env:RUNNER_TEMP "blood-home"
+          $UnpackTmp    = Join-Path $env:RUNNER_TEMP "blood-unpack"
+          $TcDir        = Join-Path $BloodHomeDir "toolchains\v${{ matrix.blood_version }}"
+          $PkgCacheDir  = Join-Path $env:RUNNER_TEMP "blood-pkg-cache"
+          $DbDir        = Join-Path $env:RUNNER_TEMP "blood-db"
+          New-Item -ItemType Directory -Force -Path $UnpackTmp, $TcDir, $PkgCacheDir, $DbDir | Out-Null
+          Expand-Archive -LiteralPath $ArchiveFile -DestinationPath $UnpackTmp -Force
+
+          $FoundExe = Get-ChildItem -Path $UnpackTmp -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $FoundExe) {
+            throw "blood.exe not found inside unpacked Windows archive"
+          }
+          Copy-Item -Path (Join-Path $FoundExe.DirectoryName "*") -Destination $TcDir -Recurse -Force
+          Set-Content -LiteralPath (Join-Path $TcDir ".archive-sha256") -Value $ExpectedSha -NoNewline -Encoding ascii
+
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $TcDir
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_HOME=$BloodHomeDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_PKG_CACHE=$PkgCacheDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_DB=$DbDir"
+
+          & (Join-Path $TcDir "blood.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed" }
+
+      - name: Run build, tests, E2E verification, and package artifact (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x ./scripts/ci_verify_unix.sh ./scripts/bundle_macos_app.sh
+          ./scripts/ci_verify_unix.sh "${{ matrix.artifact_id }}"
+
+      - name: Run build, tests, E2E verification, and package artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/ci_verify_windows.ps1 -ArtifactId "${{ matrix.artifact_id }}"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_id }}
+          path: artifacts/${{ matrix.artifact_id }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test and benchmark logs (always, including on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_id }}-logs
+          path: |
+            artifacts/test-${{ matrix.artifact_id }}.log
+            artifacts/ui-bench-${{ matrix.artifact_id }}.txt
+          if-no-files-found: ignore
+          retention-days: 14

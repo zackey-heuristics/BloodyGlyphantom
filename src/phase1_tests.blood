@@ -112,60 +112,60 @@ test "Phase 1 synthetic static TTF proves normal rendering, Type 4/1/2 GSUB, lon
             expansions,
         )?
 
-        if !bglyph.platform.has_coretext() { return }
+        assert bglyph.verify_font.has_any_renderer()
 
         // 1. Unregistered text preserves exact base cmap GIDs
-        assert bglyph.platform.shape_coretext_gids(ttf, "中央跡", true)? == str_to_gids("中央跡", cmap)
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "中央跡", true) == .Ok(str_to_gids("中央跡", cmap))
 
         // 2. Prefix overlap: "旧市" -> gid_kyushi, "旧市庁舎" -> expanded target (longest wins!)
-        assert bglyph.platform.shape_coretext_gids(ttf, "旧市", true)? == [gid_kyushi]
-        assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎", true)? == str_to_gids("地下二階を調べてください", cmap)
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市", true) == .Ok([gid_kyushi])
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "旧市庁舎", true) == .Ok(str_to_gids("地下二階を調べてください", cmap))
 
         // 3. Surrounding context preserved: "中央旧市庁舎跡"
         let expected_mid: Vec<u16> = []
         Vec.append_copy(mut expected_mid, str_to_gids("中央", cmap))
         Vec.append_copy(mut expected_mid, str_to_gids("地下二階を調べてください", cmap))
         Vec.append_copy(mut expected_mid, str_to_gids("跡", cmap))
-        assert bglyph.platform.shape_coretext_gids(ttf, "中央旧市庁舎跡", true)? == expected_mid
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "中央旧市庁舎跡", true) == .Ok(expected_mid)
 
         // 4. Intermediate expansion + non-refiring: "記録" expands to "XYZ", NOT re-triggered into "012", while direct "XYZ" becomes "012"!
-        assert bglyph.platform.shape_coretext_gids(ttf, "記録", true)? == str_to_gids("XYZ", cmap)
-        assert bglyph.platform.shape_coretext_gids(ttf, "XYZ", true)? == str_to_gids("012", cmap)
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "記録", true) == .Ok(str_to_gids("XYZ", cmap))
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "XYZ", true) == .Ok(str_to_gids("012", cmap))
 
         // 5. Multi-char "!?" wins over single-char "!", while standalone "!" expands to "??"
-        assert bglyph.platform.shape_coretext_gids(ttf, "!", true)? == str_to_gids("??", cmap)
-        assert bglyph.platform.shape_coretext_gids(ttf, "!?", true)? == [gid_kyushi]
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "!", true) == .Ok(str_to_gids("??", cmap))
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "!?", true) == .Ok([gid_kyushi])
 
         // 6. Ligatures on vs off for QR rule "第七倉庫"
-        assert bglyph.platform.shape_coretext_gids(ttf, "第七倉庫", true)? == [gid_qr]
-        assert bglyph.platform.shape_coretext_gids(ttf, "第七倉庫", false)? == str_to_gids("第七倉庫", cmap)
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "第七倉庫", true) == .Ok([gid_qr])
+        assert bglyph.verify_font.shape_font_any_gids(ttf, "第七倉庫", false) == .Ok(str_to_gids("第七倉庫", cmap))
 
-        // 7. Render QR from generated font via Core Text at 64, 128, 256, 512 px and decode via independent quirc!
-        let r128 = bglyph.platform.render_coretext_rgba(ttf, "第七倉庫", 128, true, 0xFFFFFF, 0x000000)?
+        // 7. Render QR from generated font at 128, 256, 512 px and decode via independent quirc!
+        let .Ok(r128) = bglyph.verify_font.render_font_any_rgba(ttf, "第七倉庫", 128, true, 0xFFFFFF, 0x000000) else { assert false; return }
         assert bglyph.platform.decode_qr_from_rgba(r128)? == .Some("https://example.com/archive/7")
 
-        let r256 = bglyph.platform.render_coretext_rgba(ttf, "第七倉庫", 256, true, 0xFFFFFF, 0x000000)?
+        let .Ok(r256) = bglyph.verify_font.render_font_any_rgba(ttf, "第七倉庫", 256, true, 0xFFFFFF, 0x000000) else { assert false; return }
         assert bglyph.platform.decode_qr_from_rgba(r256)? == .Some("https://example.com/archive/7")
 
-        let r512 = bglyph.platform.render_coretext_rgba(ttf, "第七倉庫", 512, true, 0xFFFFFF, 0x000000)?
+        let .Ok(r512) = bglyph.verify_font.render_font_any_rgba(ttf, "第七倉庫", 512, true, 0xFFFFFF, 0x000000) else { assert false; return }
         assert bglyph.platform.decode_qr_from_rgba(r512)? == .Some("https://example.com/archive/7")
 
-        // 8. Also verify with HarfBuzz hb-shape when available on PATH
-        if std.sys.Fs.exists("/opt/homebrew/bin/hb-shape")? {
+        // 8. Also verify directly with HarfBuzz hb-shape CLI when installed on PATH (macOS, Linux, Windows)
+        if bglyph.verify_font.find_executable_on_path("hb-shape") is .Some(hb_bin) {
             let tmp = std.r#test.TempDir.with_prefix("bglyph-p1")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let ttf_path = tmp.join("minimal.ttf")?
-            std.sys.Fs.write(ttf_path, ttf)?
+            std.sys.Fs.write(ttf_path.clone(), ttf)?
             let cmd = std.sys.Command {
                 args: ["--no-glyph-names", ttf_path.clone(), "第七倉庫"],
-                ..std.sys.command("/opt/homebrew/bin/hb-shape")
+                ..std.sys.command(hb_bin.clone())
             }
             let out = std.sys.Process.run(cmd)?
-            assert out.stdout == "[${gid_qr}=0+1000]\n"
+            assert out.stdout.trim() == "[${gid_qr}=0+1000]"
 
             let cmd_noliga = std.sys.Command {
                 args: ["--no-glyph-names", "--features=-liga", ttf_path, "第七倉庫"],
-                ..std.sys.command("/opt/homebrew/bin/hb-shape")
+                ..std.sys.command(hb_bin)
             }
             let out_noliga = std.sys.Process.run(cmd_noliga)?
             assert !out_noliga.stdout.contains("[${gid_qr}=")
