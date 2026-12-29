@@ -94,11 +94,11 @@ priv fn print_stats_row(st: view LatencyStats) needs { std.sys.Stdio } {
 priv fn bench_temp_root() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows {
         if std.sys.Env.var("TEMP") is .Some(t) {
-            if !t.trim().is_empty() { return std.path.join(t.trim(), "bglyph-ui-bench-data") }
+            if !t.trim().is_empty() { return bglyph.model.host_join(t.trim(), "bglyph-ui-bench-data") }
         }
     }
     if std.sys.Env.var("TMPDIR") is .Some(t2) {
-        if !t2.trim().is_empty() { return std.path.join(t2.trim(), "bglyph-ui-bench-data") }
+        if !t2.trim().is_empty() { return bglyph.model.host_join(t2.trim(), "bglyph-ui-bench-data") }
     }
     "/tmp/bglyph-ui-bench-data"
 }
@@ -106,7 +106,7 @@ priv fn bench_temp_root() -> str needs { std.sys.Env } {
 /// Generates a deterministic benchmark project with `rule_count` enabled rules
 /// mixing `text`, `url`, `image` (`assets/plan.png`), and `qr` rules on `BIZUDGothic-Regular.ttf`.
 pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs { std.sys.Env, std.sys.Fs } {
-    let proj_dir = std.path.join(base_dir, "bench_$rule_count")
+    let proj_dir = bglyph.model.host_join(base_dir, "bench_$rule_count")
     let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
         .Ok(p) => p,
         .Err(_) => return "",
@@ -165,7 +165,7 @@ pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs {
         ],
     }
     if bglyph.collab.create_proposal(proj_dir.clone(), proj, prop_req, .En) is .Ok(prop) {
-        let prop_p = std.path.join(proj_dir, "bench.proposal.json")
+        let prop_p = bglyph.model.host_join(proj_dir, "bench.proposal.json")
         let _ = try std.sys.Fs.write_atomic(prop_p, std.bytes.of_str(bglyph.collab.encode_proposal_pretty(prop)))
     }
     proj_path

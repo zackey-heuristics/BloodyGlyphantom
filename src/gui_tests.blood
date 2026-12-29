@@ -285,6 +285,12 @@ test "deliberate out-of-order worker completions, stale result discard after pro
         }
 
         assert normalize_portable_rel_path("assets\\plan.png") == "assets/plan.png"
+        let win_proj_p = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\検証 空白 Windows\\archive\\project.json"
+        let win_dir = bglyph.model.project_dir_of_in(std.path.PathFlavor.Windows, win_proj_p)
+        assert win_dir == "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\検証 空白 Windows\\archive"
+        let win_asset = bglyph.model.resolve_asset_path_in(std.path.PathFlavor.Windows, win_dir.clone(), "assets/plan.png")
+        assert win_asset == "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\検証 空白 Windows\\archive\\assets\\plan.png"
+        assert bglyph.model.portable_relative_path(win_dir, win_asset) == "assets/plan.png"
 
         let s = init_gui_state(.Some(proj_path.clone()), .Some(.En))
         let cmds = ui.Cmds.new<Msg>()

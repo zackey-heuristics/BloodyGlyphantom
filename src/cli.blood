@@ -343,10 +343,10 @@ priv fn cmd_init(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
             let rev = if loaded is .Ok(t) { t.2 } else { "" }
             let artifacts = [
                 proj_path.clone(),
-                std.path.join(dir.clone(), "assets/base.ttf"),
-                std.path.join(dir.clone(), "assets/OFL.txt"),
-                std.path.join(dir.clone(), "assets/plan.png"),
-                std.path.join(dir, "changes.example.json"),
+                bglyph.model.host_join(dir.clone(), "assets/base.ttf"),
+                bglyph.model.host_join(dir.clone(), "assets/OFL.txt"),
+                bglyph.model.host_join(dir.clone(), "assets/plan.png"),
+                bglyph.model.host_join(dir, "changes.example.json"),
             ]
             if json_mode {
                 let dw = std.json.Writer.new()
@@ -578,7 +578,7 @@ priv fn cmd_propose(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
     let encoded = bglyph.collab.encode_proposal_pretty(prop)
     let artifacts: Vec<str> = []
     if out_path is .Some(op) {
-        let parent = (try std.path.parent(op.clone())).ok() ?? ""
+        let parent = bglyph.model.host_parent(op.clone())
         if !parent.is_empty() {
             let _ = try std.sys.Fs.make_dir_all(parent)
         }
@@ -833,7 +833,7 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("PNG_ENCODE_FAILED", "--out", "PNG encoding failed"))
     }
 
-    let parent = (try std.path.parent(out_png.clone())).ok() ?? ""
+    let parent = bglyph.model.host_parent(out_png.clone())
     if !parent.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(parent)
     }
@@ -1039,14 +1039,14 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
     let artifacts: Vec<str> = []
 
     if want_ttf {
-        let p = std.path.join(out_dir.clone(), "$stem.ttf")
+        let p = bglyph.model.host_join(out_dir.clone(), "$stem.ttf")
         if (try std.sys.Fs.write_atomic(p.clone(), ttf_only.ttf_bytes)).is_err() {
             return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
         }
         artifacts.push(p)
     }
     if want_woff2 {
-        let p = std.path.join(out_dir.clone(), "$stem.woff2")
+        let p = bglyph.model.host_join(out_dir.clone(), "$stem.woff2")
         if (try std.sys.Fs.write_atomic(p.clone(), woff2_bytes)).is_err() {
             return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
         }
@@ -1055,7 +1055,7 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
 
     let lic_files = bglyph.compiler.collect_distribution_license_files(dir, proj, ttf_only.base_metadata)
     for lf in lic_files {
-        let lp = std.path.join(out_dir.clone(), lf.filename)
+        let lp = bglyph.model.host_join(out_dir.clone(), lf.filename)
         if (try std.sys.Fs.write_atomic(lp.clone(), lf.contents)).is_ok() {
             artifacts.push(lp)
         }

@@ -52,7 +52,7 @@ pub fn find_executable_on_path(binary: str) -> Option<str> needs { std.sys.Env, 
             let dir = raw_dir.trim()
             if dir.is_empty() { continue }
             for suf in suffixes {
-                let cand = std.path.join(dir, "$binary$suf")
+                let cand = bglyph.model.host_join(dir, "$binary$suf")
                 if (try std.sys.Fs.exists(cand)).ok() ?? false {
                     return .Some(cand)
                 }
@@ -61,7 +61,7 @@ pub fn find_executable_on_path(binary: str) -> Option<str> needs { std.sys.Env, 
     }
     if !is_win {
         for fallback_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-            let cand = std.path.join(fallback_dir, binary)
+            let cand = bglyph.model.host_join(fallback_dir, binary)
             if (try std.sys.Fs.exists(cand)).ok() ?? false {
                 return .Some(cand)
             }
@@ -170,7 +170,7 @@ pub fn shape_font_any_with_cfg(
     }
     let tag = std.enc.hex_str(std.hash.blake3(raw_ttf)[0..8])
     let stamp = std.perf.now_ns()
-    let tmp_path = std.path.join(cfg.temp_dir.clone(), "bglyph_hb_${tag}_$stamp.ttf")
+    let tmp_path = bglyph.model.host_join(cfg.temp_dir.clone(), "bglyph_hb_${tag}_$stamp.ttf")
     if (try std.sys.Fs.write(tmp_path.clone(), raw_ttf)).is_err() {
         return .Err("Failed to write temporary font for hb-shape at '$tmp_path'")
     }
@@ -460,25 +460,21 @@ pub fn find_sample_base_font_dir() -> Option<str> needs { std.sys.Env, std.sys.F
     candidates.push("../../assets/sample")
     if std.os.argv0_bytes() is .Some(arg0_b) {
         let arg0 = std.text.from_utf8_lossy(arg0_b.view_of())
-        let exe_path = if (try std.path.parent(arg0.clone())).ok() is .Some(p0) {
-            if !p0.is_empty() {
-                arg0
-            } else {
-                find_executable_on_path(arg0.clone()) ?? arg0
-            }
-        } else {
+        let p0 = bglyph.model.host_parent(arg0.clone())
+        let exe_path = if !p0.is_empty() {
             arg0
+        } else {
+            find_executable_on_path(arg0.clone()) ?? arg0
         }
-        if (try std.path.parent(exe_path)).ok() is .Some(bin_dir) {
-            if !bin_dir.is_empty() {
-                candidates.push(std.path.join(bin_dir.clone(), "assets/sample"))
-                candidates.push(std.path.join(bin_dir.clone(), "../assets/sample"))
-                candidates.push(std.path.join(bin_dir, "../Resources/assets/sample"))
-            }
+        let bin_dir = bglyph.model.host_parent(exe_path)
+        if !bin_dir.is_empty() {
+            candidates.push(bglyph.model.host_join(bin_dir.clone(), "assets/sample"))
+            candidates.push(bglyph.model.host_join(bin_dir.clone(), "../assets/sample"))
+            candidates.push(bglyph.model.host_join(bin_dir, "../Resources/assets/sample"))
         }
     }
     for dir in candidates {
-        let ttf = std.path.join(dir, "BIZUDGothic-Regular.ttf")
+        let ttf = bglyph.model.host_join(dir, "BIZUDGothic-Regular.ttf")
         if (try std.sys.Fs.exists(ttf)).ok() ?? false {
             return .Some(dir.clone())
         }
@@ -491,7 +487,7 @@ pub fn init_sample_project(
     target_dir: str,
     lang: bglyph.i18n.Lang,
 ) -> Result<str, bglyph.model.Diagnostic> needs { std.sys.Env, std.sys.Fs } {
-    let assets_dir = std.path.join(target_dir.clone(), "assets")
+    let assets_dir = bglyph.model.host_join(target_dir.clone(), "assets")
     if (try std.sys.Fs.make_dir_all(assets_dir.clone())).is_err() {
         return .Err(bglyph.model.Diagnostic {
             severity: .Error,
@@ -503,11 +499,11 @@ pub fn init_sample_project(
         })
     }
 
-    let base_dst = std.path.join(assets_dir.clone(), "base.ttf")
-    let ofl_dst = std.path.join(assets_dir.clone(), "OFL.txt")
+    let base_dst = bglyph.model.host_join(assets_dir.clone(), "base.ttf")
+    let ofl_dst = bglyph.model.host_join(assets_dir.clone(), "OFL.txt")
     if find_sample_base_font_dir() is .Some(sample_dir) {
-        let src_ttf = std.path.join(sample_dir.clone(), "BIZUDGothic-Regular.ttf")
-        let src_ofl = std.path.join(sample_dir, "OFL.txt")
+        let src_ttf = bglyph.model.host_join(sample_dir.clone(), "BIZUDGothic-Regular.ttf")
+        let src_ofl = bglyph.model.host_join(sample_dir, "OFL.txt")
         let _ = try std.sys.Fs.copy_file(src_ttf, base_dst)
         if (try std.sys.Fs.exists(src_ofl)).ok() ?? false {
             let _ = try std.sys.Fs.copy_file(src_ofl, ofl_dst)
@@ -533,7 +529,7 @@ pub fn init_sample_project(
             suggestion: "",
         }),
     }
-    let plan_dst = std.path.join(assets_dir, "plan.png")
+    let plan_dst = bglyph.model.host_join(assets_dir, "plan.png")
     if (try std.sys.Fs.write_atomic(plan_dst, plan_png)).is_err() {
         return .Err(bglyph.model.Diagnostic {
             severity: .Error,
@@ -592,7 +588,7 @@ pub fn init_sample_project(
         extra_json: [],
     }
 
-    let proj_path = std.path.join(target_dir.clone(), "project.json")
+    let proj_path = bglyph.model.host_join(target_dir.clone(), "project.json")
     let pretty = bglyph.model.encode_project_pretty(sample_proj)
     if (try std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(pretty))).is_err() {
         return .Err(bglyph.model.Diagnostic {
@@ -643,7 +639,7 @@ pub fn init_sample_project(
     }
     if (try std.json.format_pretty(cw.finish())).ok() is .Some(changes_pretty) {
         if !changes_pretty.is_empty() {
-            let changes_path = std.path.join(target_dir, "changes.example.json")
+            let changes_path = bglyph.model.host_join(target_dir, "changes.example.json")
             let _ = try std.sys.Fs.write_atomic(changes_path, std.bytes.of_str("$changes_pretty\n"))
         }
     }
@@ -662,8 +658,8 @@ pub fn verify_built_fonts(
 ) -> VerifyReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, bglyph.platform.PlatformSys } {
     let diags: Vec<bglyph.model.Diagnostic> = []
     let stem = bglyph.compiler.output_font_stem(proj.font.family)
-    let ttf_path = std.path.join(dist_dir.clone(), "$stem.ttf")
-    let woff2_path = std.path.join(dist_dir.clone(), "$stem.woff2")
+    let ttf_path = bglyph.model.host_join(dist_dir.clone(), "$stem.ttf")
+    let woff2_path = bglyph.model.host_join(dist_dir.clone(), "$stem.woff2")
 
     let ttf_exists = (try std.sys.Fs.exists(ttf_path)).ok() ?? false
     let woff2_exists = (try std.sys.Fs.exists(woff2_path)).ok() ?? false
@@ -730,7 +726,7 @@ pub fn verify_built_fonts(
             let lic_ok = rt.metadata.license_description == bp.metadata.license_description
             let url_ok = rt.metadata.license_url == bp.metadata.license_url
             let not_mit_overwritten = bp.metadata.license_description.contains("MIT") || !rt.metadata.license_description.contains("MIT License")
-            let notice_exists = (try std.sys.Fs.exists(std.path.join(dist_dir, "FONT_LICENSE_NOTICE.txt"))).ok() ?? false
+            let notice_exists = (try std.sys.Fs.exists(bglyph.model.host_join(dist_dir, "FONT_LICENSE_NOTICE.txt"))).ok() ?? false
             license_preserved = copy_ok && lic_ok && url_ok && not_mit_overwritten && notice_exists
             if !license_preserved {
                 diags.push(bglyph.model.Diagnostic {

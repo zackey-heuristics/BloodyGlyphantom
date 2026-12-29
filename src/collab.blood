@@ -810,9 +810,9 @@ pub fn apply_proposal_locked(
     let new_rev = bglyph.model.compute_project_revision(project_dir, next_proj)
 
     if !dry_run {
-        let hist_dir = std.path.join(project_dir, ".bglyph/history")
+        let hist_dir = bglyph.model.host_join(project_dir, ".bglyph/history")
         let _ = try std.sys.Fs.make_dir_all(hist_dir)
-        let undo_path = std.path.join(hist_dir, "undo_latest.json")
+        let undo_path = bglyph.model.host_join(hist_dir, "undo_latest.json")
         let uw = std.json.Writer.new()
         uw.object { mut uw =>
             uw.field_u64("schemaVersion", 1)
@@ -921,7 +921,7 @@ pub fn undo_last_apply(
     defer std.sys.Fs.Lock.release(move lock)
 
     let project_dir = bglyph.model.project_dir_of(project_path)
-    let undo_path = std.path.join(project_dir, ".bglyph/history/undo_latest.json")
+    let undo_path = bglyph.model.host_join(project_dir, ".bglyph/history/undo_latest.json")
     let exists = (try std.sys.Fs.exists(undo_path)).ok() ?? false
     if !exists {
         return .Err((2, [bglyph.model.Diagnostic {

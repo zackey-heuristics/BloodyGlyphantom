@@ -1814,10 +1814,10 @@ pub fn collect_distribution_license_files(
 
     // Copy sibling license file from the base font's directory if present (e.g. OFL.txt, LICENSE.txt, LICENSE)
     let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
-    let base_dir = (try std.path.parent(base_full)).ok() ?? "."
+    let base_dir = bglyph.model.host_parent(base_full)
     let eff_base_dir = if base_dir.is_empty() { "." } else { base_dir }
     for cand in ["OFL.txt", "LICENSE.txt", "LICENSE", "FONT_LICENSE.txt"] {
-        let p = std.path.join(eff_base_dir, cand)
+        let p = bglyph.model.host_join(eff_base_dir, cand)
         let ex = (try std.sys.Fs.exists(p)).ok() ?? false
         if ex {
             if (try std.sys.Fs.read(p)).ok() is .Some(raw) {

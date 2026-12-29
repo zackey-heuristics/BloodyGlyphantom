@@ -670,7 +670,7 @@ pub fn scan_proposals_in_dir(mut s: GuiState, dir: str) needs { std.sys.Fs } {
     let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return }
     for ent in entries {
         if ent.name.ends_with(".proposal.json") {
-            let full = std.path.join(dir, ent.name)
+            let full = bglyph.model.host_join(dir, ent.name)
             if (try std.sys.Fs.read_text(full)).ok() is .Some(txt) {
                 if bglyph.collab.parse_proposal(txt, full, s.lang) is .Ok(prop) {
                     let sel = Vec.filled(prop.operations.len(), true)
@@ -999,8 +999,8 @@ pub fn execute_export_job(
                 }
             }
             let stem = bglyph.compiler.output_font_stem(job.project.font.family)
-            let ttf_p = std.path.join(job.out_dir.clone(), "$stem.ttf")
-            let w2_p = std.path.join(job.out_dir.clone(), "$stem.woff2")
+            let ttf_p = bglyph.model.host_join(job.out_dir.clone(), "$stem.ttf")
+            let w2_p = bglyph.model.host_join(job.out_dir.clone(), "$stem.woff2")
             if (try std.sys.Fs.write_atomic(ttf_p.clone(), ttf_res.ttf_bytes)).is_err()
                 || (try std.sys.Fs.write_atomic(w2_p.clone(), w2_bytes)).is_err()
             {
@@ -1021,7 +1021,7 @@ pub fn execute_export_job(
                 ttf_res.base_metadata,
             )
             for lf in lic_files {
-                let _ = try std.sys.Fs.write_atomic(std.path.join(job.out_dir, lf.filename), lf.contents)
+                let _ = try std.sys.Fs.write_atomic(bglyph.model.host_join(job.out_dir, lf.filename), lf.contents)
             }
             ExportResult {
                 ok: true,
@@ -1205,7 +1205,7 @@ pub fn gui_update(
         },
         .NewSampleProject => {
             if bglyph.platform.pick_open_path("Choose Folder for New Sample Project", .None, [], true) is .Some(folder) {
-                let target_dir = std.path.join(folder, "archive")
+                let target_dir = bglyph.model.host_join(folder, "archive")
                 match bglyph.verify_font.init_sample_project(target_dir, s.lang) {
                     .Ok(pp) => load_project_into_state(mut s, pp),
                     .Err(d) => {
@@ -1270,7 +1270,7 @@ pub fn gui_update(
                 let new_exists = (try std.sys.Fs.exists(new_base_full)).ok() ?? false
                 let cur_exists = (try std.sys.Fs.exists(cur_base_full)).ok() ?? false
                 if !new_exists && cur_exists {
-                    let _ = try std.sys.Fs.make_dir_all(std.path.join(dest_dir, "assets"))
+                    let _ = try std.sys.Fs.make_dir_all(bglyph.model.host_join(dest_dir, "assets"))
                     let _ = try std.sys.Fs.copy_file(cur_base_full, new_base_full)
                     s.project.font.base = "assets/base.ttf"
                 }
@@ -1417,14 +1417,14 @@ pub fn gui_update(
                 false,
             )
             if picked is .Some(chosen) {
-                let rel = normalize_portable_rel_path(std.path.relative(s.project_dir.clone(), chosen.clone()))
+                let rel = normalize_portable_rel_path(bglyph.model.portable_relative_path(s.project_dir.clone(), chosen.clone()))
                 push_undo_snapshot(mut s)
                 if bglyph.model.is_safe_relative_path(rel.clone()) {
                     s.project.font.base = rel
                 } else {
-                    let assets_dir = std.path.join(s.project_dir.clone(), "assets")
+                    let assets_dir = bglyph.model.host_join(s.project_dir.clone(), "assets")
                     let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
-                    let dst = std.path.join(assets_dir, "base.ttf")
+                    let dst = bglyph.model.host_join(assets_dir, "base.ttf")
                     let _ = try std.sys.Fs.copy_file(chosen, dst)
                     s.project.font.base = "assets/base.ttf"
                 }
@@ -1629,14 +1629,14 @@ pub fn gui_update(
                     false,
                 )
                 if picked is .Some(chosen) {
-                    let rel = normalize_portable_rel_path(std.path.relative(s.project_dir.clone(), chosen.clone()))
+                    let rel = normalize_portable_rel_path(bglyph.model.portable_relative_path(s.project_dir.clone(), chosen.clone()))
                     let final_rel = if bglyph.model.is_safe_relative_path(rel.clone()) {
                         rel
                     } else {
-                        let assets_dir = std.path.join(s.project_dir.clone(), "assets")
+                        let assets_dir = bglyph.model.host_join(s.project_dir.clone(), "assets")
                         let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
                         let fname = file_basename_any_sep(chosen.clone())
-                        let dst = std.path.join(assets_dir, fname.clone())
+                        let dst = bglyph.model.host_join(assets_dir, fname.clone())
                         let _ = try std.sys.Fs.copy_file(chosen, dst)
                         "assets/$fname"
                     }
