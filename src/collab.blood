@@ -1,0 +1,1012 @@
+namespace bglyph.collab
+
+@derive(Eq, Show)
+pub struct RulePatch {
+    pub enabled: Option<bool>
+    pub input: Option<str>
+    pub output: Option<bglyph.model.RuleOutput>
+}
+
+@derive(Eq, Show)
+pub enum ChangeOp {
+    Add { rule: bglyph.model.Rule }
+    Update { id: str, patch: RulePatch }
+    Remove { id: str }
+}
+
+pub fn ChangeOp.op_name(op: view ChangeOp) -> str {
+    match op {
+        .Add { .. } => "add",
+        .Update { .. } => "update",
+        .Remove { .. } => "remove",
+    }
+}
+
+pub fn ChangeOp.target_id(op: view ChangeOp) -> str {
+    match op {
+        .Add { rule } => rule.id.clone(),
+        .Update { id, .. } => id.clone(),
+        .Remove { id } => id.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct ChangeRequest {
+    pub schema_version: u64
+    pub base_revision: str
+    pub operations: Vec<ChangeOp>
+}
+
+@derive(Eq, Show)
+pub struct RuleDiffEntry {
+    pub op: str
+    pub rule_id: str
+    pub before: Option<bglyph.model.Rule>
+    pub after: Option<bglyph.model.Rule>
+}
+
+@derive(Eq, Show)
+pub struct Proposal {
+    pub schema_version: u64
+    pub proposal_id: str
+    pub base_revision: str
+    pub operations: Vec<ChangeOp>
+    pub changes: Vec<RuleDiffEntry>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+pub struct DiffSummary {
+    pub current_revision: str
+    pub proposal_base_revision: str
+    pub is_conflict: bool
+    pub changes: Vec<RuleDiffEntry>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+pub struct ApplyOutcome {
+    pub dry_run: bool
+    pub previous_revision: str
+    pub new_revision: str
+    pub applied_rule_ids: Vec<str>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+priv fn parse_change_op(val: view std.json.Value, idx: u64, lang: bglyph.i18n.Lang) -> Result<ChangeOp, bglyph.model.Diagnostic> {
+    let field = "operations[$idx]"
+    if !val.is_object() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field,
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["operations[$idx]", "expected object"]),
+            suggestion: "",
+        })
+    }
+    let .Some(op_v) = val.get_view("op") else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "$field.op",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.op"]),
+            suggestion: "",
+        })
+    }
+    let .Some(op_s) = op_v.as_str() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "$field.op",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.op", "expected string"]),
+            suggestion: "",
+        })
+    }
+
+    match op_s {
+        "add" => {
+            let .Some(rv) = val.get_view("rule") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: "",
+                    field: "$field.rule",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.rule"]),
+                    suggestion: "",
+                })
+            }
+            let rule = match bglyph.model.parse_rule_value(rv, "$field.rule", lang) {
+                .Ok(r) => r,
+                .Err(d) => return .Err(d),
+            }
+            .Ok(ChangeOp.Add { rule })
+        },
+        "update" => {
+            let .Some(id_v) = val.get_view("id") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.id"]),
+                    suggestion: "",
+                })
+            }
+            let .Some(id) = id_v.as_str() else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_SCHEMA",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.id", "expected string"]),
+                    suggestion: "",
+                })
+            }
+            let .Some(set_v) = val.get_view("set") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: id,
+                    field: "$field.set",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.set"]),
+                    suggestion: "",
+                })
+            }
+            if !set_v.is_object() {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_SCHEMA",
+                    rule_id: id,
+                    field: "$field.set",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "expected object"]),
+                    suggestion: "",
+                })
+            }
+            let en_opt: Option<bool> = if set_v.get_view("enabled") is .Some(ev) {
+                let .Some(b) = ev.as_bool() else {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "INVALID_SCHEMA",
+                        rule_id: id,
+                        field: "$field.set.enabled",
+                        message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set.enabled", "expected boolean"]),
+                        suggestion: "",
+                    })
+                }
+                .Some(b)
+            } else {
+                .None
+            }
+            let in_opt: Option<str> = if set_v.get_view("input") is .Some(iv) {
+                let .Some(s) = iv.as_str() else {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "INVALID_SCHEMA",
+                        rule_id: id,
+                        field: "$field.set.input",
+                        message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set.input", "expected string"]),
+                        suggestion: "",
+                    })
+                }
+                .Some(s)
+            } else {
+                .None
+            }
+            let out_opt: Option<bglyph.model.RuleOutput> = if set_v.get_view("output") is .Some(ov) {
+                let parsed_o = match bglyph.model.parse_rule_output_value(ov, id.clone(), "$field.set.output", lang) {
+                    .Ok(o) => o,
+                    .Err(d) => return .Err(d),
+                }
+                .Some(parsed_o)
+            } else {
+                .None
+            }
+            if en_opt.is_none() && in_opt.is_none() && out_opt.is_none() {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "EMPTY_UPDATE_SET",
+                    rule_id: id,
+                    field: "$field.set",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "must specify at least one of enabled, input, or output"]),
+                    suggestion: "",
+                })
+            }
+            .Ok(ChangeOp.Update {
+                id,
+                patch: RulePatch { enabled: en_opt, input: in_opt, output: out_opt },
+            })
+        },
+        "remove" => {
+            let .Some(id_v) = val.get_view("id") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.id"]),
+                    suggestion: "",
+                })
+            }
+            let .Some(id) = id_v.as_str() else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_SCHEMA",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.id", "expected string"]),
+                    suggestion: "",
+                })
+            }
+            .Ok(ChangeOp.Remove { id })
+        },
+        _ => .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_OPERATION",
+            rule_id: "",
+            field: "$field.op",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.op", "expected add, update, or remove"]),
+            suggestion: "",
+        }),
+    }
+}
+
+pub fn parse_change_request(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<ChangeRequest, bglyph.model.Diagnostic> {
+    let root = std.json.Value.parse(text) catch {
+        _ => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_JSON",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "malformed JSON"]),
+            suggestion: "",
+        }),
+    }
+    if !root.is_object() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "expected object"]),
+            suggestion: "",
+        })
+    }
+    let .Some(sv_v) = root.get_view("schemaVersion") else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "schemaVersion",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["schemaVersion"]),
+            suggestion: "",
+        })
+    }
+    let sv = sv_v.as_i64() ?? -1
+    if sv != 1 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSUPPORTED_SCHEMA_VERSION",
+            rule_id: "",
+            field: "schemaVersion",
+            message: bglyph.i18n.fmt(lang, "diag.schema_version", [sv_v.encode()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.schema_version.fix"),
+        })
+    }
+    let .Some(br_v) = root.get_view("baseRevision") else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "baseRevision",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["baseRevision"]),
+            suggestion: "",
+        })
+    }
+    let .Some(base_rev) = br_v.as_str() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "baseRevision",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["baseRevision", "expected string"]),
+            suggestion: "",
+        })
+    }
+    let .Some(ops_v) = root.get_view("operations") else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "operations",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["operations"]),
+            suggestion: "",
+        })
+    }
+    if !ops_v.is_array() || ops_v.len() == 0 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "operations",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["operations", "expected non-empty array"]),
+            suggestion: "",
+        })
+    }
+
+    let ops: Vec<ChangeOp> = Vec.with_capacity(ops_v.len())
+    for i in 0..ops_v.len() {
+        if ops_v.at_view(i) is .Some(ov) {
+            let op = match parse_change_op(ov, i, lang) {
+                .Ok(o) => o,
+                .Err(d) => return .Err(d),
+            }
+            ops.push(move op)
+        }
+    }
+
+    .Ok(ChangeRequest {
+        schema_version: 1,
+        base_revision: base_rev,
+        operations: move ops,
+    })
+}
+
+priv fn should_include_id(filter_ids: view Option<Vec<str>>, target_id: str) -> bool {
+    let .Some(ids) = filter_ids else { return true }
+    for id in ids {
+        if id == target_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies `ops` (optionally filtered to `only_ids`) onto a cloned `Project` without mutating the input.
+pub fn apply_ops_in_memory(
+    proj: view bglyph.model.Project,
+    ops: [ChangeOp],
+    only_ids: view Option<Vec<str>>,
+    lang: bglyph.i18n.Lang,
+) -> Result<(bglyph.model.Project, Vec<RuleDiffEntry>), bglyph.model.Diagnostic> {
+    let next_rules = proj.rules.clone()
+    let diffs: Vec<RuleDiffEntry> = []
+
+    for op in ops {
+        let tid = op.target_id()
+        if !should_include_id(only_ids, tid) {
+            continue
+        }
+        match op {
+            .Add { rule } => {
+                for existing in next_rules {
+                    if existing.id == rule.id {
+                        return .Err(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "DUPLICATE_RULE_ID",
+                            rule_id: rule.id.clone(),
+                            field: "operations",
+                            message: bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
+                        })
+                    }
+                }
+                diffs.push(RuleDiffEntry {
+                    op: "add",
+                    rule_id: rule.id.clone(),
+                    before: .None,
+                    after: .Some(rule.clone()),
+                })
+                next_rules.push(rule.clone())
+            },
+            .Update { id, patch } => {
+                let found_idx: Option<u64> = .None
+                for i in 0..next_rules.len() {
+                    if next_rules[i].id == id {
+                        found_idx = .Some(i)
+                        break
+                    }
+                }
+                let .Some(ix) = found_idx else {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "UNKNOWN_RULE_ID",
+                        rule_id: id.clone(),
+                        field: "operations",
+                        message: bglyph.i18n.fmt(lang, "diag.unknown_rule_id", [id.clone()]),
+                        suggestion: "",
+                    })
+                }
+                let old_rule = next_rules[ix].clone()
+                let updated = bglyph.model.Rule {
+                    id: old_rule.id.clone(),
+                    enabled: patch.enabled ?? old_rule.enabled,
+                    input: if patch.input is .Some(inp) { inp.clone() } else { old_rule.input.clone() },
+                    output: if patch.output is .Some(outp) { outp.clone() } else { old_rule.output.clone() },
+                    extra_json: old_rule.extra_json.clone(),
+                }
+                diffs.push(RuleDiffEntry {
+                    op: "update",
+                    rule_id: id.clone(),
+                    before: .Some(old_rule),
+                    after: .Some(updated.clone()),
+                })
+                next_rules[ix] = move updated
+            },
+            .Remove { id } => {
+                let found_idx: Option<u64> = .None
+                for i in 0..next_rules.len() {
+                    if next_rules[i].id == id {
+                        found_idx = .Some(i)
+                        break
+                    }
+                }
+                let .Some(ix) = found_idx else {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "UNKNOWN_RULE_ID",
+                        rule_id: id.clone(),
+                        field: "operations",
+                        message: bglyph.i18n.fmt(lang, "diag.unknown_rule_id", [id.clone()]),
+                        suggestion: "",
+                    })
+                }
+                let old_rule = next_rules[ix].clone()
+                let rebuilt: Vec<bglyph.model.Rule> = Vec.with_capacity(next_rules.len() - 1)
+                for k in 0..next_rules.len() {
+                    if k != ix {
+                        rebuilt.push(next_rules[k].clone())
+                    }
+                }
+                next_rules = move rebuilt
+                diffs.push(RuleDiffEntry {
+                    op: "remove",
+                    rule_id: id.clone(),
+                    before: .Some(old_rule),
+                    after: .None,
+                })
+            },
+        }
+    }
+
+    let next_proj = bglyph.model.Project {
+        schema_version: proj.schema_version,
+        font: proj.font.clone(),
+        rules: move next_rules,
+        extra_json: proj.extra_json.clone(),
+    }
+    .Ok((next_proj, diffs))
+}
+
+pub fn write_change_op_json(mut w: std.json.Writer, op: view ChangeOp) {
+    w.object { mut w =>
+        match op {
+            .Add { rule } => {
+                w.field_str("op", "add")
+                w.key("rule")
+                bglyph.model.write_rule_json(mut w, rule)
+            },
+            .Update { id, patch } => {
+                w.field_str("op", "update")
+                w.field_str("id", id)
+                w.key("set")
+                w.object { mut w =>
+                    if patch.enabled is .Some(b) {
+                        w.field_bool("enabled", b)
+                    }
+                    if patch.input is .Some(inp) {
+                        w.field_str("input", inp)
+                    }
+                    if patch.output is .Some(outp) {
+                        w.key("output")
+                        bglyph.model.write_rule_output_json(mut w, outp)
+                    }
+                }
+            },
+            .Remove { id } => {
+                w.field_str("op", "remove")
+                w.field_str("id", id)
+            },
+        }
+    }
+}
+
+pub fn write_diagnostic_json(mut w: std.json.Writer, d: view bglyph.model.Diagnostic) {
+    w.object { mut w =>
+        w.field_str("severity", d.severity.as_str())
+        w.field_str("code", d.code)
+        w.field_str("ruleId", d.rule_id)
+        w.field_str("field", d.field)
+        w.field_str("message", d.message)
+        w.field_str("suggestion", d.suggestion)
+    }
+}
+
+pub fn write_rule_diff_json(mut w: std.json.Writer, diff: view RuleDiffEntry) {
+    w.object { mut w =>
+        w.field_str("op", diff.op)
+        w.field_str("ruleId", diff.rule_id)
+        w.key("before")
+        if diff.before is .Some(b) {
+            bglyph.model.write_rule_json(mut w, b)
+        } else {
+            w.null()
+        }
+        w.key("after")
+        if diff.after is .Some(a) {
+            bglyph.model.write_rule_json(mut w, a)
+        } else {
+            w.null()
+        }
+    }
+}
+
+pub fn encode_proposal_pretty(prop: view Proposal) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("schemaVersion", prop.schema_version)
+        w.field_str("proposalId", prop.proposal_id)
+        w.field_str("baseRevision", prop.base_revision)
+        w.key("operations")
+        w.array { mut w =>
+            for op in prop.operations {
+                write_change_op_json(mut w, op)
+            }
+        }
+        w.key("changes")
+        w.array { mut w =>
+            for ch in prop.changes {
+                write_rule_diff_json(mut w, ch)
+            }
+        }
+        w.key("diagnostics")
+        w.array { mut w =>
+            for d in prop.diagnostics {
+                write_diagnostic_json(mut w, d)
+            }
+        }
+    }
+    let compact = w.finish()
+    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+    if pretty.ends_with("\n") {
+        pretty
+    } else {
+        let s = pretty
+        s.push("\n")
+        s
+    }
+}
+
+pub fn parse_proposal(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<Proposal, bglyph.model.Diagnostic> {
+    let req = match parse_change_request(text, source_name, lang) {
+        .Ok(r) => r,
+        .Err(d) => return .Err(d),
+    }
+    let root = std.json.Value.parse(text) catch {
+        _ => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_JSON",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "malformed JSON"]),
+            suggestion: "",
+        }),
+    }
+    let pid: str = if root.get_view("proposalId") is .Some(pv) {
+        pv.as_str() ?? "prop_unknown"
+    } else {
+        "prop_unknown"
+    }
+    let changes: Vec<RuleDiffEntry> = []
+    if root.get_view("changes") is .Some(cv) {
+        if cv.is_array() {
+            for i in 0..cv.len() {
+                if cv.at_view(i) is .Some(item) {
+                    let op_s = if item.get_view("op") is .Some(ov) { ov.as_str() ?? "update" } else { "update" }
+                    let rid_s = if item.get_view("ruleId") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+                    let before_opt: Option<bglyph.model.Rule> = if item.get_view("before") is .Some(bv) {
+                        if bv.is_null() {
+                            .None
+                        } else {
+                            (bglyph.model.parse_rule_value(bv, "changes[$i].before", lang)).ok()
+                        }
+                    } else {
+                        .None
+                    }
+                    let after_opt: Option<bglyph.model.Rule> = if item.get_view("after") is .Some(av) {
+                        if av.is_null() {
+                            .None
+                        } else {
+                            (bglyph.model.parse_rule_value(av, "changes[$i].after", lang)).ok()
+                        }
+                    } else {
+                        .None
+                    }
+                    changes.push(RuleDiffEntry {
+                        op: op_s,
+                        rule_id: rid_s,
+                        before: move before_opt,
+                        after: move after_opt,
+                    })
+                }
+            }
+        }
+    }
+    .Ok(Proposal {
+        schema_version: 1,
+        proposal_id: pid,
+        base_revision: req.base_revision,
+        operations: req.operations,
+        changes: move changes,
+        diagnostics: [],
+    })
+}
+
+/// Validates a `ChangeRequest` against `proj` (including `baseRevision` conflict check and full
+/// font/rule validation of the resulting state) without modifying `project.json`.
+pub fn create_proposal(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    req: view ChangeRequest,
+    lang: bglyph.i18n.Lang,
+) -> Result<Proposal, (u8, Vec<bglyph.model.Diagnostic>)> needs { std.sys.Fs } {
+    let current_rev = bglyph.model.compute_project_revision(project_dir, proj)
+    if req.base_revision != current_rev {
+        let conflict = bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "REVISION_CONFLICT",
+            rule_id: "",
+            field: "baseRevision",
+            message: bglyph.i18n.fmt(lang, "diag.conflict", [req.base_revision.clone(), current_rev]),
+            suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+        }
+        return .Err((4, [conflict]))
+    }
+
+    let no_filter: Option<Vec<str>> = .None
+    let (next_proj, diffs) = match apply_ops_in_memory(proj, req.operations, no_filter, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => return .Err((2, [d])),
+    }
+
+    let report = bglyph.compiler.validate_project(project_dir, next_proj, lang)
+    if bglyph.model.has_errors(report.diagnostics) {
+        return .Err((2, report.diagnostics))
+    }
+
+    // Deterministic proposalId from baseRevision + encoded operations
+    let h = std.hash.Blake3.new()
+    h.update(b"bglyph-proposal-v1:")
+    h.update(std.bytes.of_str(req.base_revision))
+    let w = std.json.Writer.new()
+    w.array { mut w =>
+        for op in req.operations {
+            write_change_op_json(mut w, op)
+        }
+    }
+    h.update(std.bytes.of_str(w.finish()))
+    let digest = h.finish()
+    let prop_id = "prop1_${std.enc.hex_str(digest[0..12])}"
+
+    .Ok(Proposal {
+        schema_version: 1,
+        proposal_id: prop_id,
+        base_revision: req.base_revision.clone(),
+        operations: req.operations.clone(),
+        changes: move diffs,
+        diagnostics: report.diagnostics,
+    })
+}
+
+pub fn diff_proposal(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    prop: view Proposal,
+    lang: bglyph.i18n.Lang,
+) -> DiffSummary needs { std.sys.Fs } {
+    let current_rev = bglyph.model.compute_project_revision(project_dir, proj)
+    let is_conflict = prop.base_revision != current_rev
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if is_conflict {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "REVISION_CONFLICT",
+            rule_id: "",
+            field: "baseRevision",
+            message: bglyph.i18n.fmt(lang, "diag.conflict", [prop.base_revision.clone(), current_rev.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+        })
+    }
+
+    let no_filter: Option<Vec<str>> = .None
+    let changes: Vec<RuleDiffEntry> = match apply_ops_in_memory(proj, prop.operations, no_filter, lang) {
+        .Ok(pair) => {
+            let vrep = bglyph.compiler.validate_project(project_dir, pair.0, lang)
+            for d in move vrep.diagnostics {
+                diags.push(move d)
+            }
+            pair.1
+        },
+        .Err(d) => {
+            diags.push(d)
+            prop.changes.clone()
+        },
+    }
+
+    DiffSummary {
+        current_revision: current_rev,
+        proposal_base_revision: prop.base_revision.clone(),
+        is_conflict,
+        changes: move changes,
+        diagnostics: move diags,
+    }
+}
+
+/// Atomically applies a proposal (or `only_ids` subset) under an exclusive advisory file lock,
+/// re-reading `project.json` and assets from disk to detect concurrent edits, and saving an undo snapshot.
+pub fn apply_proposal_locked(
+    project_path: str,
+    prop: view Proposal,
+    only_ids: view Option<Vec<str>>,
+    dry_run: bool,
+    lang: bglyph.i18n.Lang,
+) -> Result<ApplyOutcome, (u8, Vec<bglyph.model.Diagnostic>)> needs { std.sys.Fs } {
+    let lock_file = "${project_path}.lock"
+    let lock = std.sys.Fs.lock_path(lock_file, .Exclusive) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "LOCK_FAILED",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [lock_file, "could not acquire exclusive lock"]),
+            suggestion: "",
+        }])),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let raw_text = std.sys.Fs.read_text(project_path) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PROJECT_READ_FAILED",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.file_not_found", [project_path.clone()]),
+            suggestion: "",
+        }])),
+    }
+
+    let proj = match bglyph.model.parse_project_json(raw_text, project_path, lang) {
+        .Ok(p) => p,
+        .Err(d) => return .Err((2, [d])),
+    }
+    let project_dir = bglyph.model.project_dir_of(project_path)
+    let current_rev = bglyph.model.compute_project_revision(project_dir, proj)
+
+    if prop.base_revision != current_rev {
+        return .Err((4, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "REVISION_CONFLICT",
+            rule_id: "",
+            field: "baseRevision",
+            message: bglyph.i18n.fmt(lang, "diag.conflict", [prop.base_revision.clone(), current_rev]),
+            suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+        }]))
+    }
+
+    let (next_proj, diffs) = match apply_ops_in_memory(proj, prop.operations, only_ids, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => return .Err((2, [d])),
+    }
+
+    let report = bglyph.compiler.validate_project(project_dir, next_proj, lang)
+    if bglyph.model.has_errors(report.diagnostics) {
+        return .Err((2, report.diagnostics))
+    }
+
+    let applied_ids: Vec<str> = Vec.with_capacity(diffs.len())
+    for d in diffs {
+        applied_ids.push(d.rule_id.clone())
+    }
+    let new_rev = bglyph.model.compute_project_revision(project_dir, next_proj)
+
+    if !dry_run {
+        let hist_dir = std.path.join(project_dir, ".bglyph/history")
+        let _ = try std.sys.Fs.make_dir_all(hist_dir)
+        let undo_path = std.path.join(hist_dir, "undo_latest.json")
+        let uw = std.json.Writer.new()
+        uw.object { mut uw =>
+            uw.field_u64("schemaVersion", 1)
+            uw.field_str("previousRevision", current_rev)
+            uw.field_str("postApplyRevision", new_rev)
+            uw.field_str("previousProjectJson", raw_text)
+        }
+        let _ = try std.sys.Fs.write_atomic(undo_path, std.bytes.of_str("${uw.finish()}\n"))
+
+        let pretty = bglyph.model.encode_project_pretty(next_proj)
+        if (try std.sys.Fs.write_atomic(project_path, std.bytes.of_str(pretty))).is_err() {
+            return .Err((2, [bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "PROJECT_WRITE_FAILED",
+                rule_id: "",
+                field: "",
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [project_path.clone(), "atomic write failed"]),
+                suggestion: "",
+            }]))
+        }
+    }
+
+    .Ok(ApplyOutcome {
+        dry_run,
+        previous_revision: current_rev,
+        new_revision: new_rev,
+        applied_rule_ids: move applied_ids,
+        diagnostics: report.diagnostics,
+    })
+}
+
+/// Atomically saves a `Project` from the GUI (checking expected disk revision if `expected_rev` is `.Some`).
+pub fn save_project_locked(
+    project_path: str,
+    proj: view bglyph.model.Project,
+    expected_rev: Option<str>,
+    lang: bglyph.i18n.Lang,
+) -> Result<str, (u8, Vec<bglyph.model.Diagnostic>)> needs { std.sys.Fs } {
+    let lock_file = "${project_path}.lock"
+    let lock = std.sys.Fs.lock_path(lock_file, .Exclusive) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "LOCK_FAILED",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [lock_file, "could not acquire exclusive lock"]),
+            suggestion: "",
+        }])),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let project_dir = bglyph.model.project_dir_of(project_path)
+    if expected_rev is .Some(exp) {
+        let exists = (try std.sys.Fs.exists(project_path)).ok() ?? false
+        if exists {
+            if (try std.sys.Fs.read_text(project_path)).ok() is .Some(disk_txt) {
+                if bglyph.model.parse_project_json(disk_txt, project_path, lang) is .Ok(disk_proj) {
+                    let disk_rev = bglyph.model.compute_project_revision(project_dir, disk_proj)
+                    if disk_rev != exp {
+                        return .Err((4, [bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "REVISION_CONFLICT",
+                            rule_id: "",
+                            field: "baseRevision",
+                            message: bglyph.i18n.fmt(lang, "diag.conflict", [exp.clone(), disk_rev]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+                        }]))
+                    }
+                }
+            }
+        }
+    }
+
+    let pretty = bglyph.model.encode_project_pretty(proj)
+    if (try std.sys.Fs.write_atomic(project_path, std.bytes.of_str(pretty))).is_err() {
+        return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PROJECT_WRITE_FAILED",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [project_path.clone(), "atomic write failed"]),
+            suggestion: "",
+        }]))
+    }
+
+    .Ok(bglyph.model.compute_project_revision(project_dir, proj))
+}
+
+/// Reverts the most recent `apply` using `.bglyph/history/undo_latest.json` if no conflicting edits intervened.
+pub fn undo_last_apply(
+    project_path: str,
+    dry_run: bool,
+    lang: bglyph.i18n.Lang,
+) -> Result<(str, str), (u8, Vec<bglyph.model.Diagnostic>)> needs { std.sys.Fs } {
+    let lock_file = "${project_path}.lock"
+    let lock = std.sys.Fs.lock_path(lock_file, .Exclusive) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "LOCK_FAILED",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [lock_file, "lock failed"]),
+            suggestion: "",
+        }])),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let project_dir = bglyph.model.project_dir_of(project_path)
+    let undo_path = std.path.join(project_dir, ".bglyph/history/undo_latest.json")
+    let exists = (try std.sys.Fs.exists(undo_path)).ok() ?? false
+    if !exists {
+        return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNDO_UNAVAILABLE",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.tr(lang, "diag.undo_unavailable"),
+            suggestion: "",
+        }]))
+    }
+
+    let undo_txt = std.sys.Fs.read_text(undo_path) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNDO_UNAVAILABLE",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.tr(lang, "diag.undo_unavailable"),
+            suggestion: "",
+        }])),
+    }
+    let undo_json = std.json.Value.parse(undo_txt) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNDO_UNAVAILABLE",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.tr(lang, "diag.undo_unavailable"),
+            suggestion: "",
+        }])),
+    }
+
+    let post_rev = if undo_json.get_view("postApplyRevision") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let prev_rev = if undo_json.get_view("previousRevision") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let prev_json = if undo_json.get_view("previousProjectJson") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if post_rev.is_empty() || prev_json.is_empty() {
+        return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNDO_UNAVAILABLE",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.tr(lang, "diag.undo_unavailable"),
+            suggestion: "",
+        }]))
+    }
+
+    let cur_txt = std.sys.Fs.read_text(project_path) catch {
+        _ => return .Err((2, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PROJECT_READ_FAILED",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.file_not_found", [project_path.clone()]),
+            suggestion: "",
+        }])),
+    }
+    let cur_proj = match bglyph.model.parse_project_json(cur_txt, project_path, lang) {
+        .Ok(p) => p,
+        .Err(d) => return .Err((2, [d])),
+    }
+    let cur_rev = bglyph.model.compute_project_revision(project_dir, cur_proj)
+    if cur_rev != post_rev {
+        return .Err((4, [bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "REVISION_CONFLICT",
+            rule_id: "",
+            field: "baseRevision",
+            message: bglyph.i18n.fmt(lang, "diag.conflict", [post_rev, cur_rev]),
+            suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+        }]))
+    }
+
+    if !dry_run {
+        if (try std.sys.Fs.write_atomic(project_path, std.bytes.of_str(prev_json))).is_err() {
+            return .Err((2, [bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "PROJECT_WRITE_FAILED",
+                rule_id: "",
+                field: "",
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [project_path.clone(), "atomic write failed"]),
+                suggestion: "",
+            }]))
+        }
+    }
+
+    .Ok((cur_rev, prev_rev))
+}

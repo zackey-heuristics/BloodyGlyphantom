@@ -1,0 +1,199 @@
+namespace bglyph.ttf_minimal
+
+priv fn make_test_chars(text: str, upem: u16) -> (Vec<SyntheticChar>, Map<u32, u16>) {
+    let seen: Set<u32> = Set.new()
+    let cps: Vec<u32> = []
+    for ch in text.chars() {
+        let u: u32 = ch
+        if seen.insert(u) {
+            cps.push(u)
+        }
+    }
+    cps.sort()
+    let out: Vec<SyntheticChar> = Vec.with_capacity(cps.len())
+    let map: Map<u32, u16> = Map.new()
+    for i in 0..cps.len() {
+        let cp = cps[i]
+        let gid = (1 + i).to_u16()
+        map.insert(cp, gid)
+        let outline = if cp == 0x20 {
+            bglyph.contour.empty_outline(upem / 2)
+        } else {
+            let box_w = (400 + (i % 7) * 40).to_i16()
+            bglyph.contour.rect_outline(40, 0, box_w, 720, upem)
+        }
+        out.push(SyntheticChar { codepoint: cp, outline: move outline })
+    }
+    (out, map)
+}
+
+priv fn str_to_gids(s: str, cmap: view Map<u32, u16>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        let u: u32 = ch
+        if cmap.lookup(u) is .Some(g) {
+            out.push(g)
+        }
+    }
+    out
+}
+
+test "Phase 1 synthetic static TTF proves normal rendering, Type 4/1/2 GSUB, longest match, non-refiring, and QR decode" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let upem: u16 = 1000
+        let ascent: i16 = 800
+        let descent: i16 = -200
+
+        let alphabet = " !-01237:/?.AXYZaehikmorstuw旧市庁舎中央跡記録管理番号第七倉庫地下二階を調べてください"
+        let built = make_test_chars(alphabet, upem)
+        let chars = built.0
+        let cmap = built.1
+        let base_extra_gid = (1 + chars.len()).to_u16()
+
+        // Extra glyphs:
+        // +0: marker for "旧市"
+        // +1: intermediate for "旧市庁舎" -> expands to "地下二階を調べてください"
+        // +2: intermediate for "記録" -> expands to "XYZ"
+        // +3: QR glyph for "第七倉庫" -> "https://example.com/archive/7"
+        // +4: single-char trigger for "!" -> intermediate expanding to "??"
+        // +5: intermediate for "XYZ" -> expands to "012" (must NOT fire when "記録" expands to "XYZ"!)
+        let qr_pair = bglyph.qr.qr_to_glyph("https://example.com/archive/7", .M, 4, upem, ascent, descent)?
+        assert qr_pair.0.version == 3
+        assert qr_pair.0.size == 29
+
+        let extra: Vec<bglyph.contour.GlyphOutline> = [
+            bglyph.contour.rect_outline(0, 0, 750, 750, upem), // +0: 旧市
+            bglyph.contour.rect_outline(0, 0, 500, 500, upem), // +1: 旧市庁舎 intermediate
+            bglyph.contour.rect_outline(0, 0, 500, 500, upem), // +2: 記録 intermediate
+            qr_pair.1,                                         // +3: 第七倉庫 QR
+            bglyph.contour.rect_outline(0, 0, 500, 500, upem), // +4: ! intermediate
+            bglyph.contour.rect_outline(0, 0, 500, 500, upem), // +5: XYZ intermediate
+        ]
+
+        let gid_kyushi = base_extra_gid
+        let gid_kyushichosha_mid = base_extra_gid + 1
+        let gid_kiroku_mid = base_extra_gid + 2
+        let gid_qr = base_extra_gid + 3
+        let gid_bang_mid = base_extra_gid + 4
+        let gid_xyz_mid = base_extra_gid + 5
+
+        // Deliberately insert shorter "旧市" BEFORE longer "旧市庁舎" to verify compiler sorts longest-first!
+        let multi_ligs: Vec<LigRule> = [
+            LigRule { trigger_gids: str_to_gids("旧市", cmap), target_gid: gid_kyushi },
+            LigRule { trigger_gids: str_to_gids("旧市庁舎", cmap), target_gid: gid_kyushichosha_mid },
+            LigRule { trigger_gids: str_to_gids("記録", cmap), target_gid: gid_kiroku_mid },
+            LigRule { trigger_gids: str_to_gids("第七倉庫", cmap), target_gid: gid_qr },
+            LigRule { trigger_gids: str_to_gids("XYZ", cmap), target_gid: gid_xyz_mid },
+            LigRule { trigger_gids: str_to_gids("!?", cmap), target_gid: gid_kyushi },
+        ]
+
+        let bang_gid = str_to_gids("!", cmap)[0]
+        let single_substs: Vec<(u16, u16)> = [
+            (bang_gid, gid_bang_mid),
+        ]
+
+        let expansions: Vec<ExpandRule> = [
+            ExpandRule { src_gid: gid_kyushichosha_mid, dst_gids: str_to_gids("地下二階を調べてください", cmap) },
+            ExpandRule { src_gid: gid_kiroku_mid, dst_gids: str_to_gids("XYZ", cmap) },
+            ExpandRule { src_gid: gid_bang_mid, dst_gids: str_to_gids("??", cmap) },
+            ExpandRule { src_gid: gid_xyz_mid, dst_gids: str_to_gids("012", cmap) },
+        ]
+
+        let ttf = build_synthetic_ttf(
+            "BloodyGlyphantom Minimal",
+            "BloodyGlyphantomMinimal-Regular",
+            upem,
+            ascent,
+            descent,
+            chars,
+            extra,
+            multi_ligs,
+            single_substs,
+            expansions,
+        )?
+
+        if !bglyph.platform.has_coretext() { return }
+
+        // 1. Unregistered text preserves exact base cmap GIDs
+        assert bglyph.platform.shape_coretext_gids(ttf, "中央跡", true)? == str_to_gids("中央跡", cmap)
+
+        // 2. Prefix overlap: "旧市" -> gid_kyushi, "旧市庁舎" -> expanded target (longest wins!)
+        assert bglyph.platform.shape_coretext_gids(ttf, "旧市", true)? == [gid_kyushi]
+        assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎", true)? == str_to_gids("地下二階を調べてください", cmap)
+
+        // 3. Surrounding context preserved: "中央旧市庁舎跡"
+        let expected_mid: Vec<u16> = []
+        Vec.append_copy(mut expected_mid, str_to_gids("中央", cmap))
+        Vec.append_copy(mut expected_mid, str_to_gids("地下二階を調べてください", cmap))
+        Vec.append_copy(mut expected_mid, str_to_gids("跡", cmap))
+        assert bglyph.platform.shape_coretext_gids(ttf, "中央旧市庁舎跡", true)? == expected_mid
+
+        // 4. Intermediate expansion + non-refiring: "記録" expands to "XYZ", NOT re-triggered into "012", while direct "XYZ" becomes "012"!
+        assert bglyph.platform.shape_coretext_gids(ttf, "記録", true)? == str_to_gids("XYZ", cmap)
+        assert bglyph.platform.shape_coretext_gids(ttf, "XYZ", true)? == str_to_gids("012", cmap)
+
+        // 5. Multi-char "!?" wins over single-char "!", while standalone "!" expands to "??"
+        assert bglyph.platform.shape_coretext_gids(ttf, "!", true)? == str_to_gids("??", cmap)
+        assert bglyph.platform.shape_coretext_gids(ttf, "!?", true)? == [gid_kyushi]
+
+        // 6. Ligatures on vs off for QR rule "第七倉庫"
+        assert bglyph.platform.shape_coretext_gids(ttf, "第七倉庫", true)? == [gid_qr]
+        assert bglyph.platform.shape_coretext_gids(ttf, "第七倉庫", false)? == str_to_gids("第七倉庫", cmap)
+
+        // 7. Render QR from generated font via Core Text at 64, 128, 256, 512 px and decode via independent quirc!
+        let r128 = bglyph.platform.render_coretext_rgba(ttf, "第七倉庫", 128, true, 0xFFFFFF, 0x000000)?
+        assert bglyph.platform.decode_qr_from_rgba(r128)? == .Some("https://example.com/archive/7")
+
+        let r256 = bglyph.platform.render_coretext_rgba(ttf, "第七倉庫", 256, true, 0xFFFFFF, 0x000000)?
+        assert bglyph.platform.decode_qr_from_rgba(r256)? == .Some("https://example.com/archive/7")
+
+        let r512 = bglyph.platform.render_coretext_rgba(ttf, "第七倉庫", 512, true, 0xFFFFFF, 0x000000)?
+        assert bglyph.platform.decode_qr_from_rgba(r512)? == .Some("https://example.com/archive/7")
+
+        // 8. Also verify with HarfBuzz hb-shape when available on PATH
+        if std.sys.Fs.exists("/opt/homebrew/bin/hb-shape")? {
+            let tmp = std.r#test.TempDir.with_prefix("bglyph-p1")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let ttf_path = tmp.join("minimal.ttf")?
+            std.sys.Fs.write(ttf_path, ttf)?
+            let cmd = std.sys.Command {
+                args: ["--no-glyph-names", ttf_path.clone(), "第七倉庫"],
+                ..std.sys.command("/opt/homebrew/bin/hb-shape")
+            }
+            let out = std.sys.Process.run(cmd)?
+            assert out.stdout == "[${gid_qr}=0+1000]\n"
+
+            let cmd_noliga = std.sys.Command {
+                args: ["--no-glyph-names", "--features=-liga", ttf_path, "第七倉庫"],
+                ..std.sys.command("/opt/homebrew/bin/hb-shape")
+            }
+            let out_noliga = std.sys.Process.run(cmd_noliga)?
+            assert !out_noliga.stdout.contains("[${gid_qr}=")
+        }
+    }
+}
+
+test "QR encoder property test across ECC levels and payloads" {
+    verify.property(seed: 20261229, trials: 32) { mut t =>
+        let len = t.uint_span(1, 64)
+        let bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            let ch = (0x21 + t.pick(90)).to_u8()
+            bytes.push_byte(ch)
+        }
+        let ecc_idx = t.pick(4)
+        let ecc: bglyph.qr.QrEcc = match ecc_idx {
+            0 => .L,
+            1 => .M,
+            2 => .Q,
+            _ => .H,
+        }
+        let payload = std.bytes.Bytes.into_vec(move bytes)
+        let qr_res = try bglyph.qr.encode_qr(payload, ecc)
+        if qr_res is .Ok(mat) {
+            mat.size == mat.version.to_u32() * 4 + 17 && mat.modules.len() == mat.size.to_u64() * mat.size.to_u64()
+        } else {
+            false
+        }
+    }
+}

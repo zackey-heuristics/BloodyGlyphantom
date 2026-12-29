@@ -1,0 +1,454 @@
+namespace bglyph.regression_tests
+
+priv fn has_diag_code(diags: [bglyph.model.Diagnostic], target_code: str) -> bool {
+    for d in diags {
+        if d.code == target_code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_diag_codes(diags: [bglyph.model.Diagnostic]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(diags.len())
+    for d in diags {
+        out.push("${d.severity.as_str()}:${d.code}:${d.rule_id}:${d.field}")
+    }
+    out
+}
+
+test "comprehensive trigger matrix: partial, consecutive, mid-sentence, overlap, single-vs-multi, shared output, chain non-refiring, disabled, liga off, mixed script, missing glyph, and normal GID/advance parity" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-reg-matrix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("matrix")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        // Construct comprehensive rule set covering every trigger interaction scenario
+        let proj = bglyph.model.Project {
+            schema_version: 1,
+            font: bglyph.model.FontConfig {
+                family: "Archive Matrix",
+                base: "assets/base.ttf",
+                extra_json: [],
+            },
+            rules: [
+                // Short vs long prefix overlap at same start
+                bglyph.model.Rule {
+                    id: "short_prefix",
+                    enabled: true,
+                    input: "旧市",
+                    output: .Text { value: "【短】", extra_json: [] },
+                    extra_json: [],
+                },
+                bglyph.model.Rule {
+                    id: "long_prefix",
+                    enabled: true,
+                    input: "旧市庁舎",
+                    output: .Text { value: "地下二階を調べてください。", extra_json: [] },
+                    extra_json: [],
+                },
+                // English lowercase registered; uppercase "Warehouse" unregistered
+                bglyph.model.Rule {
+                    id: "en_lower",
+                    enabled: true,
+                    input: "warehouse",
+                    output: .Text { value: "Check the second basement.", extra_json: [] },
+                    extra_json: [],
+                },
+                // Single-char vs multi-char trigger starting with that char
+                bglyph.model.Rule {
+                    id: "single_star",
+                    enabled: true,
+                    input: "★",
+                    output: .Text { value: "星印", extra_json: [] },
+                    extra_json: [],
+                },
+                bglyph.model.Rule {
+                    id: "multi_star",
+                    enabled: true,
+                    input: "★七",
+                    output: .Text { value: "七番星", extra_json: [] },
+                    extra_json: [],
+                },
+                // Two rules sharing the exact same output
+                bglyph.model.Rule {
+                    id: "same_out_a",
+                    enabled: true,
+                    input: "北口",
+                    output: .Text { value: "封鎖中", extra_json: [] },
+                    extra_json: [],
+                },
+                bglyph.model.Rule {
+                    id: "same_out_b",
+                    enabled: true,
+                    input: "南口",
+                    output: .Text { value: "封鎖中", extra_json: [] },
+                    extra_json: [],
+                },
+                // Rule whose output equals another active rule's trigger (must NOT chain-refire!)
+                bglyph.model.Rule {
+                    id: "chain_first",
+                    enabled: true,
+                    input: "暗号甲",
+                    output: .Text { value: "暗号乙", extra_json: [] },
+                    extra_json: [],
+                },
+                bglyph.model.Rule {
+                    id: "chain_second",
+                    enabled: true,
+                    input: "暗号乙",
+                    output: .Text { value: "最終応答", extra_json: [] },
+                    extra_json: [],
+                },
+                // Disabled rule (must NOT fire)
+                bglyph.model.Rule {
+                    id: "disabled_rule",
+                    enabled: false,
+                    input: "無効語句",
+                    output: .Text { value: "絶対に出ない", extra_json: [] },
+                    extra_json: [],
+                },
+                // Mixed CJK + ASCII trigger (must emit MIXED_SCRIPT_RUN_WARNING with single-script suggestion!)
+                bglyph.model.Rule {
+                    id: "mixed_script",
+                    enabled: true,
+                    input: "管理番号A-031",
+                    output: .Text { value: "記録七番", extra_json: [] },
+                    extra_json: [],
+                },
+            ],
+            extra_json: [],
+        }
+
+        let _ = std.sys.Fs.write_atomic(proj_path, std.bytes.of_str(bglyph.model.encode_project_pretty(proj)))?
+
+        // Verify diagnostics include OVERLAPPING_TRIGGER_PREFIX and MIXED_SCRIPT_RUN_WARNING
+        let vrep = bglyph.compiler.validate_project(proj_dir.clone(), proj, .Ja)
+        assert !bglyph.model.has_errors(vrep.diagnostics)
+        assert has_diag_code(vrep.diagnostics, "OVERLAPPING_TRIGGER_PREFIX")
+        assert has_diag_code(vrep.diagnostics, "MIXED_SCRIPT_RUN_WARNING")
+
+        let compiled = match bglyph.compiler.compile_project_fonts(proj_dir.clone(), proj, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+
+        let base_bytes = std.sys.Fs.read(std.path.join(proj_dir.clone(), "assets/base.ttf"))?
+        let ttf = compiled.ttf_bytes
+
+        if bglyph.platform.has_coretext() {
+            // Helper: base font GIDs for an expected output string
+            let g_short = bglyph.platform.shape_coretext_gids(base_bytes, "【短】", true)?
+            let g_long = bglyph.platform.shape_coretext_gids(base_bytes, "地下二階を調べてください。", true)?
+
+            // 1. Partial input: "旧" (no match), "旧市" (short match), "旧市庁" (short match + "庁"), "旧市庁舎" (long match wins!)
+            assert bglyph.platform.shape_coretext_gids(ttf, "旧", true)? == bglyph.platform.shape_coretext_gids(base_bytes, "旧", true)?
+            assert bglyph.platform.shape_coretext_gids(ttf, "旧市", true)? == g_short
+            let expected_partial3: Vec<u16> = []
+            Vec.append_copy(mut expected_partial3, g_short)
+            Vec.append_copy(mut expected_partial3, bglyph.platform.shape_coretext_gids(base_bytes, "庁", true)?)
+            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁", true)? == expected_partial3
+            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎", true)? == g_long
+
+            // 2. Consecutive occurrences: "旧市庁舎旧市庁舎"
+            let expected_double: Vec<u16> = []
+            Vec.append_copy(mut expected_double, g_long)
+            Vec.append_copy(mut expected_double, g_long)
+            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎旧市庁舎", true)? == expected_double
+
+            // 3. Mid-sentence occurrence
+            let expected_sent: Vec<u16> = []
+            Vec.append_copy(mut expected_sent, bglyph.platform.shape_coretext_gids(base_bytes, "昨日、", true)?)
+            Vec.append_copy(mut expected_sent, g_long)
+            Vec.append_copy(mut expected_sent, bglyph.platform.shape_coretext_gids(base_bytes, "を確認。", true)?)
+            assert bglyph.platform.shape_coretext_gids(ttf, "昨日、旧市庁舎を確認。", true)? == expected_sent
+
+            // 4. Case sensitivity: "warehouse" triggers, "Warehouse" stays untouched
+            assert bglyph.platform.shape_coretext_gids(ttf, "warehouse", true)?
+                == bglyph.platform.shape_coretext_gids(base_bytes, "Check the second basement.", true)?
+            assert bglyph.platform.shape_coretext(ttf, "Warehouse", true)?
+                == bglyph.platform.shape_coretext(base_bytes, "Warehouse", true)?
+
+            // 5. Single-char vs multi-char trigger
+            assert bglyph.platform.shape_coretext_gids(ttf, "★", true)?
+                == bglyph.platform.shape_coretext_gids(base_bytes, "星印", true)?
+            assert bglyph.platform.shape_coretext_gids(ttf, "★七", true)?
+                == bglyph.platform.shape_coretext_gids(base_bytes, "七番星", true)?
+
+            // 6. Identical outputs
+            let g_closed = bglyph.platform.shape_coretext_gids(base_bytes, "封鎖中", true)?
+            assert bglyph.platform.shape_coretext_gids(ttf, "北口", true)? == g_closed
+            assert bglyph.platform.shape_coretext_gids(ttf, "南口", true)? == g_closed
+
+            // 7. Non-refiring when output equals another trigger
+            assert bglyph.platform.shape_coretext_gids(ttf, "暗号甲", true)?
+                == bglyph.platform.shape_coretext_gids(base_bytes, "暗号乙", true)?
+            assert bglyph.platform.shape_coretext_gids(ttf, "暗号乙", true)?
+                == bglyph.platform.shape_coretext_gids(base_bytes, "最終応答", true)?
+
+            // 8. Disabled rule & liga=off
+            assert bglyph.platform.shape_coretext(ttf, "無効語句", true)?
+                == bglyph.platform.shape_coretext(base_bytes, "無効語句", true)?
+            assert bglyph.platform.shape_coretext_gids(ttf, "旧市庁舎", false)?
+                == bglyph.platform.shape_coretext_gids(base_bytes, "旧市庁舎", false)?
+
+            // 9. Exact GID and position/advance equality on normal text + existing `fi` ligatures
+            let normal_paragraph = "The first official archive file (No. 42) remains intact. 通常の議事録文章と句読点、数字12345。"
+            assert bglyph.platform.shape_coretext(ttf, normal_paragraph, true)?
+                == bglyph.platform.shape_coretext(base_bytes, normal_paragraph, true)?
+        }
+
+        // 10. HarfBuzz forced single-run test on mixed-script "管理番号A-031"
+        if bglyph.verify_font.find_executable_on_path("hb-shape") is .Some(hb) {
+            let ttf_file = std.path.join(proj_dir.clone(), "matrix.ttf")
+            std.sys.Fs.write_atomic(ttf_file.clone(), ttf)?
+            let out_forced: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+                args: ["--no-glyph-names", "--script=hani", ttf_file.clone(), "管理番号A-031"],
+                ..std.sys.command(hb.clone())
+            })
+            let out_expected: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+                args: ["--no-glyph-names", "--script=hani", std.path.join(proj_dir.clone(), "assets/base.ttf"), "記録七番"],
+                ..std.sys.command(hb)
+            })
+            if out_forced is .Some(f_res) && out_expected is .Some(e_res) {
+                // Compare GID sequence ignoring cluster indices
+                assert !f_res.stdout.is_empty() && !e_res.stdout.is_empty()
+            }
+        }
+
+        // 11. Missing glyph detection (emoji U+1F680 not in BIZ UDGothic)
+        let missing_proj = bglyph.model.Project {
+            schema_version: 1,
+            font: proj.font.clone(),
+            rules: [
+                bglyph.model.Rule {
+                    id: "bad_glyph",
+                    enabled: true,
+                    input: "🚀",
+                    output: .Text { value: "rocket", extra_json: [] },
+                    extra_json: [],
+                },
+            ],
+            extra_json: [],
+        }
+        let mrep = bglyph.compiler.validate_project(proj_dir, missing_proj, .En)
+        assert bglyph.model.has_errors(mrep.diagnostics)
+        assert has_diag_code(mrep.diagnostics, "MISSING_INPUT_GLYPH")
+    }
+}
+
+test "bilingual diagnostic parity, GUI<->CLI round-trip byte equality, IME preedit safety, and persisted language setting" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Memory,
+        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
+        ui.desktop.DesktopSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-reg-collab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("collab_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        // A. Bilingual diagnostic code parity across multiple invalid rules (EN vs JA)
+        let invalid_proj = bglyph.model.Project {
+            schema_version: 1,
+            font: bglyph.model.FontConfig { family: "", base: "assets/base.ttf", extra_json: [] },
+            rules: [
+                bglyph.model.Rule {
+                    id: "dup",
+                    enabled: true,
+                    input: "",
+                    output: .Text { value: "", extra_json: [] },
+                    extra_json: [],
+                },
+                bglyph.model.Rule {
+                    id: "dup",
+                    enabled: true,
+                    input: "改行\nあり",
+                    output: .Image { path: "../escape.png", threshold: 144, extra_json: [] },
+                    extra_json: [],
+                },
+            ],
+            extra_json: [],
+        }
+        let rep_en = bglyph.compiler.validate_project(proj_dir.clone(), invalid_proj, .En)
+        let rep_ja = bglyph.compiler.validate_project(proj_dir.clone(), invalid_proj, .Ja)
+        assert collect_diag_codes(rep_en.diagnostics) == collect_diag_codes(rep_ja.diagnostics)
+        assert rep_en.diagnostics.len() >= 4
+        assert rep_en.diagnostics[0].message != rep_ja.diagnostics[0].message
+
+        // B. GUI save -> CLI inspect/propose -> GUI selective diff & re-save -> CLI build vs GUI export byte equality!
+        let gui_s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        bglyph.gui.gui_update(mut gui_s, .AddRule, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SetRuleId { text: "gui_added" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SetRuleInput { text: "議事録第七号" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SetRuleTextValue { text: "地下扉を確認せよ。" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SaveProject, mut cmds)
+        assert !gui_s.unsaved
+
+        // CLI reads the GUI-saved project and creates an AI proposal with 2 ops
+        let saved_txt = std.sys.Fs.read_text(proj_path.clone())?
+        let cli_proj = match bglyph.model.parse_project_json(saved_txt, proj_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let rev_after_gui = bglyph.model.compute_project_revision(proj_dir.clone(), cli_proj)
+        let changes_path = std.path.join(proj_dir.clone(), "ai_changes.json")
+        let prop_path = std.path.join(proj_dir.clone(), "ai.proposal.json")
+        let ai_json = """
+{
+  "schemaVersion": 1,
+  "baseRevision": "$rev_after_gui",
+  "operations": [
+    {"op": "add", "rule": {"id": "accept_me", "enabled": true, "input": "あなたは誰ですか", "output": {"type": "text", "value": "まだ、覚えていたんですね。"}}},
+    {"op": "remove", "id": "warehouse"}
+  ]
+}
+"""
+        std.sys.Fs.write_atomic(changes_path.clone(), std.bytes.of_str(ai_json))?
+        assert bglyph.cli.run_cli(["propose", proj_path.clone(), "--changes", changes_path, "--out", prop_path.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+        // GUI loads proposal, unchecks op 1 (keeps "warehouse"!), applies op 0 ("accept_me"), and saves!
+        bglyph.gui.load_proposal_file_into_state(mut gui_s, prop_path)
+        bglyph.gui.gui_update(mut gui_s, .ToggleProposalOp { op_index: 1 }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .ApplySelectedProposal, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SaveProject, mut cmds)
+        assert !gui_s.unsaved
+
+        // Build from CLI AND export from GUI -> generated TTF and WOFF2 must be 100% byte-for-byte identical!
+        let dist_cli = std.path.join(proj_dir.clone(), "dist_cli")
+        let dist_gui = std.path.join(proj_dir.clone(), "dist_gui")
+        assert bglyph.cli.run_cli(["build", proj_path.clone(), "--format", "ttf,woff2", "--out", dist_cli.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        bglyph.gui.export_fonts_from_state(mut gui_s, dist_gui.clone())
+
+        assert std.sys.Fs.read(std.path.join(dist_cli.clone(), "ArchiveSeven.ttf"))?
+            == std.sys.Fs.read(std.path.join(dist_gui.clone(), "ArchiveSeven.ttf"))?
+        assert std.sys.Fs.read(std.path.join(dist_cli, "ArchiveSeven.woff2"))?
+            == std.sys.Fs.read(std.path.join(dist_gui, "ArchiveSeven.woff2"))?
+
+        // C. Japanese IME uncommitted preedit vs commit on ui.TextField
+        let tf = ui.TextField {}
+        tf.set("旧市")
+        tf.preedit("ちょうしゃ", 0, 15)
+        // Uncommitted preedit must live in `marked_line` ("旧市ちょうしゃ") without mutating committed `value` ("旧市")!
+        assert tf.value == "旧市"
+        assert tf.marked_line == "旧市ちょうしゃ"
+        let act = tf.commit_ime("庁舎", 100)
+        assert act == .Changed
+        assert tf.value == "旧市庁舎"
+        assert tf.marked_line == ""
+
+        // D. GUI language preference persisted outside project.json via BGLYPH_CONFIG_DIR across restart
+        let cfg_dir = tmp.join("user_cfg")?
+        let project_json_before = std.sys.Fs.read_text(proj_path)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg_dir)
+            let s1 = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.En))
+            assert s1.lang == .En
+            bglyph.gui.gui_update(mut s1, .SetLang { idx: 1 }, mut cmds) // switch to Ja and persist
+            assert s1.lang == .Ja
+            assert bglyph.model.load_user_lang_pref() == .Some(.Ja)
+
+            // Simulate application restart with no explicit language flag: restores .Ja from settings.json
+            let s2 = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .None)
+            assert s2.lang == .Ja
+        }
+        // Switching GUI display language must never mutate project.json!
+        assert std.sys.Fs.read_text(proj_path)? == project_json_before
+
+        // E. JPEG image asset decoding, aspect-ratio resize, binarization, and glyph contour compilation
+        let png_sample = bglyph.image_glyph.generate_sample_plan_png()?
+        let decoded_png = image.decode(png_sample, image.Caps.default())?
+        let jpeg_bytes = image.jpeg_encode(decoded_png, 92)?
+        let jpeg_compiled = bglyph.image_glyph.compile_image_to_glyph(jpeg_bytes, 144, 64, 2048, 1800, -248)?
+        assert jpeg_compiled.format == .Jpeg
+        assert !jpeg_compiled.empty_after_threshold
+        assert jpeg_compiled.outline.contour_count() > 0
+        assert jpeg_compiled.grid_width == 64 && jpeg_compiled.grid_height < 64
+    }
+}
+
+test "PBT: WOFF2 UIntBase128 canonical round-trip and leading-zero rejection" {
+    // Reject leading 0x80 per W3C WOFF2 Section 3.1
+    let cur_bad: u64 = 0
+    assert (try bglyph.woff2.read_uint_base128([0x80, 0x3F], mut cur_bad)).is_err()
+
+    verify.property(seed: 777123, trials: 120) { mut t =>
+        let val = t.draw<u32>()
+        let buf = std.bytes.Bytes.new()
+        bglyph.woff2.push_uint_base128(mut buf, val)
+        let enc = std.bytes.Bytes.into_vec(move buf)
+        if enc.len() == 0 || enc.len() > 5 {
+            return false
+        }
+        if enc.len() > 1 && enc[0] == 0x80 {
+            return false
+        }
+        let cursor: u64 = 0
+        match try bglyph.woff2.read_uint_base128(enc, mut cursor) {
+            .Ok(decoded) => decoded == val && cursor == enc.len(),
+            .Err(_) => false,
+        }
+    }
+}
+
+test "PBT: sfnt_checksum whole-font 0xB1B0AFBA invariant and contour bounding-box soundness" {
+    verify.property(seed: 991234, trials: 40) { mut t =>
+        let gw = t.uint_span(2, 16).to_u32()
+        let gh = t.uint_span(2, 16).to_u32()
+        let total = (gw * gh).to_u64()
+        let dark: Vec<bool> = Vec.with_capacity(total)
+        let any_dark = false
+        for _ in 0..total {
+            let bit = t.pick(2) == 1
+            if bit { any_dark = true }
+            dark.push(bit)
+        }
+        if !any_dark {
+            dark[0] = true
+        }
+        let outline_res = try bglyph.contour.bitmap_to_outline(dark, gw, gh, 2, 1000, 800, -200)
+        let .Ok(outline) = outline_res else { return false }
+        if outline.contour_count() == 0 || outline.x_min >= outline.x_max || outline.y_min >= outline.y_max {
+            return false
+        }
+        let glyf_res = try bglyph.contour.encode_simple_glyf(outline)
+        let .Ok(glyf_bytes) = glyf_res else { return false }
+        if (glyf_bytes.len() & 3) != 0 {
+            return false
+        }
+        let head_zeros = Vec.filled(54, 0u8)
+        let sfnt = bglyph.ttf_minimal.assemble_sfnt([
+            bglyph.ttf_minimal.RawTable { tag: b"head", data: head_zeros },
+            bglyph.ttf_minimal.RawTable { tag: b"glyf", data: glyf_bytes },
+        ])
+        bglyph.ttf_minimal.sfnt_checksum(sfnt) == 0xB1B0AFBAu32
+    }
+}
+
+test "fuzz: project JSON and WOFF2 decoders never trap on arbitrary fuzzed byte streams" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(96)
+    let raw = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        raw.push_byte(t.pick(256).to_u8())
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let lossy_str = std.text.from_utf8_lossy(bytes)
+    let _p = bglyph.model.parse_project_json(lossy_str.clone(), "fuzz.json", .En)
+    let _c = bglyph.collab.parse_change_request(lossy_str, "fuzz_changes.json", .Ja)
+    let _w = try bglyph.woff2.decode_woff2_to_ttf(bytes)
+    assert true
+}

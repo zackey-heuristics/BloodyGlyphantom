@@ -1,0 +1,1502 @@
+namespace bglyph.ttf_core
+
+@derive(Eq, Show)
+pub enum TtfParseError {
+    EmptyFile
+    Truncated
+    UnsupportedTtc
+    UnsupportedCff
+    UnsupportedVariableFont
+    UnsupportedWebContainer
+    UnsupportedSfntFlavor { flavor: u32 }
+    MissingRequiredTable { tag: str }
+    CorruptTable { tag: str, detail: str }
+    GsubIncompatible { detail: str }
+    GlyphLimitExceeded { total: u64 }
+    ContourError { err: bglyph.contour.ContourError }
+}
+
+@derive(Eq, Show)
+pub struct FontLicenseMetadata {
+    pub copyright: str
+    pub family: str
+    pub subfamily: str
+    pub full_name: str
+    pub postscript_name: str
+    pub license_description: str
+    pub license_url: str
+}
+
+pub struct ParsedBaseFont {
+    pub upem: u16
+    pub index_to_loc_format: i16
+    pub head_xmin: i16
+    pub head_ymin: i16
+    pub head_xmax: i16
+    pub head_ymax: i16
+    pub ascent: i16
+    pub descent: i16
+    pub line_gap: i16
+    pub num_glyphs: u16
+    pub max_points: u16
+    pub max_contours: u16
+    pub num_h_metrics: u16
+    pub has_vmtx: bool
+    pub num_v_metrics: u16
+    pub default_vert_advance: u16
+    pub has_variation_cmap: bool
+    pub has_gsub: bool
+    pub has_gpos: bool
+    pub has_gdef: bool
+    pub metadata: FontLicenseMetadata
+    pub cmap: Map<u32, u16>
+    pub h_advances: Vec<u16>
+    pub h_lsbs: Vec<i16>
+    pub loca_offsets: Vec<u32>
+    pub tables: Vec<bglyph.ttf_minimal.RawTable>
+}
+
+priv fn tag_to_str(tag: [u8; 4]) -> str {
+    std.text.from_utf8_lossy(tag)
+}
+
+priv fn u16_at(d: [u8], at: u64, tag: str) -> u16 fails { TtfParseError } {
+    if at + 2 > d.len() {
+        fail TtfParseError.CorruptTable { tag: tag.clone(), detail: "unexpected EOF reading u16" }
+    }
+    (d[at].to_u16() << 8) | d[at + 1].to_u16()
+}
+
+priv fn i16_at(d: [u8], at: u64, tag: str) -> i16 fails { TtfParseError } {
+    u16_at(d, at, tag)?.to_i16()
+}
+
+priv fn u32_at(d: [u8], at: u64, tag: str) -> u32 fails { TtfParseError } {
+    if at + 4 > d.len() {
+        fail TtfParseError.CorruptTable { tag: tag.clone(), detail: "unexpected EOF reading u32" }
+    }
+    (d[at].to_u32() << 24)
+        | (d[at + 1].to_u32() << 16)
+        | (d[at + 2].to_u32() << 8)
+        | d[at + 3].to_u32()
+}
+
+priv fn write_u16_at(mut d: [u8], at: u64, v: u16) {
+    d[at] = ((v >> 8) & 0xFF).to_u8()
+    d[at + 1] = (v & 0xFF).to_u8()
+}
+
+priv fn write_u32_at(mut d: [u8], at: u64, v: u32) {
+    d[at] = ((v >> 24) & 0xFF).to_u8()
+    d[at + 1] = ((v >> 16) & 0xFF).to_u8()
+    d[at + 2] = ((v >> 8) & 0xFF).to_u8()
+    d[at + 3] = (v & 0xFF).to_u8()
+}
+
+priv fn find_table_view(tables: view Vec<bglyph.ttf_minimal.RawTable>, tag: [u8; 4]) -> Option<[u8]> {
+    for i in 0..tables.len() {
+        if tables[i].tag == tag {
+            if tables.get_view(i) is .Some(tv) {
+                return .Some(tv.data.view_of())
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_table(tables: view Vec<bglyph.ttf_minimal.RawTable>, tag: [u8; 4]) -> bool {
+    for i in 0..tables.len() {
+        if tables[i].tag == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_utf16be(raw: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 2 <= raw.len() {
+        let hi = (raw[i].to_u32() << 8) | raw[i + 1].to_u32()
+        i += 2
+        let cp: u32 = if hi >= 0xD800 && hi <= 0xDBFF && i + 2 <= raw.len() {
+            let lo = (raw[i].to_u32() << 8) | raw[i + 1].to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 2
+                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+            } else {
+                0xFFFD
+            }
+        } else if hi >= 0xD800 && hi <= 0xDFFF {
+            0xFFFD
+        } else {
+            hi
+        }
+        // Encode Unicode scalar into UTF-8
+        let b = std.bytes.Bytes.with_capacity(4)
+        if cp <= 0x7F {
+            b.push_byte(cp.to_u8())
+        } else if cp <= 0x7FF {
+            b.push_byte((0xC0 | (cp >> 6)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp <= 0xFFFF {
+            b.push_byte((0xE0 | (cp >> 12)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp <= 0x10FFFF {
+            b.push_byte((0xF0 | (cp >> 18)).to_u8())
+            b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+        if (try b.to_str()).ok() is .Some(ch_s) {
+            out.push(ch_s)
+        }
+    }
+    out
+}
+
+priv fn encode_utf16be(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    for ch in s.chars() {
+        let u: u32 = ch
+        if u <= 0xFFFF {
+            out.push_u16_be(u.to_u16())
+        } else {
+            let v = u - 0x10000
+            out.push_u16_be((0xD800 + (v >> 10)).to_u16())
+            out.push_u16_be((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_name_metadata(name_tbl: [u8]) -> FontLicenseMetadata fails { TtfParseError } {
+    if name_tbl.len() < 6 {
+        fail TtfParseError.CorruptTable { tag: "name", detail: "header too short" }
+    }
+    let count = u16_at(name_tbl, 2, "name")?.to_u64()
+    let str_off = u16_at(name_tbl, 4, "name")?.to_u64()
+    if 6 + count * 12 > name_tbl.len() {
+        fail TtfParseError.CorruptTable { tag: "name", detail: "records exceed table" }
+    }
+
+    let copyright = ""
+    let family = ""
+    let subfamily = "Regular"
+    let full_name = ""
+    let ps_name = ""
+    let license_desc = ""
+    let license_url = ""
+
+    // Prefer English Windows (p=3, e=1, l=0x0409), falling back to any Windows/Unicode record.
+    for pass in 0..2u32 {
+        for i in 0..count {
+            let base = 6 + i * 12
+            let pid = u16_at(name_tbl, base, "name")?
+            let eid = u16_at(name_tbl, base + 2, "name")?
+            let lid = u16_at(name_tbl, base + 4, "name")?
+            let nid = u16_at(name_tbl, base + 6, "name")?
+            let slen = u16_at(name_tbl, base + 8, "name")?.to_u64()
+            let soff = u16_at(name_tbl, base + 10, "name")?.to_u64()
+            if str_off + soff + slen > name_tbl.len() {
+                continue
+            }
+            if pass == 0 && !(pid == 3 && eid == 1 && lid == 0x0409) {
+                continue
+            }
+            if pass == 1 && !(pid == 3 || pid == 0) {
+                continue
+            }
+            let decoded = decode_utf16be(name_tbl[(str_off + soff)..(str_off + soff + slen)])
+            if decoded.is_empty() { continue }
+            match nid {
+                0 => if copyright.is_empty() { copyright = decoded },
+                1 => if family.is_empty() { family = decoded },
+                2 => if pass == 0 || subfamily.is_empty() { subfamily = decoded },
+                4 => if full_name.is_empty() { full_name = decoded },
+                6 => if ps_name.is_empty() { ps_name = decoded },
+                13 => if license_desc.is_empty() { license_desc = decoded },
+                14 => if license_url.is_empty() { license_url = decoded },
+                _ => {},
+            }
+        }
+    }
+
+    FontLicenseMetadata {
+        copyright,
+        family,
+        subfamily,
+        full_name,
+        postscript_name: ps_name,
+        license_description: license_desc,
+        license_url,
+    }
+}
+
+pub fn sanitize_postscript_name(family: str, subfamily: str) -> str {
+    let out = ""
+    for ch in family.chars() {
+        let u: u32 = ch
+        let ok = (u >= 0x30 && u <= 0x39)
+            || (u >= 0x41 && u <= 0x5A)
+            || (u >= 0x61 && u <= 0x7A)
+        if ok && out.len() < 48 {
+            let b: [u8; 1] = [u.to_u8()]
+            if (try std.text.from_utf8_slice(b)).ok() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("DerivedFont")
+    }
+    let sub_clean = ""
+    for ch in subfamily.chars() {
+        let u: u32 = ch
+        let ok = (u >= 0x30 && u <= 0x39)
+            || (u >= 0x41 && u <= 0x5A)
+            || (u >= 0x61 && u <= 0x7A)
+        if ok && sub_clean.len() < 14 {
+            let b: [u8; 1] = [u.to_u8()]
+            if (try std.text.from_utf8_slice(b)).ok() is .Some(s) {
+                sub_clean.push(s)
+            }
+        }
+    }
+    if !sub_clean.is_empty() {
+        out.push("-")
+        out.push(sub_clean)
+    }
+    out
+}
+
+@derive(Eq)
+priv struct NameRec {
+    pid: u16
+    eid: u16
+    lid: u16
+    nid: u16
+    bytes: Vec<u8>
+}
+
+/// Rebuilds the `name` table preserving ALL original copyright (`0`), vendor/designer (`8..12`),
+/// license (`13`), and license URL (`14`) records verbatim across all platforms/languages, while
+/// setting derivative family (`1`), unique ID (`3`), full name (`4`), and PostScript name (`6`).
+pub fn update_name_table_preserving_license(orig_name: [u8], new_family: str, subfamily_fallback: str) -> Vec<u8> fails { TtfParseError } {
+    let count = u16_at(orig_name, 2, "name")?.to_u64()
+    let str_off = u16_at(orig_name, 4, "name")?.to_u64()
+    let kept: Vec<NameRec> = []
+    let subfam = if subfamily_fallback.is_empty() { "Regular" } else { subfamily_fallback.clone() }
+    let ps_name = sanitize_postscript_name(new_family, subfam)
+    let full_name = "$new_family $subfam"
+    let unique_id = "$new_family;$ps_name"
+
+    let saw_win_en_1 = false
+    let saw_win_en_2 = false
+    let saw_win_en_3 = false
+    let saw_win_en_4 = false
+    let saw_win_en_6 = false
+
+    for i in 0..count {
+        let base = 6 + i * 12
+        let pid = u16_at(orig_name, base, "name")?
+        let eid = u16_at(orig_name, base + 2, "name")?
+        let lid = u16_at(orig_name, base + 4, "name")?
+        let nid = u16_at(orig_name, base + 6, "name")?
+        let slen = u16_at(orig_name, base + 8, "name")?.to_u64()
+        let soff = u16_at(orig_name, base + 10, "name")?.to_u64()
+        if str_off + soff + slen > orig_name.len() {
+            continue
+        }
+        // Drop typographic family/subfamily overrides (16, 17, 21, 22) so the derivative family name is authoritative.
+        if nid == 16 || nid == 17 || nid == 21 || nid == 22 {
+            continue
+        }
+        let is_utf16 = pid == 0 || pid == 3
+        if nid == 1 || nid == 3 || nid == 4 || nid == 6 {
+            if !is_utf16 {
+                // Skip legacy MacRoman family/PS duplicates so we don't emit invalid MacRoman encodings.
+                continue
+            }
+            let encoded_bytes = match nid {
+                1 => encode_utf16be(new_family),
+                3 => encode_utf16be(unique_id),
+                4 => encode_utf16be(full_name),
+                _ => encode_utf16be(ps_name),
+            }
+            if pid == 3 && eid == 1 && lid == 0x0409 {
+                match nid {
+                    1 => saw_win_en_1 = true,
+                    3 => saw_win_en_3 = true,
+                    4 => saw_win_en_4 = true,
+                    6 => saw_win_en_6 = true,
+                    _ => {},
+                }
+            }
+            kept.push(NameRec { pid, eid, lid, nid, bytes: move encoded_bytes })
+        } else {
+            if pid == 3 && eid == 1 && lid == 0x0409 && nid == 2 {
+                saw_win_en_2 = true
+            }
+            let raw = orig_name[(str_off + soff)..(str_off + soff + slen)].to_vec()
+            kept.push(NameRec { pid, eid, lid, nid, bytes: move raw })
+        }
+    }
+
+    if !saw_win_en_1 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 1, bytes: encode_utf16be(new_family) }) }
+    if !saw_win_en_2 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 2, bytes: encode_utf16be(subfam) }) }
+    if !saw_win_en_3 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 3, bytes: encode_utf16be(unique_id) }) }
+    if !saw_win_en_4 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 4, bytes: encode_utf16be(full_name) }) }
+    if !saw_win_en_6 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 6, bytes: encode_utf16be(ps_name) }) }
+
+    // OpenType requires NameRecords sorted by (platformID, encodingID, languageID, nameID)
+    kept.sort_by { a, b =>
+        let c0 = a.pid.cmp(b.pid)
+        if c0 != .Equal { return c0 }
+        let c1 = a.eid.cmp(b.eid)
+        if c1 != .Equal { return c1 }
+        let c2 = a.lid.cmp(b.lid)
+        if c2 != .Equal { return c2 }
+        a.nid.cmp(b.nid)
+    }
+
+    let pool = std.bytes.Bytes.new()
+    let offsets: Vec<(u16, u16)> = Vec.with_capacity(kept.len())
+    for r in kept {
+        let off = pool.len().to_u16()
+        let len = r.bytes.len().to_u16()
+        pool.push_bytes(r.bytes)
+        offsets.push((len, off))
+    }
+
+    let hdr_size = 6 + kept.len() * 12
+    let out = std.bytes.Bytes.with_capacity(hdr_size + pool.len())
+    out.push_u16_be(0)
+    out.push_u16_be(kept.len().to_u16())
+    out.push_u16_be(hdr_size.to_u16())
+    for i in 0..kept.len() {
+        out.push_u16_be(kept[i].pid)
+        out.push_u16_be(kept[i].eid)
+        out.push_u16_be(kept[i].lid)
+        out.push_u16_be(kept[i].nid)
+        out.push_u16_be(offsets[i].0)
+        out.push_u16_be(offsets[i].1)
+    }
+    out.push_bytes(pool)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_cmap_format4(cmap_bytes: [u8], sub_off: u64, num_glyphs: u16, mut out: Map<u32, u16>) fails { TtfParseError } {
+    let seg_count_x2 = u16_at(cmap_bytes, sub_off + 6, "cmap")?.to_u64()
+    if (seg_count_x2 & 1) != 0 || seg_count_x2 == 0 {
+        fail TtfParseError.CorruptTable { tag: "cmap", detail: "invalid segCountX2 in format 4" }
+    }
+    let seg_count = seg_count_x2 / 2
+    let end_base = sub_off + 14
+    let start_base = end_base + seg_count_x2 + 2
+    let delta_base = start_base + seg_count_x2
+    let ro_base = delta_base + seg_count_x2
+    if ro_base + seg_count_x2 > cmap_bytes.len() {
+        fail TtfParseError.CorruptTable { tag: "cmap", detail: "format 4 subtable truncated" }
+    }
+
+    for s in 0..seg_count {
+        let end_c = u16_at(cmap_bytes, end_base + s * 2, "cmap")?.to_u32()
+        let start_c = u16_at(cmap_bytes, start_base + s * 2, "cmap")?.to_u32()
+        let id_delta = u16_at(cmap_bytes, delta_base + s * 2, "cmap")?.to_u32()
+        let ro_pos = ro_base + s * 2
+        let id_ro = u16_at(cmap_bytes, ro_pos, "cmap")?.to_u64()
+        if start_c > end_c || start_c == 0xFFFF {
+            continue
+        }
+        for cp in start_c..=end_c {
+            if cp == 0xFFFF { break }
+            let gid_u32: u32 = if id_ro == 0 {
+                (cp + id_delta) & 0xFFFF
+            } else {
+                let gaddr = ro_pos + id_ro + (cp - start_c).to_u64() * 2
+                if gaddr + 2 > cmap_bytes.len() {
+                    0
+                } else {
+                    let raw_g = u16_at(cmap_bytes, gaddr, "cmap")?.to_u32()
+                    if raw_g == 0 { 0 } else { (raw_g + id_delta) & 0xFFFF }
+                }
+            }
+            if gid_u32 > 0 && gid_u32 < num_glyphs.to_u32() {
+                if !out.contains(cp) {
+                    out.insert(cp, gid_u32.to_u16())
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_cmap_format12(cmap_bytes: [u8], sub_off: u64, num_glyphs: u16, mut out: Map<u32, u16>) fails { TtfParseError } {
+    let ngroups = u32_at(cmap_bytes, sub_off + 12, "cmap")?.to_u64()
+    if sub_off + 16 + ngroups * 12 > cmap_bytes.len() {
+        fail TtfParseError.CorruptTable { tag: "cmap", detail: "format 12 subtable truncated" }
+    }
+    for g in 0..ngroups {
+        let base = sub_off + 16 + g * 12
+        let start_cp = u32_at(cmap_bytes, base, "cmap")?
+        let end_cp = u32_at(cmap_bytes, base + 4, "cmap")?
+        let start_gid = u32_at(cmap_bytes, base + 8, "cmap")?
+        if start_cp > end_cp || end_cp > 0x10FFFF {
+            continue
+        }
+        for cp in start_cp..=end_cp {
+            let gid = start_gid + (cp - start_cp)
+            if gid > 0 && gid < num_glyphs.to_u32() {
+                out.insert(cp, gid.to_u16())
+            }
+        }
+    }
+}
+
+priv fn parse_cmap_all(cmap_bytes: [u8], num_glyphs: u16) -> (Map<u32, u16>, bool) fails { TtfParseError } {
+    if cmap_bytes.len() < 4 {
+        fail TtfParseError.CorruptTable { tag: "cmap", detail: "header too short" }
+    }
+    let nrec = u16_at(cmap_bytes, 2, "cmap")?.to_u64()
+    if 4 + nrec * 8 > cmap_bytes.len() {
+        fail TtfParseError.CorruptTable { tag: "cmap", detail: "encoding records truncated" }
+    }
+    let map: Map<u32, u16> = Map.new()
+    let has_uvs = false
+    let fmt12_off: Option<u64> = .None
+    let fmt4_off: Option<u64> = .None
+
+    for i in 0..nrec {
+        let base = 4 + i * 8
+        let pid = u16_at(cmap_bytes, base, "cmap")?
+        let eid = u16_at(cmap_bytes, base + 2, "cmap")?
+        let off = u32_at(cmap_bytes, base + 4, "cmap")?.to_u64()
+        if off + 4 > cmap_bytes.len() { continue }
+        let fmt = u16_at(cmap_bytes, off, "cmap")?
+        if fmt == 14 {
+            has_uvs = true
+        } else if fmt == 12 && (pid == 3 || pid == 0) {
+            if fmt12_off.is_none() || (pid == 3 && eid == 10) {
+                fmt12_off = .Some(off)
+            }
+        } else if fmt == 4 && (pid == 3 || pid == 0) {
+            if fmt4_off.is_none() || (pid == 3 && eid == 1) {
+                fmt4_off = .Some(off)
+            }
+        }
+    }
+
+    if fmt12_off is .Some(off12) {
+        parse_cmap_format12(cmap_bytes, off12, num_glyphs, mut map)?
+    }
+    if fmt4_off is .Some(off4) {
+        parse_cmap_format4(cmap_bytes, off4, num_glyphs, mut map)?
+    }
+    if map.len() == 0 {
+        fail TtfParseError.CorruptTable { tag: "cmap", detail: "no supported Unicode format 4 or 12 subtable found" }
+    }
+    (map, has_uvs)
+}
+
+/// Parses and validates a static standalone TrueType (`glyf`/`loca`) base font without modifying it.
+pub fn parse_base_ttf(bytes: [u8]) -> ParsedBaseFont fails { TtfParseError } {
+    if bytes.len() == 0 {
+        fail TtfParseError.EmptyFile
+    }
+    if bytes.len() < 12 {
+        fail TtfParseError.Truncated
+    }
+    let magic = u32_at(bytes, 0, "sfnt")?
+    if magic == 0x74746366 {
+        fail TtfParseError.UnsupportedTtc
+    }
+    if magic == 0x4F54544F {
+        fail TtfParseError.UnsupportedCff
+    }
+    if magic == 0x774F4646 || magic == 0x774F4632 {
+        fail TtfParseError.UnsupportedWebContainer
+    }
+    if magic != 0x00010000 && magic != 0x74727565 {
+        fail TtfParseError.UnsupportedSfntFlavor { flavor: magic }
+    }
+
+    let num_tables = u16_at(bytes, 4, "sfnt")?.to_u64()
+    if num_tables == 0 || 12 + num_tables * 16 > bytes.len() {
+        fail TtfParseError.Truncated
+    }
+
+    let tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(num_tables)
+    for i in 0..num_tables {
+        let base = 12 + i * 16
+        let tag: [u8; 4] = [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]
+        let off = u32_at(bytes, base + 8, "sfnt")?.to_u64()
+        let len = u32_at(bytes, base + 12, "sfnt")?.to_u64()
+        if off + len > bytes.len() {
+            fail TtfParseError.CorruptTable { tag: tag_to_str(tag), detail: "table extends past EOF" }
+        }
+        tables.push(bglyph.ttf_minimal.RawTable {
+            tag,
+            data: bytes[off..(off + len)].to_vec(),
+        })
+    }
+
+    if has_table(tables, b"CFF ") || has_table(tables, b"CFF2") {
+        fail TtfParseError.UnsupportedCff
+    }
+    if has_table(tables, b"fvar") || has_table(tables, b"gvar") {
+        fail TtfParseError.UnsupportedVariableFont
+    }
+
+    let required: [[u8; 4]; 9] = [
+        b"head", b"hhea", b"maxp", b"hmtx", b"cmap", b"name", b"post", b"loca", b"glyf",
+    ]
+    for req in required {
+        if !has_table(tables, req) {
+            fail TtfParseError.MissingRequiredTable { tag: tag_to_str(req) }
+        }
+    }
+
+    let .Some(head) = find_table_view(tables, b"head") else {
+        fail TtfParseError.MissingRequiredTable { tag: "head" }
+    }
+    if head.len() < 54 {
+        fail TtfParseError.CorruptTable { tag: "head", detail: "shorter than 54 bytes" }
+    }
+    let upem = u16_at(head, 18, "head")?
+    if upem < 16 || upem > 16384 {
+        fail TtfParseError.CorruptTable { tag: "head", detail: "unitsPerEm out of OpenType range 16..16384" }
+    }
+    let head_xmin = i16_at(head, 36, "head")?
+    let head_ymin = i16_at(head, 38, "head")?
+    let head_xmax = i16_at(head, 40, "head")?
+    let head_ymax = i16_at(head, 42, "head")?
+    let index_to_loc_format = i16_at(head, 50, "head")?
+    if index_to_loc_format != 0 && index_to_loc_format != 1 {
+        fail TtfParseError.CorruptTable { tag: "head", detail: "invalid indexToLocFormat" }
+    }
+
+    let .Some(maxp) = find_table_view(tables, b"maxp") else {
+        fail TtfParseError.MissingRequiredTable { tag: "maxp" }
+    }
+    if maxp.len() < 6 {
+        fail TtfParseError.CorruptTable { tag: "maxp", detail: "shorter than 6 bytes" }
+    }
+    let num_glyphs = u16_at(maxp, 4, "maxp")?
+    if num_glyphs == 0 {
+        fail TtfParseError.CorruptTable { tag: "maxp", detail: "numGlyphs is 0" }
+    }
+    let max_points: u16 = if maxp.len() >= 10 { u16_at(maxp, 6, "maxp")? } else { 0 }
+    let max_contours: u16 = if maxp.len() >= 10 { u16_at(maxp, 8, "maxp")? } else { 0 }
+
+    let .Some(hhea) = find_table_view(tables, b"hhea") else {
+        fail TtfParseError.MissingRequiredTable { tag: "hhea" }
+    }
+    if hhea.len() < 36 {
+        fail TtfParseError.CorruptTable { tag: "hhea", detail: "shorter than 36 bytes" }
+    }
+    let ascent = i16_at(hhea, 4, "hhea")?
+    let descent = i16_at(hhea, 6, "hhea")?
+    let line_gap = i16_at(hhea, 8, "hhea")?
+    let num_h_metrics = u16_at(hhea, 34, "hhea")?
+    if num_h_metrics == 0 || num_h_metrics > num_glyphs {
+        fail TtfParseError.CorruptTable { tag: "hhea", detail: "invalid numberOfHMetrics" }
+    }
+
+    let .Some(hmtx) = find_table_view(tables, b"hmtx") else {
+        fail TtfParseError.MissingRequiredTable { tag: "hmtx" }
+    }
+    let expected_hmtx = num_h_metrics.to_u64() * 4 + (num_glyphs - num_h_metrics).to_u64() * 2
+    if hmtx.len() < expected_hmtx {
+        fail TtfParseError.CorruptTable { tag: "hmtx", detail: "hmtx shorter than required by numGlyphs" }
+    }
+    let h_advances: Vec<u16> = Vec.with_capacity(num_glyphs.to_u64())
+    let h_lsbs: Vec<i16> = Vec.with_capacity(num_glyphs.to_u64())
+    let last_adv: u16 = 0
+    for g in 0..num_glyphs.to_u64() {
+        if g < num_h_metrics.to_u64() {
+            last_adv = u16_at(hmtx, g * 4, "hmtx")?
+            let lsb = i16_at(hmtx, g * 4 + 2, "hmtx")?
+            h_advances.push(last_adv)
+            h_lsbs.push(lsb)
+        } else {
+            let lsb_off = num_h_metrics.to_u64() * 4 + (g - num_h_metrics.to_u64()) * 2
+            let lsb = i16_at(hmtx, lsb_off, "hmtx")?
+            h_advances.push(last_adv)
+            h_lsbs.push(lsb)
+        }
+    }
+
+    let .Some(loca) = find_table_view(tables, b"loca") else {
+        fail TtfParseError.MissingRequiredTable { tag: "loca" }
+    }
+    let .Some(glyf) = find_table_view(tables, b"glyf") else {
+        fail TtfParseError.MissingRequiredTable { tag: "glyf" }
+    }
+    let loca_count = num_glyphs.to_u64() + 1
+    let loca_offsets: Vec<u32> = Vec.with_capacity(loca_count)
+    if index_to_loc_format == 0 {
+        if loca.len() < loca_count * 2 {
+            fail TtfParseError.CorruptTable { tag: "loca", detail: "short loca truncated" }
+        }
+        for i in 0..loca_count {
+            let off = u16_at(loca, i * 2, "loca")?.to_u32() * 2
+            if off.to_u64() > glyf.len() {
+                fail TtfParseError.CorruptTable { tag: "loca", detail: "loca offset exceeds glyf length" }
+            }
+            loca_offsets.push(off)
+        }
+    } else {
+        if loca.len() < loca_count * 4 {
+            fail TtfParseError.CorruptTable { tag: "loca", detail: "long loca truncated" }
+        }
+        for i in 0..loca_count {
+            let off = u32_at(loca, i * 4, "loca")?
+            if off.to_u64() > glyf.len() {
+                fail TtfParseError.CorruptTable { tag: "loca", detail: "loca offset exceeds glyf length" }
+            }
+            loca_offsets.push(off)
+        }
+    }
+
+    let has_vmtx = has_table(tables, b"vmtx") && has_table(tables, b"vhea")
+    let num_v_metrics: u16 = 0
+    let default_vert_advance: u16 = upem
+    if has_vmtx {
+        if find_table_view(tables, b"vhea") is .Some(vhea) {
+            if vhea.len() >= 36 {
+                num_v_metrics = u16_at(vhea, 34, "vhea")?
+                if num_v_metrics > 0 {
+                    if find_table_view(tables, b"vmtx") is .Some(vmtx) {
+                        if vmtx.len() >= 4 {
+                            default_vert_advance = u16_at(vmtx, (num_v_metrics.to_u64() - 1) * 4, "vmtx")?
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(cmap_tbl) = find_table_view(tables, b"cmap") else {
+        fail TtfParseError.MissingRequiredTable { tag: "cmap" }
+    }
+    let cmap_parsed = parse_cmap_all(cmap_tbl, num_glyphs)?
+
+    let .Some(name_tbl) = find_table_view(tables, b"name") else {
+        fail TtfParseError.MissingRequiredTable { tag: "name" }
+    }
+    let metadata = parse_name_metadata(name_tbl)?
+
+    ParsedBaseFont {
+        upem,
+        index_to_loc_format,
+        head_xmin,
+        head_ymin,
+        head_xmax,
+        head_ymax,
+        ascent,
+        descent,
+        line_gap,
+        num_glyphs,
+        max_points,
+        max_contours,
+        num_h_metrics,
+        has_vmtx,
+        num_v_metrics,
+        default_vert_advance,
+        has_variation_cmap: cmap_parsed.1,
+        has_gsub: has_table(tables, b"GSUB"),
+        has_gpos: has_table(tables, b"GPOS"),
+        has_gdef: has_table(tables, b"GDEF"),
+        metadata: move metadata,
+        cmap: move cmap_parsed.0,
+        h_advances: move h_advances,
+        h_lsbs: move h_lsbs,
+        loca_offsets: move loca_offsets,
+        tables: move tables,
+    }
+}
+
+@derive(Eq)
+priv struct ParsedLangSys {
+    req_feat: u16
+    feat_indices: Vec<u16>
+}
+
+@derive(Eq)
+priv struct ParsedScript {
+    tag: [u8; 4]
+    default_ls: Option<ParsedLangSys>
+    lang_sys: Vec<([u8; 4], ParsedLangSys)>
+}
+
+@derive(Eq)
+priv struct ParsedFeature {
+    tag: [u8; 4]
+    lookups: Vec<u16>
+}
+
+priv fn parse_lang_sys_at(gsub: [u8], at: u64) -> ParsedLangSys fails { TtfParseError } {
+    let req = u16_at(gsub, at + 2, "GSUB")?
+    let fcnt = u16_at(gsub, at + 4, "GSUB")?.to_u64()
+    let fidxs: Vec<u16> = Vec.with_capacity(fcnt)
+    for i in 0..fcnt {
+        fidxs.push(u16_at(gsub, at + 6 + i * 2, "GSUB")?)
+    }
+    ParsedLangSys { req_feat: req, feat_indices: move fidxs }
+}
+
+priv fn patch_subst_records_at(mut slab: [u8], pos: u64, count: u64, shift: u16) fails { TtfParseError } {
+    if pos + count * 4 > slab.len() {
+        fail TtfParseError.GsubIncompatible { detail: "contextual SubstLookupRecord out of bounds" }
+    }
+    for i in 0..count {
+        let rec_lkp_off = pos + i * 4 + 2
+        let old_idx = (slab[rec_lkp_off].to_u16() << 8) | slab[rec_lkp_off + 1].to_u16()
+        write_u16_at(mut slab, rec_lkp_off, old_idx + shift)
+    }
+}
+
+priv fn shift_contextual_subtable(
+    mut slab: [u8],
+    sub_pos: u64,
+    ltype: u16,
+    shift: u16,
+    mut visited: Set<u64>,
+) fails { TtfParseError } {
+    if !visited.insert(sub_pos) {
+        return
+    }
+    if sub_pos + 2 > slab.len() {
+        fail TtfParseError.GsubIncompatible { detail: "contextual subtable header truncated" }
+    }
+    let fmt = (slab[sub_pos].to_u16() << 8) | slab[sub_pos + 1].to_u16()
+    if ltype == 5 {
+        match fmt {
+            1 => {
+                let set_cnt = ((slab[sub_pos + 4].to_u16() << 8) | slab[sub_pos + 5].to_u16()).to_u64()
+                for i in 0..set_cnt {
+                    let soff = ((slab[sub_pos + 6 + i * 2].to_u16() << 8) | slab[sub_pos + 7 + i * 2].to_u16()).to_u64()
+                    if soff == 0 { continue }
+                    let sbase = sub_pos + soff
+                    if !visited.insert(sbase | (1u64 << 48)) { continue }
+                    let rcnt = ((slab[sbase].to_u16() << 8) | slab[sbase + 1].to_u16()).to_u64()
+                    for r in 0..rcnt {
+                        let roff = ((slab[sbase + 2 + r * 2].to_u16() << 8) | slab[sbase + 3 + r * 2].to_u16()).to_u64()
+                        let rbase = sbase + roff
+                        if !visited.insert(rbase | (2u64 << 48)) { continue }
+                        let gcnt = ((slab[rbase].to_u16() << 8) | slab[rbase + 1].to_u16()).to_u64()
+                        let scnt = ((slab[rbase + 2].to_u16() << 8) | slab[rbase + 3].to_u16()).to_u64()
+                        if gcnt < 1 { fail TtfParseError.GsubIncompatible { detail: "Type 5 fmt 1 glyphCount < 1" } }
+                        patch_subst_records_at(mut slab, rbase + 4 + (gcnt - 1) * 2, scnt, shift)?
+                    }
+                }
+            },
+            2 => {
+                let set_cnt = ((slab[sub_pos + 6].to_u16() << 8) | slab[sub_pos + 7].to_u16()).to_u64()
+                for i in 0..set_cnt {
+                    let soff = ((slab[sub_pos + 8 + i * 2].to_u16() << 8) | slab[sub_pos + 9 + i * 2].to_u16()).to_u64()
+                    if soff == 0 { continue }
+                    let sbase = sub_pos + soff
+                    if !visited.insert(sbase | (3u64 << 48)) { continue }
+                    let rcnt = ((slab[sbase].to_u16() << 8) | slab[sbase + 1].to_u16()).to_u64()
+                    for r in 0..rcnt {
+                        let roff = ((slab[sbase + 2 + r * 2].to_u16() << 8) | slab[sbase + 3 + r * 2].to_u16()).to_u64()
+                        let rbase = sbase + roff
+                        if !visited.insert(rbase | (4u64 << 48)) { continue }
+                        let gcnt = ((slab[rbase].to_u16() << 8) | slab[rbase + 1].to_u16()).to_u64()
+                        let scnt = ((slab[rbase + 2].to_u16() << 8) | slab[rbase + 3].to_u16()).to_u64()
+                        if gcnt < 1 { fail TtfParseError.GsubIncompatible { detail: "Type 5 fmt 2 glyphCount < 1" } }
+                        patch_subst_records_at(mut slab, rbase + 4 + (gcnt - 1) * 2, scnt, shift)?
+                    }
+                }
+            },
+            3 => {
+                let gcnt = ((slab[sub_pos + 2].to_u16() << 8) | slab[sub_pos + 3].to_u16()).to_u64()
+                let scnt = ((slab[sub_pos + 4].to_u16() << 8) | slab[sub_pos + 5].to_u16()).to_u64()
+                patch_subst_records_at(mut slab, sub_pos + 6 + gcnt * 2, scnt, shift)?
+            },
+            _ => fail TtfParseError.GsubIncompatible { detail: "unsupported GSUB LookupType 5 format" },
+        }
+    } else if ltype == 6 {
+        match fmt {
+            1 | 2 => {
+                let hdr_off: u64 = if fmt == 1 { 4 } else { 10 }
+                let set_cnt = ((slab[sub_pos + hdr_off].to_u16() << 8) | slab[sub_pos + hdr_off + 1].to_u16()).to_u64()
+                for i in 0..set_cnt {
+                    let soff = ((slab[sub_pos + hdr_off + 2 + i * 2].to_u16() << 8) | slab[sub_pos + hdr_off + 3 + i * 2].to_u16()).to_u64()
+                    if soff == 0 { continue }
+                    let sbase = sub_pos + soff
+                    if !visited.insert(sbase | (5u64 << 48)) { continue }
+                    let rcnt = ((slab[sbase].to_u16() << 8) | slab[sbase + 1].to_u16()).to_u64()
+                    for r in 0..rcnt {
+                        let roff = ((slab[sbase + 2 + r * 2].to_u16() << 8) | slab[sbase + 3 + r * 2].to_u16()).to_u64()
+                        let rbase = sbase + roff
+                        if !visited.insert(rbase | (6u64 << 48)) { continue }
+                        let p = rbase
+                        let bcnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                        p += 2 + bcnt * 2
+                        let icnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                        if icnt < 1 { fail TtfParseError.GsubIncompatible { detail: "Type 6 inputGlyphCount < 1" } }
+                        p += 2 + (icnt - 1) * 2
+                        let lcnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                        p += 2 + lcnt * 2
+                        let scnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                        patch_subst_records_at(mut slab, p + 2, scnt, shift)?
+                    }
+                }
+            },
+            3 => {
+                let p = sub_pos + 2
+                let bcnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                p += 2 + bcnt * 2
+                let icnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                p += 2 + icnt * 2
+                let lcnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                p += 2 + lcnt * 2
+                let scnt = ((slab[p].to_u16() << 8) | slab[p + 1].to_u16()).to_u64()
+                patch_subst_records_at(mut slab, p + 2, scnt, shift)?
+            },
+            _ => fail TtfParseError.GsubIncompatible { detail: "unsupported GSUB LookupType 6 format" },
+        }
+    }
+}
+
+/// Non-destructively merges newly compiled lookups `(lookup_type, subtable_body)` into an existing
+/// `GSUB` table (or creates a fresh `GSUB` if `.None`), attaching them at the front of `liga`
+/// across `DFLT`, `hani`, `kana`, `latn`, and all existing `Script` / `LangSys` records while
+/// preserving all existing features, lookup byte slabs, and internal offsets via `LookupType 7` Extension wrappers.
+pub fn merge_gsub_non_destructive(
+    existing_gsub: Option<[u8]>,
+    new_lookups_full: [Vec<u8>],
+) -> Option<Vec<u8>> fails { TtfParseError } {
+    if new_lookups_full.is_empty() {
+        return match existing_gsub {
+            .Some(raw) => .Some(raw.to_vec()),
+            .None => .None,
+        }
+    }
+
+    let .Some(gsub) = existing_gsub else {
+        let built = bglyph.ttf_minimal.build_standalone_gsub(new_lookups_full) catch {
+            _ => fail TtfParseError.GsubIncompatible { detail: "standalone GSUB offset overflow" },
+        }
+        return .Some(built)
+    }
+
+    if gsub.len() < 10 {
+        fail TtfParseError.CorruptTable { tag: "GSUB", detail: "header shorter than 10 bytes" }
+    }
+    let maj = u16_at(gsub, 0, "GSUB")?
+    let minv = u16_at(gsub, 2, "GSUB")?
+    if maj != 1 {
+        fail TtfParseError.GsubIncompatible { detail: "unsupported GSUB majorVersion != 1" }
+    }
+    if minv >= 1 && gsub.len() >= 14 {
+        let fv_off = u32_at(gsub, 10, "GSUB")?
+        if fv_off != 0 {
+            fail TtfParseError.GsubIncompatible { detail: "GSUB v1.1 FeatureVariations present; refusing destructive merge" }
+        }
+    }
+
+    let s_off = u16_at(gsub, 4, "GSUB")?.to_u64()
+    let f_off = u16_at(gsub, 6, "GSUB")?.to_u64()
+    let l_off = u16_at(gsub, 8, "GSUB")?.to_u64()
+
+    // Determine end of existing LookupList region
+    let ll_end = gsub.len()
+    if s_off > l_off && s_off < ll_end { ll_end = s_off }
+    if f_off > l_off && f_off < ll_end { ll_end = f_off }
+
+    let orig_lcount = u16_at(gsub, l_off, "GSUB")?.to_u64()
+    if orig_lcount == 0 {
+        let built = bglyph.ttf_minimal.build_standalone_gsub(new_lookups_full) catch {
+            _ => fail TtfParseError.GsubIncompatible { detail: "standalone GSUB offset overflow" },
+        }
+        return .Some(built)
+    }
+
+    let k_new = new_lookups_full.len()
+    let k_u16 = k_new.to_u16()
+
+    // Extract (actual_lookup_type, raw_subtable_bytes) from each new lookup blob (8-byte Lookup header + subtable)
+    let ext_subtables: Vec<(u16, Vec<u8>)> = Vec.with_capacity(k_new)
+    for lk in new_lookups_full {
+        if lk.len() < 10 {
+            fail TtfParseError.GsubIncompatible { detail: "internal error: malformed generated lookup" }
+        }
+        let lt = (lk[0].to_u16() << 8) | lk[1].to_u16()
+        let sub_off = ((lk[6].to_u16() << 8) | lk[7].to_u16()).to_u64()
+        let body = lk.view_of()[sub_off..lk.len()].to_vec()
+        ext_subtables.push((lt, move body))
+    }
+
+    // Parse ScriptList
+    let scnt = u16_at(gsub, s_off, "GSUB")?.to_u64()
+    let scripts: Vec<ParsedScript> = Vec.with_capacity(scnt + 4)
+    for i in 0..scnt {
+        let rbase = s_off + 2 + i * 6
+        let stag: [u8; 4] = [gsub[rbase], gsub[rbase + 1], gsub[rbase + 2], gsub[rbase + 3]]
+        let soff = u16_at(gsub, rbase + 4, "GSUB")?.to_u64()
+        let sbase = s_off + soff
+        let def_off = u16_at(gsub, sbase, "GSUB")?.to_u64()
+        let lscnt = u16_at(gsub, sbase + 2, "GSUB")?.to_u64()
+        let def_ls: Option<ParsedLangSys> = if def_off != 0 {
+            .Some(parse_lang_sys_at(gsub, sbase + def_off)?)
+        } else {
+            .None
+        }
+        let named: Vec<([u8; 4], ParsedLangSys)> = Vec.with_capacity(lscnt)
+        for j in 0..lscnt {
+            let lrb = sbase + 4 + j * 6
+            let ltag: [u8; 4] = [gsub[lrb], gsub[lrb + 1], gsub[lrb + 2], gsub[lrb + 3]]
+            let loff = u16_at(gsub, lrb + 4, "GSUB")?.to_u64()
+            named.push((ltag, parse_lang_sys_at(gsub, sbase + loff)?))
+        }
+        scripts.push(ParsedScript { tag: stag, default_ls: move def_ls, lang_sys: move named })
+    }
+
+    // Parse FeatureList
+    let fcnt = u16_at(gsub, f_off, "GSUB")?.to_u64()
+    let features: Vec<ParsedFeature> = Vec.with_capacity(fcnt + 1)
+    for i in 0..fcnt {
+        let rbase = f_off + 2 + i * 6
+        let ftag: [u8; 4] = [gsub[rbase], gsub[rbase + 1], gsub[rbase + 2], gsub[rbase + 3]]
+        let foff = u16_at(gsub, rbase + 4, "GSUB")?.to_u64()
+        let fbase = f_off + foff
+        let fparams = u16_at(gsub, fbase, "GSUB")?
+        if fparams != 0 {
+            fail TtfParseError.GsubIncompatible { detail: "non-zero FeatureParams offset not supported in v1 merger" }
+        }
+        let lcnt = u16_at(gsub, fbase + 2, "GSUB")?.to_u64()
+        let lks: Vec<u16> = Vec.with_capacity(k_new + lcnt)
+        if ftag == b"liga" {
+            for nl in 0..k_new {
+                lks.push(nl.to_u16())
+            }
+        }
+        for j in 0..lcnt {
+            let old_lidx = u16_at(gsub, fbase + 4 + j * 2, "GSUB")?
+            lks.push(old_lidx + k_u16)
+        }
+        features.push(ParsedFeature { tag: ftag, lookups: move lks })
+    }
+
+    // Ensure DFLT, hani, kana, latn exist, and every LangSys references a `liga` feature.
+    let needed_scripts: [[u8; 4]; 4] = [b"DFLT", b"hani", b"kana", b"latn"]
+    let fresh_liga_idx: Option<u16> = .None
+
+    for req_tag in needed_scripts {
+        let found = false
+        for s in scripts {
+            if s.tag == req_tag {
+                found = true
+                break
+            }
+        }
+        if !found {
+            let fidx = if fresh_liga_idx is .Some(id) {
+                id
+            } else {
+                let id = features.len().to_u16()
+                let new_lks: Vec<u16> = Vec.with_capacity(k_new)
+                for nl in 0..k_new { new_lks.push(nl.to_u16()) }
+                features.push(ParsedFeature { tag: b"liga", lookups: move new_lks })
+                fresh_liga_idx = .Some(id)
+                id
+            }
+            scripts.push(ParsedScript {
+                tag: req_tag,
+                default_ls: .Some(ParsedLangSys { req_feat: 0xFFFF, feat_indices: [fidx] }),
+                lang_sys: [],
+            })
+        }
+    }
+
+    for si in 0..scripts.len() {
+        if scripts[si].default_ls.is_none() {
+            let fidx = if fresh_liga_idx is .Some(id) {
+                id
+            } else {
+                let id = features.len().to_u16()
+                let new_lks: Vec<u16> = Vec.with_capacity(k_new)
+                for nl in 0..k_new { new_lks.push(nl.to_u16()) }
+                features.push(ParsedFeature { tag: b"liga", lookups: move new_lks })
+                fresh_liga_idx = .Some(id)
+                id
+            }
+            scripts[si].default_ls = .Some(ParsedLangSys { req_feat: 0xFFFF, feat_indices: [fidx] })
+        } else if scripts[si].default_ls is .Some(dls) {
+            let has_liga = false
+            for fi in dls.feat_indices {
+                if fi.to_u64() < features.len() && features[fi.to_u64()].tag == b"liga" {
+                    has_liga = true
+                    break
+                }
+            }
+            if !has_liga {
+                let fidx = if fresh_liga_idx is .Some(id) {
+                    id
+                } else {
+                    let id = features.len().to_u16()
+                    let new_lks: Vec<u16> = Vec.with_capacity(k_new)
+                    for nl in 0..k_new { new_lks.push(nl.to_u16()) }
+                    features.push(ParsedFeature { tag: b"liga", lookups: move new_lks })
+                    fresh_liga_idx = .Some(id)
+                    id
+                }
+                let updated = dls.feat_indices.clone()
+                updated.push(fidx)
+                scripts[si].default_ls = .Some(ParsedLangSys { req_feat: dls.req_feat, feat_indices: move updated })
+            }
+        }
+
+        for li in 0..scripts[si].lang_sys.len() {
+            let has_liga = false
+            for fi in scripts[si].lang_sys[li].1.feat_indices {
+                if fi.to_u64() < features.len() && features[fi.to_u64()].tag == b"liga" {
+                    has_liga = true
+                    break
+                }
+            }
+            if !has_liga {
+                let fidx = if fresh_liga_idx is .Some(id) {
+                    id
+                } else {
+                    let id = features.len().to_u16()
+                    let new_lks: Vec<u16> = Vec.with_capacity(k_new)
+                    for nl in 0..k_new { new_lks.push(nl.to_u16()) }
+                    features.push(ParsedFeature { tag: b"liga", lookups: move new_lks })
+                    fresh_liga_idx = .Some(id)
+                    id
+                }
+                scripts[si].lang_sys[li].1.feat_indices.push(fidx)
+            }
+        }
+    }
+
+    // Sort scripts alphabetically by tag per OpenType spec
+    scripts.sort_by { a, b =>
+        let ta = (a.tag[0].to_u32() << 24) | (a.tag[1].to_u32() << 16) | (a.tag[2].to_u32() << 8) | a.tag[3].to_u32()
+        let tb = (b.tag[0].to_u32() << 24) | (b.tag[1].to_u32() << 16) | (b.tag[2].to_u32() << 8) | b.tag[3].to_u32()
+        ta.cmp(tb)
+    }
+
+    // Serialize ScriptList
+    let script_blobs: Vec<Vec<u8>> = Vec.with_capacity(scripts.len())
+    for s in scripts {
+        let ls_blobs: Vec<Vec<u8>> = []
+        let def_bytes: Vec<u8> = if s.default_ls is .Some(dls) {
+            let b = std.bytes.Bytes.with_capacity(6 + dls.feat_indices.len() * 2)
+            b.push_u16_be(0)
+            b.push_u16_be(dls.req_feat)
+            b.push_u16_be(dls.feat_indices.len().to_u16())
+            for fi in dls.feat_indices { b.push_u16_be(fi) }
+            std.bytes.Bytes.into_vec(move b)
+        } else {
+            []
+        }
+        for nls in s.lang_sys {
+            let b = std.bytes.Bytes.with_capacity(6 + nls.1.feat_indices.len() * 2)
+            b.push_u16_be(0)
+            b.push_u16_be(nls.1.req_feat)
+            b.push_u16_be(nls.1.feat_indices.len().to_u16())
+            for fi in nls.1.feat_indices { b.push_u16_be(fi) }
+            ls_blobs.push(std.bytes.Bytes.into_vec(move b))
+        }
+        let shdr = 4 + s.lang_sys.len() * 6
+        let sb = std.bytes.Bytes.new()
+        let cur_ls_off = shdr
+        if !def_bytes.is_empty() {
+            sb.push_u16_be(cur_ls_off.to_u16())
+            cur_ls_off += def_bytes.len()
+        } else {
+            sb.push_u16_be(0)
+        }
+        sb.push_u16_be(s.lang_sys.len().to_u16())
+        for j in 0..s.lang_sys.len() {
+            sb.push_bytes(s.lang_sys[j].0)
+            sb.push_u16_be(cur_ls_off.to_u16())
+            cur_ls_off += ls_blobs[j].len()
+        }
+        sb.push_bytes(def_bytes)
+        for lb in ls_blobs { sb.push_bytes(lb) }
+        script_blobs.push(std.bytes.Bytes.into_vec(move sb))
+    }
+
+    let sl = std.bytes.Bytes.new()
+    sl.push_u16_be(scripts.len().to_u16())
+    let sl_cur = 2 + scripts.len() * 6
+    for sb in script_blobs {
+        if sl_cur > 65535 { fail TtfParseError.GsubIncompatible { detail: "ScriptList offset overflow" } }
+        sl.push_bytes(scripts[0].tag) // placeholder overwritten below
+        let _ = sb
+        sl_cur += 0
+    }
+    // Rebuild ScriptList header cleanly with exact offsets
+    let sl_clean = std.bytes.Bytes.new()
+    sl_clean.push_u16_be(scripts.len().to_u16())
+    let sl_off_cur = 2 + scripts.len() * 6
+    for i in 0..scripts.len() {
+        if sl_off_cur > 65535 { fail TtfParseError.GsubIncompatible { detail: "ScriptList offset overflow" } }
+        sl_clean.push_bytes(scripts[i].tag)
+        sl_clean.push_u16_be(sl_off_cur.to_u16())
+        sl_off_cur += script_blobs[i].len()
+    }
+    for sb in script_blobs { sl_clean.push_bytes(sb) }
+    let sl_vec = std.bytes.Bytes.into_vec(move sl_clean)
+
+    // Serialize FeatureList (keeping indices 0..features.len() intact!)
+    let feat_blobs: Vec<Vec<u8>> = Vec.with_capacity(features.len())
+    for f in features {
+        let fb = std.bytes.Bytes.with_capacity(4 + f.lookups.len() * 2)
+        fb.push_u16_be(0)
+        fb.push_u16_be(f.lookups.len().to_u16())
+        for lidx in f.lookups { fb.push_u16_be(lidx) }
+        feat_blobs.push(std.bytes.Bytes.into_vec(move fb))
+    }
+    let fl = std.bytes.Bytes.new()
+    fl.push_u16_be(features.len().to_u16())
+    let fl_off_cur = 2 + features.len() * 6
+    for i in 0..features.len() {
+        if fl_off_cur > 65535 { fail TtfParseError.GsubIncompatible { detail: "FeatureList offset overflow" } }
+        fl.push_bytes(features[i].tag)
+        fl.push_u16_be(fl_off_cur.to_u16())
+        fl_off_cur += feat_blobs[i].len()
+    }
+    for fb in feat_blobs { fl.push_bytes(fb) }
+    let fl_vec = std.bytes.Bytes.into_vec(move fl)
+
+    // Build merged LookupList:
+    // [u16 total_lcount]
+    // [u16 ext_offsets[0..k_new]]
+    // [u16 shifted_orig_offsets[0..orig_lcount]]
+    // [16-byte LookupType 7 wrappers * k_new]
+    // [orig_slab (with any Type 5/6/7 contextual SubstLookupRecords shifted by +k_u16)]
+    // [ext_subtables[0..k_new] bodies pointed to by 32-bit extensionOffset]
+    let orig_hdr_len = 2 + orig_lcount * 2
+    if l_off + orig_hdr_len > ll_end {
+        fail TtfParseError.CorruptTable { tag: "GSUB", detail: "LookupList header exceeds GSUB" }
+    }
+    let orig_loffs: Vec<u64> = Vec.with_capacity(orig_lcount)
+    for i in 0..orig_lcount {
+        let lo = u16_at(gsub, l_off + 2 + i * 2, "GSUB")?.to_u64()
+        if lo < orig_hdr_len || l_off + lo >= ll_end {
+            fail TtfParseError.CorruptTable { tag: "GSUB", detail: "lookupOffset out of LookupList slab" }
+        }
+        orig_loffs.push(lo)
+    }
+
+    let orig_slab = gsub[(l_off + orig_hdr_len)..ll_end].to_vec()
+    let slab_mut = orig_slab.slice_mut(0, orig_slab.len())
+    let visited_ctx: Set<u64> = Set.new()
+
+    // Patch any Type 5 / Type 6 / Type 7-wrapping-5-or-6 contextual lookup indices inside orig_slab
+    for lo in orig_loffs {
+        let pos = lo - orig_hdr_len
+        if pos + 6 > slab_mut.len() {
+            fail TtfParseError.CorruptTable { tag: "GSUB", detail: "lookup header truncated" }
+        }
+        let lt = (slab_mut[pos].to_u16() << 8) | slab_mut[pos + 1].to_u16()
+        let sub_cnt = ((slab_mut[pos + 4].to_u16() << 8) | slab_mut[pos + 5].to_u16()).to_u64()
+        if lt == 5 || lt == 6 {
+            for s in 0..sub_cnt {
+                let so = ((slab_mut[pos + 6 + s * 2].to_u16() << 8) | slab_mut[pos + 7 + s * 2].to_u16()).to_u64()
+                shift_contextual_subtable(mut slab_mut, pos + so, lt, k_u16, mut visited_ctx)?
+            }
+        } else if lt == 7 {
+            for s in 0..sub_cnt {
+                let so = ((slab_mut[pos + 6 + s * 2].to_u16() << 8) | slab_mut[pos + 7 + s * 2].to_u16()).to_u64()
+                let ext_pos = pos + so
+                if ext_pos + 8 > slab_mut.len() {
+                    fail TtfParseError.CorruptTable { tag: "GSUB", detail: "Extension subtable truncated" }
+                }
+                let ext_lt = (slab_mut[ext_pos + 2].to_u16() << 8) | slab_mut[ext_pos + 3].to_u16()
+                if ext_lt == 5 || ext_lt == 6 {
+                    let ext_off = ((slab_mut[ext_pos + 4].to_u32() << 24)
+                        | (slab_mut[ext_pos + 5].to_u32() << 16)
+                        | (slab_mut[ext_pos + 6].to_u32() << 8)
+                        | slab_mut[ext_pos + 7].to_u32()).to_u64()
+                    shift_contextual_subtable(mut slab_mut, ext_pos + ext_off, ext_lt, k_u16, mut visited_ctx)?
+                }
+            }
+        }
+    }
+
+    let total_lcount = k_new + orig_lcount
+    let delta_bytes = k_new * 18
+    let new_hdr_len = 2 + total_lcount * 2
+    let ext_region_start = new_hdr_len
+    let slab_start = ext_region_start + k_new * 16
+    let bodies_start = slab_start + orig_slab.len()
+
+    let ll = std.bytes.Bytes.with_capacity(bodies_start + 1024)
+    ll.push_u16_be(total_lcount.to_u16())
+    for j in 0..k_new {
+        let eoff = ext_region_start + j * 16
+        if eoff > 65535 { fail TtfParseError.GsubIncompatible { detail: "Extension wrapper offset > 65535" } }
+        ll.push_u16_be(eoff.to_u16())
+    }
+    for lo in orig_loffs {
+        let shifted = lo + delta_bytes
+        if shifted > 65535 {
+            fail TtfParseError.GsubIncompatible { detail: "Existing LookupList offset exceeds 64 KiB after 18*K header shift" }
+        }
+        ll.push_u16_be(shifted.to_u16())
+    }
+
+    // Write K 16-byte LookupType 7 wrappers pointing via 32-bit extensionOffset to bodies at end
+    let body_cursor = bodies_start
+    for j in 0..k_new {
+        let ext_subtable_pos = ext_region_start + j * 16 + 8
+        let rel32 = body_cursor - ext_subtable_pos
+        ll.push_u16_be(7) // lookupType = 7 (Extension)
+        ll.push_u16_be(0) // lookupFlag = 0
+        ll.push_u16_be(1) // subTableCount = 1
+        ll.push_u16_be(8) // subtableOffset = 8
+        ll.push_u16_be(1) // substFormat = 1
+        ll.push_u16_be(ext_subtables[j].0) // extensionLookupType
+        ll.push_u32_be(rel32.to_u32())
+        let blen = ext_subtables[j].1.len()
+        let padded = (blen + 1) & ~1u64
+        body_cursor += padded
+    }
+
+    ll.push_bytes(orig_slab)
+    for j in 0..k_new {
+        ll.push_bytes(ext_subtables[j].1)
+        if (ext_subtables[j].1.len() & 1) != 0 {
+            ll.push_byte(0)
+        }
+    }
+    let ll_vec = std.bytes.Bytes.into_vec(move ll)
+
+    let new_s_off: u64 = 10
+    let new_f_off: u64 = new_s_off + sl_vec.len()
+    let new_l_off: u64 = new_f_off + fl_vec.len()
+    if new_l_off > 65535 {
+        fail TtfParseError.GsubIncompatible { detail: "ScriptList + FeatureList exceeds 64 KiB" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(new_l_off + ll_vec.len())
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(new_s_off.to_u16())
+    out.push_u16_be(new_f_off.to_u16())
+    out.push_u16_be(new_l_off.to_u16())
+    out.push_bytes(sl_vec)
+    out.push_bytes(fl_vec)
+    out.push_bytes(ll_vec)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Appends new glyphs `origNumGlyphs .. origNumGlyphs + appended.len() - 1`, updates `glyf`,
+/// `loca` (promoting to long format 1 when needed), `hmtx`, `hhea`, `maxp`, `head` (deterministic
+/// timestamps & bounds), `name` (preserving base license records), `post` (if format 2.0), and
+/// `vmtx`/`vhea` (if present), and installs the merged `GSUB` table.
+pub fn build_derived_ttf(
+    base: view ParsedBaseFont,
+    new_family: str,
+    appended_glyphs: [bglyph.contour.GlyphOutline],
+    new_gsub_lookups: [Vec<u8>],
+) -> Vec<u8> fails { TtfParseError } {
+    let orig_ng = base.num_glyphs.to_u64()
+    let total_ng = orig_ng + appended_glyphs.len()
+    if total_ng > 65535 {
+        fail TtfParseError.GlyphLimitExceeded { total: total_ng }
+    }
+
+    let .Some(orig_glyf) = find_table_view(base.tables, b"glyf") else {
+        fail TtfParseError.MissingRequiredTable { tag: "glyf" }
+    }
+
+    // Build combined glyf (4-byte aligning the boundary before appending new glyphs)
+    let glyf = std.bytes.Bytes.with_capacity(orig_glyf.len() + appended_glyphs.len() * 64)
+    glyf.push_bytes(orig_glyf)
+
+    let all_loca: Vec<u32> = Vec.with_capacity(total_ng + 1)
+    for i in 0..orig_ng {
+        all_loca.push(base.loca_offsets[i])
+    }
+
+    // Pad original glyf tail to 4-byte alignment if needed (noting last base glyph ends at loca_offsets[orig_ng])
+    let base_end = base.loca_offsets[orig_ng].to_u64()
+    if glyf.len() > base_end {
+        glyf.truncate(base_end)
+    }
+    while (glyf.len() & 3) != 0 {
+        glyf.push_byte(0)
+    }
+
+    let font_xmin = base.head_xmin
+    let font_ymin = base.head_ymin
+    let font_xmax = base.head_xmax
+    let font_ymax = base.head_ymax
+    let max_pts = base.max_points
+    let max_cnts = base.max_contours
+
+    for ag in appended_glyphs {
+        all_loca.push(glyf.len().to_u32())
+        let enc = bglyph.contour.encode_simple_glyf(ag) catch {
+            e => fail TtfParseError.ContourError { err: e },
+        }
+        glyf.push_bytes(enc)
+        let pts = ag.point_count().to_u16()
+        let cnts = ag.contour_count().to_u16()
+        if pts > max_pts { max_pts = pts }
+        if cnts > max_cnts { max_cnts = cnts }
+        if cnts > 0 {
+            if ag.x_min < font_xmin { font_xmin = ag.x_min }
+            if ag.y_min < font_ymin { font_ymin = ag.y_min }
+            if ag.x_max > font_xmax { font_xmax = ag.x_max }
+            if ag.y_max > font_ymax { font_ymax = ag.y_max }
+        }
+    }
+    all_loca.push(glyf.len().to_u32())
+    let glyf_vec = std.bytes.Bytes.into_vec(move glyf)
+
+    // Always use long loca (format 1) when glyf > 131070 bytes or any offset is odd, else preserve base format
+    let use_long_loca = base.index_to_loc_format == 1 || glyf_vec.len() > 131070
+    let loca = std.bytes.Bytes.with_capacity(all_loca.len() * (if use_long_loca { 4 } else { 2 }))
+    for off in all_loca {
+        if use_long_loca {
+            loca.push_u32_be(off)
+        } else {
+            loca.push_u16_be((off / 2).to_u16())
+        }
+    }
+    let loca_vec = std.bytes.Bytes.into_vec(move loca)
+
+    // Build full hmtx (all `total_ng` full longHorMetric entries) and update hhea
+    let hmtx = std.bytes.Bytes.with_capacity(total_ng * 4)
+    let adv_max: u16 = 0
+    for i in 0..orig_ng {
+        let adv = base.h_advances[i]
+        let lsb = base.h_lsbs[i]
+        if adv > adv_max { adv_max = adv }
+        hmtx.push_u16_be(adv)
+        hmtx.push_u16_be(lsb.to_u16())
+    }
+    for ag in appended_glyphs {
+        if ag.advance_width > adv_max { adv_max = ag.advance_width }
+        hmtx.push_u16_be(ag.advance_width)
+        hmtx.push_u16_be(ag.lsb.to_u16())
+    }
+    let hmtx_vec = std.bytes.Bytes.into_vec(move hmtx)
+
+    // Merge GSUB
+    let existing_gsub_opt: Option<[u8]> = find_table_view(base.tables, b"GSUB")
+    let merged_gsub = merge_gsub_non_destructive(existing_gsub_opt, new_gsub_lookups)?
+
+    let out_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(base.tables.len() + 1)
+    let wrote_gsub = false
+
+    for i in 0..base.tables.len() {
+        let tag = base.tables[i].tag
+        if tag == b"glyf" {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: glyf_vec.clone() })
+        } else if tag == b"loca" {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: loca_vec.clone() })
+        } else if tag == b"hmtx" {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: hmtx_vec.clone() })
+        } else if tag == b"hhea" {
+            let d = base.tables[i].data.clone()
+            let dm = d.slice_mut(0, d.len())
+            let old_max = (dm[10].to_u16() << 8) | dm[11].to_u16()
+            if adv_max > old_max {
+                write_u16_at(mut dm, 10, adv_max)
+            }
+            write_u16_at(mut dm, 34, total_ng.to_u16())
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move d })
+        } else if tag == b"maxp" {
+            let d = base.tables[i].data.clone()
+            let dm = d.slice_mut(0, d.len())
+            write_u16_at(mut dm, 4, total_ng.to_u16())
+            if dm.len() >= 10 {
+                write_u16_at(mut dm, 6, max_pts)
+                write_u16_at(mut dm, 8, max_cnts)
+            }
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move d })
+        } else if tag == b"head" {
+            let d = base.tables[i].data.clone()
+            let dm = d.slice_mut(0, d.len())
+            // Deterministic modified timestamp = created timestamp (bytes 20..28 copied to 28..36)
+            for b_ix in 0..8u64 {
+                dm[28 + b_ix] = dm[20 + b_ix]
+            }
+            write_u16_at(mut dm, 36, font_xmin.to_u16())
+            write_u16_at(mut dm, 38, font_ymin.to_u16())
+            write_u16_at(mut dm, 40, font_xmax.to_u16())
+            write_u16_at(mut dm, 42, font_ymax.to_u16())
+            write_u16_at(mut dm, 50, if use_long_loca { 1u16 } else { 0u16 })
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move d })
+        } else if tag == b"name" {
+            let updated_name = update_name_table_preserving_license(
+                base.tables[i].data,
+                new_family,
+                base.metadata.subfamily,
+            )?
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move updated_name })
+        } else if tag == b"post" {
+            let orig_post = base.tables[i].data.view_of()
+            if orig_post.len() >= 34 && u32_at(orig_post, 0, "post")? == 0x00020000 {
+                // Format 2.0: preserve existing glyphNameIndex[0..orig_ng] and insert .notdef (0) for appended glyphs before Pascal string pool!
+                let old_post_ng = u16_at(orig_post, 32, "post")?.to_u64()
+                let split_pos = 34 + old_post_ng * 2
+                if split_pos <= orig_post.len() {
+                    let pb = std.bytes.Bytes.with_capacity(orig_post.len() + appended_glyphs.len() * 2)
+                    pb.push_bytes(orig_post[0..32])
+                    pb.push_u16_be(total_ng.to_u16())
+                    pb.push_bytes(orig_post[34..split_pos])
+                    for _ in 0..appended_glyphs.len() {
+                        pb.push_u16_be(0)
+                    }
+                    pb.push_bytes(orig_post[split_pos..orig_post.len()])
+                    out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: std.bytes.Bytes.into_vec(move pb) })
+                } else {
+                    out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: orig_post.to_vec() })
+                }
+            } else {
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: orig_post.to_vec() })
+            }
+        } else if tag == b"vmtx" && base.has_vmtx {
+            // Append topSideBearing (0) entries (or full longVerMetric if num_v_metrics == orig_ng)
+            let orig_vmtx = base.tables[i].data.view_of()
+            let vb = std.bytes.Bytes.with_capacity(orig_vmtx.len() + appended_glyphs.len() * 4)
+            vb.push_bytes(orig_vmtx)
+            if base.num_v_metrics == base.num_glyphs {
+                for _ in 0..appended_glyphs.len() {
+                    vb.push_u16_be(base.default_vert_advance)
+                    vb.push_u16_be(0)
+                }
+            } else {
+                for _ in 0..appended_glyphs.len() {
+                    vb.push_u16_be(0)
+                }
+            }
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: std.bytes.Bytes.into_vec(move vb) })
+        } else if tag == b"vhea" && base.has_vmtx {
+            let d = base.tables[i].data.clone()
+            if base.num_v_metrics == base.num_glyphs && d.len() >= 36 {
+                let dm = d.slice_mut(0, d.len())
+                write_u16_at(mut dm, 34, total_ng.to_u16())
+            }
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move d })
+        } else if tag == b"GSUB" {
+            wrote_gsub = true
+            if merged_gsub is .Some(mg) {
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: mg.clone() })
+            }
+        } else {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: base.tables[i].data.clone() })
+        }
+    }
+
+    if !wrote_gsub {
+        if move merged_gsub is .Some(mg) {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag: b"GSUB", data: move mg })
+        }
+    }
+
+    bglyph.ttf_minimal.assemble_sfnt(move out_tables)
+}

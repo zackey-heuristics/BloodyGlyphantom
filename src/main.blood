@@ -1,0 +1,14 @@
+namespace bglyph
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Live,
+        ui.desktop.DesktopSys,
+    } {
+        let args = std.os.args()
+        bglyph.cli.run_cli(args)
+    }
+}

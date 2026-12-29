@@ -1,0 +1,322 @@
+namespace bglyph.woff2
+
+@derive(Copy, Eq, Show)
+pub enum Woff2Error {
+    InvalidSfnt
+    InvalidWoff2Signature
+    UnsupportedFlavor { flavor: u32 }
+    TruncatedData
+    InvalidUIntBase128
+    InvalidTableDirectory
+    InvalidTransformVersion { tag: [u8; 4], version: u8 }
+    DecompressFailed
+    CompressFailed
+}
+
+// Official W3C WOFF 2.0 Section 4.1 Known Table Tags (indices 0..62).
+const KNOWN_TAGS: [[u8; 4]; 63] = [
+    b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post",
+    b"cvt ", b"fpgm", b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT",
+    b"EBLC", b"gasp", b"hdmx", b"kern", b"LTSH", b"PCLT", b"VDMX", b"vhea",
+    b"vmtx", b"BASE", b"GDEF", b"GPOS", b"GSUB", b"EBSC", b"JSTF", b"MATH",
+    b"CBDT", b"CBLC", b"COLR", b"CPAL", b"SVG ", b"sbix", b"acnt", b"avar",
+    b"bdat", b"bloc", b"bsln", b"cvar", b"fdsc", b"feat", b"fmtx", b"fvar",
+    b"gvar", b"hsty", b"just", b"lcar", b"mort", b"morx", b"opbd", b"prop",
+    b"trak", b"Zapf", b"Silf", b"Glat", b"Gloc", b"Feat", b"Sill",
+]
+
+priv fn known_tag_index(tag: [u8; 4]) -> u8 {
+    for i in 0..63u64 {
+        if KNOWN_TAGS[i] == tag {
+            return i.to_u8()
+        }
+    }
+    63
+}
+
+priv fn read_u16_be(data: [u8], at: u64) -> u16 fails { Woff2Error } {
+    if at + 2 > data.len() { fail Woff2Error.TruncatedData }
+    (data[at].to_u16() << 8) | data[at + 1].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], at: u64) -> u32 fails { Woff2Error } {
+    if at + 4 > data.len() { fail Woff2Error.TruncatedData }
+    (data[at].to_u32() << 24)
+        | (data[at + 1].to_u32() << 16)
+        | (data[at + 2].to_u32() << 8)
+        | data[at + 3].to_u32()
+}
+
+/// Shortest canonical `UIntBase128` encoder per W3C WOFF 2.0 Section 3.1.
+pub fn push_uint_base128(mut out: std.bytes.Bytes, value: u32) {
+    if value == 0 {
+        out.push_byte(0)
+        return
+    }
+    let chunks: [u8; 5] = [0, 0, 0, 0, 0]
+    let n: u64 = 0
+    let v = value
+    while v > 0 {
+        chunks[n] = (v & 0x7F).to_u8()
+        v >>= 7
+        n += 1
+    }
+    for k in 0..n {
+        let idx = n - 1 - k
+        let cont: u8 = if idx > 0 { 0x80 } else { 0 }
+        out.push_byte(chunks[idx] | cont)
+    }
+}
+
+/// Strict `UIntBase128` reader rejecting leading `0x80`, `>5` bytes, or `u32` overflow per W3C WOFF 2.0.
+pub fn read_uint_base128(data: [u8], mut cursor: u64) -> u32 fails { Woff2Error } {
+    let accum: u32 = 0
+    for i in 0..5u64 {
+        if cursor >= data.len() {
+            fail Woff2Error.TruncatedData
+        }
+        let b = data[cursor]
+        cursor += 1
+        if i == 0 && b == 0x80 {
+            fail Woff2Error.InvalidUIntBase128
+        }
+        if (accum & 0xFE00_0000) != 0 {
+            fail Woff2Error.InvalidUIntBase128
+        }
+        accum = (accum << 7) | (b & 0x7F).to_u32()
+        if (b & 0x80) == 0 {
+            return accum
+        }
+    }
+    fail Woff2Error.InvalidUIntBase128
+}
+
+priv fn tag_cmp_u32(t: [u8; 4]) -> u32 {
+    (t[0].to_u32() << 24) | (t[1].to_u32() << 16) | (t[2].to_u32() << 8) | t[3].to_u32()
+}
+
+/// Encodes a static TrueType (`0x00010000`) `sfnt` binary into a W3C WOFF 2.0 container
+/// using Known Table Tags, WOFF2 Section 5.5 table ordering (`loca` immediately after `glyf`),
+/// W3C-defined `glyf`/`loca` null transform version 3 (`0xCA`/`0xCB`), and single-stream Brotli compression.
+pub fn encode_woff2(ttf: [u8]) -> Vec<u8> fails { Woff2Error } {
+    if ttf.len() < 12 {
+        fail Woff2Error.InvalidSfnt
+    }
+    let flavor = read_u32_be(ttf, 0)?
+    if flavor != 0x00010000 && flavor != 0x74727565 {
+        fail Woff2Error.UnsupportedFlavor { flavor }
+    }
+    let num_tables = read_u16_be(ttf, 4)?.to_u64()
+    if num_tables == 0 || 12 + num_tables * 16 > ttf.len() {
+        fail Woff2Error.InvalidSfnt
+    }
+
+    let raw_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(num_tables)
+    let glyf_tbl: Option<bglyph.ttf_minimal.RawTable> = .None
+    let loca_tbl: Option<bglyph.ttf_minimal.RawTable> = .None
+
+    for i in 0..num_tables {
+        let base = 12 + i * 16
+        let tag: [u8; 4] = [ttf[base], ttf[base + 1], ttf[base + 2], ttf[base + 3]]
+        let off = read_u32_be(ttf, base + 8)?.to_u64()
+        let len = read_u32_be(ttf, base + 12)?.to_u64()
+        if off + len > ttf.len() {
+            fail Woff2Error.InvalidSfnt
+        }
+        let slice = ttf[off..(off + len)].to_vec()
+        if tag == b"glyf" {
+            glyf_tbl = .Some(bglyph.ttf_minimal.RawTable { tag, data: move slice })
+        } else if tag == b"loca" {
+            loca_tbl = .Some(bglyph.ttf_minimal.RawTable { tag, data: move slice })
+        } else {
+            raw_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move slice })
+        }
+    }
+
+    raw_tables.sort_by { a, b => tag_cmp_u32(a.tag).cmp(tag_cmp_u32(b.tag)) }
+
+    // Order tables with `loca` immediately following `glyf` per WOFF2 Section 4.1 & 5.5.
+    let ordered: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(num_tables)
+    let inserted_pair = false
+    let glyf_key = tag_cmp_u32(b"glyf")
+    for tbl in move raw_tables {
+        if !inserted_pair && tag_cmp_u32(tbl.tag) > glyf_key {
+            if move glyf_tbl is .Some(gt) { ordered.push(move gt) }
+            if move loca_tbl is .Some(lt) { ordered.push(move lt) }
+            glyf_tbl = .None
+            loca_tbl = .None
+            inserted_pair = true
+        }
+        ordered.push(move tbl)
+    }
+    if !inserted_pair {
+        if move glyf_tbl is .Some(gt) { ordered.push(move gt) }
+        if move loca_tbl is .Some(lt) { ordered.push(move lt) }
+    }
+
+    let tdir = std.bytes.Bytes.new()
+    let uncompressed_stream = std.bytes.Bytes.new()
+    let total_sfnt_size: u64 = 12 + ordered.len() * 16
+
+    for tbl in ordered {
+        let kidx = known_tag_index(tbl.tag)
+        let xform: u8 = if tbl.tag == b"glyf" || tbl.tag == b"loca" { 3 } else { 0 }
+        let flags: u8 = (xform << 6) | kidx
+        tdir.push_byte(flags)
+        if kidx == 63 {
+            tdir.push_bytes(tbl.tag)
+        }
+        push_uint_base128(mut tdir, tbl.data.len().to_u32())
+        uncompressed_stream.push_bytes(tbl.data)
+        total_sfnt_size += (tbl.data.len() + 3) & ~3u64
+    }
+
+    let raw_stream_vec = std.bytes.Bytes.into_vec(move uncompressed_stream)
+    let compressed = brotli.compress(raw_stream_vec)
+    let tdir_vec = std.bytes.Bytes.into_vec(move tdir)
+
+    let unpadded_len = 48 + tdir_vec.len() + compressed.len()
+    let pad = (4 - (unpadded_len & 3)) & 3
+    let total_woff2_len = unpadded_len + pad
+
+    let out = std.bytes.Bytes.with_capacity(total_woff2_len)
+    out.push_u32_be(0x774F4632) // 'wOF2'
+    out.push_u32_be(flavor)
+    out.push_u32_be(total_woff2_len.to_u32())
+    out.push_u16_be(ordered.len().to_u16())
+    out.push_u16_be(0) // reserved = 0
+    out.push_u32_be(total_sfnt_size.to_u32())
+    out.push_u32_be(compressed.len().to_u32())
+    out.push_u16_be(1) // majorVersion
+    out.push_u16_be(0) // minorVersion
+    out.push_u32_be(0) // metaOffset
+    out.push_u32_be(0) // metaLength
+    out.push_u32_be(0) // metaOrigLength
+    out.push_u32_be(0) // privOffset
+    out.push_u32_be(0) // privLength
+
+    out.push_bytes(tdir_vec)
+    out.push_bytes(compressed)
+    for _ in 0..pad {
+        out.push_byte(0)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct DirItem {
+    tag: [u8; 4]
+    xform: u8
+    orig_len: u32
+    stream_len: u32
+}
+
+/// Validates a WOFF 2.0 container and reconstructs a canonical TrueType `sfnt` binary.
+pub fn decode_woff2_to_ttf(woff2: [u8]) -> Vec<u8> fails { Woff2Error } {
+    if woff2.len() < 48 {
+        fail Woff2Error.TruncatedData
+    }
+    let sig = read_u32_be(woff2, 0)?
+    if sig != 0x774F4632 {
+        fail Woff2Error.InvalidWoff2Signature
+    }
+    let flavor = read_u32_be(woff2, 4)?
+    if flavor != 0x00010000 && flavor != 0x74727565 {
+        fail Woff2Error.UnsupportedFlavor { flavor }
+    }
+    let declared_len = read_u32_be(woff2, 8)?.to_u64()
+    if declared_len > woff2.len() {
+        fail Woff2Error.TruncatedData
+    }
+    let num_tables = read_u16_be(woff2, 12)?.to_u64()
+    let reserved = read_u16_be(woff2, 14)?
+    let _ = reserved
+    let comp_size = read_u32_be(woff2, 20)?.to_u64()
+    if num_tables == 0 {
+        fail Woff2Error.InvalidTableDirectory
+    }
+
+    let cursor: u64 = 48
+    let items: Vec<DirItem> = Vec.with_capacity(num_tables)
+    let expected_uncompressed: u64 = 0
+    let seen_glyf = false
+    let glyf_xform: Option<u8> = .None
+
+    for _ in 0..num_tables {
+        if cursor >= woff2.len() {
+            fail Woff2Error.TruncatedData
+        }
+        let flags = woff2[cursor]
+        cursor += 1
+        let kidx = flags & 0x3F
+        let xform = (flags >> 6) & 0x03
+        let tag: [u8; 4] = if kidx < 63 {
+            KNOWN_TAGS[kidx.to_u64()]
+        } else {
+            if cursor + 4 > woff2.len() {
+                fail Woff2Error.TruncatedData
+            }
+            let t: [u8; 4] = [woff2[cursor], woff2[cursor + 1], woff2[cursor + 2], woff2[cursor + 3]]
+            cursor += 4
+            t
+        }
+
+        let orig_len = read_uint_base128(woff2, mut cursor)?
+        let is_null_xform = if tag == b"glyf" || tag == b"loca" {
+            if xform != 3 {
+                fail Woff2Error.InvalidTransformVersion { tag, version: xform }
+            }
+            true
+        } else {
+            if xform != 0 {
+                fail Woff2Error.InvalidTransformVersion { tag, version: xform }
+            }
+            true
+        }
+        let stream_len = if is_null_xform {
+            orig_len
+        } else {
+            read_uint_base128(woff2, mut cursor)?
+        }
+
+        if tag == b"glyf" {
+            seen_glyf = true
+            glyf_xform = .Some(xform)
+        } else if tag == b"loca" {
+            // Section 5.5: loca MUST follow glyf, and share the same transform state.
+            if !seen_glyf {
+                fail Woff2Error.InvalidTableDirectory
+            }
+            if glyf_xform != .Some(xform) {
+                fail Woff2Error.InvalidTableDirectory
+            }
+        }
+
+        expected_uncompressed += stream_len.to_u64()
+        items.push(DirItem { tag, xform, orig_len, stream_len })
+    }
+
+    if cursor + comp_size > declared_len {
+        fail Woff2Error.TruncatedData
+    }
+    let comp_slice = woff2[cursor..(cursor + comp_size)]
+    let max_out = expected_uncompressed + 64
+    let decompressed = brotli.decompress(comp_slice, max_out) catch {
+        _ => fail Woff2Error.DecompressFailed,
+    }
+    if decompressed.len() != expected_uncompressed {
+        fail Woff2Error.DecompressFailed
+    }
+
+    let raw_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(items.len())
+    let spos: u64 = 0
+    for it in items {
+        let slen = it.stream_len.to_u64()
+        let tbytes = decompressed.view_of()[spos..(spos + slen)].to_vec()
+        spos += slen
+        raw_tables.push(bglyph.ttf_minimal.RawTable { tag: it.tag, data: move tbytes })
+    }
+
+    bglyph.ttf_minimal.assemble_sfnt(move raw_tables)
+}

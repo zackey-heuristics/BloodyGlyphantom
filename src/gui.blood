@@ -1,0 +1,1709 @@
+namespace bglyph.gui
+
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Main
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    NoOp
+    Quit
+    ViewportChanged { w: f32, h: f32 }
+    SetLang { idx: u64 }
+    SetCompactTab { idx: u64 }
+    NewSampleProject
+    OpenProjectDialog
+    SaveProject
+    SaveProjectAsDialog
+    ReloadFromDisk
+    UndoEdit
+    RedoEdit
+    RunValidate
+    ExportFontsDialog
+    CheckExternalDisk
+
+    // Project & rule list actions
+    SetFamily { text: str }
+    PickBaseFontDialog
+    SetSearchQuery { text: str }
+    SelectRule { index: u64 }
+    AddRule
+    DuplicateSelectedRule
+    DeleteSelectedRule
+    JumpToDiagnosticRule { rule_id: str }
+
+    // Selected rule editor actions
+    SetRuleId { text: str }
+    ToggleRuleEnabled
+    SetRuleInput { text: str }
+    SetRuleOutputKind { kind_idx: u64 }
+    SetRuleTextValue { text: str }
+    SetRuleImagePath { text: str }
+    PickRuleImageDialog
+    SetRuleThreshold { val: f32 }
+    SetRuleQrEcc { ecc_idx: u64 }
+
+    // Preview controls
+    SetPreviewMode { mode_idx: u64 }
+    SetPreviewWord { text: str }
+    SetPreviewManuscriptLine { line_idx: u64, text: str }
+    LoadSampleManuscript
+    TogglePreviewLiga
+    TogglePreviewCompareBase
+    TogglePreviewDarkBg
+    SetPreviewSize { val: f32 }
+
+    // Proposal review actions
+    LoadProposalDialog
+    ScanProjectProposals
+    SelectProposal { index: u64 }
+    ToggleProposalOp { op_index: u64 }
+    TrialBuildSelectedProposal
+    ApplySelectedProposal
+    DismissSelectedProposal
+
+    // External conflict banner actions
+    CompareExternalDisk
+    DismissStatusBanner
+}
+
+pub struct LoadedProposalItem {
+    pub path: str
+    pub proposal: bglyph.collab.Proposal
+    pub selected_ops: Vec<bool>
+}
+
+pub struct GuiState {
+    pub lang: bglyph.i18n.Lang
+    pub project_path: Option<str>
+    pub project_dir: str
+    pub project: bglyph.model.Project
+    pub loaded_disk_revision: str
+    pub external_conflict_revision: Option<str>
+    pub unsaved: bool
+
+    // Undo / Redo snapshots of `Project`
+    pub undo_stack: Vec<bglyph.model.Project>
+    pub redo_stack: Vec<bglyph.model.Project>
+
+    // UI navigation & responsive layout
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub compact_tab: u64
+    pub search_query: str
+    pub selected_rule_idx: u64
+
+    // Validation & status feedback
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+    pub base_license_summary: str
+    pub status_banner: str
+    pub status_is_error: bool
+
+    // Proposals
+    pub proposals: Vec<LoadedProposalItem>
+    pub active_proposal_idx: u64
+    pub trial_proposal_active: bool
+
+    // Font & Preview cache (separating font compilation generation from text-only edits!)
+    pub rules_generation: u64
+    pub cached_font_gen: u64
+    pub cached_ttf_bytes: Option<Vec<u8>>
+    pub cached_base_ttf_bytes: Option<Vec<u8>>
+    pub compile_error_msg: str
+
+    pub preview_mode: u64 // 0 = Try Phrase, 1 = Paste Manuscript
+    pub preview_word: str
+    pub manuscript_lines: Vec<str>
+    pub preview_liga: bool
+    pub preview_compare_base: bool
+    pub preview_dark_bg: bool
+    pub preview_size_px: u32
+    pub preview_dirty: bool
+
+    pub preview_img_id: ui.ImageId
+    pub preview_img_w: u32
+    pub preview_img_h: u32
+    pub base_preview_img_id: ui.ImageId
+    pub base_preview_img_w: u32
+    pub base_preview_img_h: u32
+    pub shaped_gid_summary: str
+}
+
+pub fn default_empty_project() -> bglyph.model.Project {
+    bglyph.model.Project {
+        schema_version: 1,
+        font: bglyph.model.FontConfig {
+            family: "Archive Seven",
+            base: "assets/base.ttf",
+            extra_json: [],
+        },
+        rules: [
+            bglyph.model.Rule {
+                id: "basement",
+                enabled: true,
+                input: "旧市庁舎",
+                output: .Text { value: "地下二階を調べてください。", extra_json: [] },
+                extra_json: [],
+            },
+            bglyph.model.Rule {
+                id: "warehouse",
+                enabled: true,
+                input: "warehouse",
+                output: .Text { value: "Check the second basement.", extra_json: [] },
+                extra_json: [],
+            },
+            bglyph.model.Rule {
+                id: "door",
+                enabled: true,
+                input: "第七倉庫",
+                output: .Qr { value: "https://example.com/archive/7", ecc: .M, extra_json: [] },
+                extra_json: [],
+            },
+        ],
+        extra_json: [],
+    }
+}
+
+pub fn sample_manuscript_lines() -> Vec<str> {
+    [
+        "市政資料 第七号（議事録抜粋）",
+        "旧市庁舎の調査報告および閲覧記録を以下に記す。",
+        "担当者は第七倉庫の鍵を確認すること。",
+        "Note: inspect the warehouse archive room.",
+    ]
+}
+
+pub fn init_gui_state(
+    initial_project_path: Option<str>,
+    explicit_lang: Option<bglyph.i18n.Lang>,
+) -> GuiState needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    // Language priority: CLI --lang > persisted user config > OS locale > English
+    let resolved_lang = if explicit_lang is .Some(el) {
+        el
+    } else if bglyph.model.load_user_lang_pref() is .Some(saved) {
+        saved
+    } else {
+        bglyph.i18n.detect_env_lang()
+    }
+
+    let fallback_dir = if bglyph.verify_font.find_sample_base_font_dir() is .Some(sd) {
+        sd
+    } else {
+        "."
+    }
+
+    let state = GuiState {
+        lang: resolved_lang,
+        project_path: .None,
+        project_dir: fallback_dir.clone(),
+        project: default_empty_project(),
+        loaded_disk_revision: "",
+        external_conflict_revision: .None,
+        unsaved: false,
+        undo_stack: [],
+        redo_stack: [],
+        viewport_w: 1280.0,
+        viewport_h: 820.0,
+        compact_tab: 0,
+        search_query: "",
+        selected_rule_idx: 0,
+        diagnostics: [],
+        base_license_summary: "",
+        status_banner: "",
+        status_is_error: false,
+        proposals: [],
+        active_proposal_idx: 0,
+        trial_proposal_active: false,
+        rules_generation: 1,
+        cached_font_gen: 0,
+        cached_ttf_bytes: .None,
+        cached_base_ttf_bytes: .None,
+        compile_error_msg: "",
+        preview_mode: 0,
+        preview_word: "旧市庁舎 / warehouse / 第七倉庫",
+        manuscript_lines: sample_manuscript_lines(),
+        preview_liga: true,
+        preview_compare_base: false,
+        preview_dark_bg: false,
+        preview_size_px: 48,
+        preview_dirty: true,
+        preview_img_id: ui.ImageId.none(),
+        preview_img_w: 0,
+        preview_img_h: 0,
+        base_preview_img_id: ui.ImageId.none(),
+        base_preview_img_w: 0,
+        base_preview_img_h: 0,
+        shaped_gid_summary: "",
+    }
+
+    // If no project was passed, point default base at bundled BIZUDGothic-Regular.ttf so immediate preview works!
+    if initial_project_path is .Some(pp) {
+        load_project_into_state(mut state, pp)
+    } else {
+        if bglyph.verify_font.find_sample_base_font_dir() is .Some(sdir) {
+            state.project_dir = sdir
+            state.project.font.base = "BIZUDGothic-Regular.ttf"
+        }
+        refresh_validation_in_state(mut state)
+    }
+
+    state
+}
+
+pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        s.status_banner = bglyph.i18n.fmt(s.lang, "err.file_not_found", [path.clone()])
+        s.status_is_error = true
+        return
+    }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else {
+        s.status_banner = bglyph.i18n.fmt(s.lang, "err.io_failed", [path.clone(), "read failed"])
+        s.status_is_error = true
+        return
+    }
+    match bglyph.model.parse_project_json(text, path.clone(), s.lang) {
+        .Ok(proj) => {
+            let dir = bglyph.model.project_dir_of(path.clone())
+            let rev = bglyph.model.compute_project_revision(dir.clone(), proj)
+            s.project_path = .Some(path.clone())
+            s.project_dir = dir.clone()
+            s.project = move proj
+            s.loaded_disk_revision = rev
+            s.external_conflict_revision = .None
+            s.unsaved = false
+            s.undo_stack.clear()
+            s.redo_stack.clear()
+            s.selected_rule_idx = 0
+            s.trial_proposal_active = false
+            s.rules_generation += 1
+            s.preview_dirty = true
+            s.status_banner = "Loaded $path"
+            s.status_is_error = false
+            if s.project.rules.len() > 0 {
+                s.preview_word = s.project.rules[0].input.clone()
+            }
+            scan_proposals_in_dir(mut s, dir)
+            refresh_validation_in_state(mut s)
+        },
+        .Err(d) => {
+            s.status_banner = "[${d.code}] ${d.message}"
+            s.status_is_error = true
+        },
+    }
+}
+
+pub fn scan_proposals_in_dir(mut s: GuiState, dir: str) needs { std.sys.Fs } {
+    s.proposals.clear()
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return }
+    for ent in entries {
+        if ent.name.ends_with(".proposal.json") {
+            let full = std.path.join(dir, ent.name)
+            if (try std.sys.Fs.read_text(full)).ok() is .Some(txt) {
+                if bglyph.collab.parse_proposal(txt, full, s.lang) is .Ok(prop) {
+                    let sel = Vec.filled(prop.operations.len(), true)
+                    s.proposals.push(LoadedProposalItem {
+                        path: full,
+                        proposal: move prop,
+                        selected_ops: move sel,
+                    })
+                }
+            }
+        }
+    }
+    s.active_proposal_idx = 0
+}
+
+priv fn push_undo_snapshot(mut s: GuiState) {
+    if s.undo_stack.len() >= 50 {
+        let trimmed: Vec<bglyph.model.Project> = Vec.with_capacity(49)
+        for i in 1..s.undo_stack.len() {
+            trimmed.push(s.undo_stack[i].clone())
+        }
+        s.undo_stack = move trimmed
+    }
+    s.undo_stack.push(s.project.clone())
+    s.redo_stack.clear()
+}
+
+priv fn mark_project_edited(mut s: GuiState) needs { std.sys.Fs } {
+    s.unsaved = true
+    s.trial_proposal_active = false
+    s.rules_generation += 1
+    s.preview_dirty = true
+    refresh_validation_in_state(mut s)
+}
+
+pub fn refresh_validation_in_state(mut s: GuiState) needs { std.sys.Fs } {
+    let eff = effective_project_for_build(s)
+    let rep = bglyph.compiler.validate_project(s.project_dir.clone(), eff, s.lang)
+    s.diagnostics = rep.diagnostics
+    if rep.base_metadata is .Some(meta) {
+        s.base_license_summary = if meta.license_description.is_empty() {
+            bglyph.i18n.tr(s.lang, "cli.license.unknown")
+        } else {
+            "${meta.family}: ${meta.license_description}"
+        }
+    } else {
+        s.base_license_summary = bglyph.i18n.tr(s.lang, "cli.license.unknown")
+    }
+}
+
+priv fn effective_project_for_build(s: view GuiState) -> bglyph.model.Project {
+    if s.trial_proposal_active && s.active_proposal_idx < s.proposals.len() {
+        let item = s.proposals.get_view(s.active_proposal_idx)
+        if item is .Some(it) {
+            let chosen_ids: Vec<str> = []
+            for i in 0..it.proposal.operations.len() {
+                if i < it.selected_ops.len() && it.selected_ops[i] {
+                    chosen_ids.push(it.proposal.operations[i].target_id())
+                }
+            }
+            let filter_opt: Option<Vec<str>> = .Some(chosen_ids)
+            if bglyph.collab.apply_ops_in_memory(s.project, it.proposal.operations, filter_opt, s.lang) is .Ok(pair) {
+                return pair.0
+            }
+        }
+    }
+    s.project.clone()
+}
+
+pub fn active_preview_text(s: view GuiState) -> str {
+    if s.preview_mode == 0 {
+        s.preview_word.clone()
+    } else {
+        std.text.join(s.manuscript_lines.clone(), "\n")
+    }
+}
+
+/// Recompiles the font ONLY when `rules_generation` advances (reusing `cached_ttf_bytes` when only
+/// preview text or preview settings change!), and renders the live RGBA bitmap via Core Text.
+pub fn refresh_compiled_preview(mut s: GuiState) -> (Option<bglyph.platform.RenderedBitmap>, Option<bglyph.platform.RenderedBitmap>) needs {
+    std.sys.Fs,
+    bglyph.platform.PlatformSys,
+} {
+    if s.cached_font_gen != s.rules_generation {
+        s.cached_font_gen = s.rules_generation
+        let eff = effective_project_for_build(s)
+        let base_full = bglyph.model.resolve_asset_path(s.project_dir.clone(), eff.font.base.clone())
+        s.cached_base_ttf_bytes = (try std.sys.Fs.read(base_full)).ok()
+
+        match bglyph.compiler.compile_project_fonts(s.project_dir.clone(), eff, s.lang) {
+            .Ok(compiled) => {
+                s.cached_ttf_bytes = .Some(compiled.ttf_bytes)
+                s.diagnostics = compiled.diagnostics
+                s.compile_error_msg = ""
+            },
+            .Err(diags) => {
+                // Never show stale compiled font as current valid result when compilation fails!
+                s.cached_ttf_bytes = .None
+                s.diagnostics = diags.clone()
+                s.compile_error_msg = if diags.len() > 0 {
+                    "[${diags[0].code}] ${diags[0].message}"
+                } else {
+                    "Build failed"
+                }
+            },
+        }
+        s.preview_dirty = true
+    }
+
+    if !s.preview_dirty || !bglyph.platform.has_coretext() {
+        return (.None, .None)
+    }
+    s.preview_dirty = false
+
+    let text = active_preview_text(s)
+    let bg_rgb: u32 = if s.preview_dark_bg { 0x16181D } else { 0xFFFFFF }
+    let fg_rgb: u32 = if s.preview_dark_bg { 0xF2F4F8 } else { 0x111318 }
+
+    let main_bmp: Option<bglyph.platform.RenderedBitmap> = if s.cached_ttf_bytes is .Some(ttf) {
+        let first_line = if text.lines().len() > 0 { text.lines()[0].clone() } else { text.clone() }
+        if (try bglyph.platform.shape_coretext_gids(ttf, first_line, s.preview_liga)).ok() is .Some(gids) {
+            let parts: Vec<str> = []
+            let lim = std.num.min<u64>(gids.len(), 24)
+            for gi in 0..lim {
+                parts.push("${gids[gi]}")
+            }
+            let suffix = if gids.len() > 24 { " ..." } else { "" }
+            s.shaped_gid_summary = "GIDs (${gids.len()}): [${std.text.join(parts, ", ")}$suffix]"
+        }
+        (try bglyph.platform.render_coretext_rgba(ttf, text.clone(), s.preview_size_px, s.preview_liga, bg_rgb, fg_rgb)).ok()
+    } else {
+        s.shaped_gid_summary = ""
+        .None
+    }
+
+    let base_bmp: Option<bglyph.platform.RenderedBitmap> = if s.preview_compare_base {
+        if s.cached_base_ttf_bytes is .Some(bttf) {
+            (try bglyph.platform.render_coretext_rgba(bttf, text, s.preview_size_px, s.preview_liga, bg_rgb, fg_rgb)).ok()
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    (main_bmp, base_bmp)
+}
+
+priv fn sync_window_textures(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    mut s: GuiState,
+) needs { std.sys.Fs, bglyph.platform.PlatformSys, ui.WindowHost } {
+    let was_dirty = s.preview_dirty || (s.cached_font_gen != s.rules_generation)
+    if !was_dirty { return }
+    let (main_opt, base_opt) = refresh_compiled_preview(mut s)
+
+    if main_opt is .Some(bmp) {
+        s.preview_img_w = bmp.width
+        s.preview_img_h = bmp.height
+        let pixels = bmp.rgba
+        let w64 = bmp.width.to_u64()
+        let h64 = bmp.height.to_u64()
+        let cur_id = s.preview_img_id
+        let new_id = cur_id
+        let _ = runner.with_window(.Main) { mut win =>
+            new_id = if cur_id.is_none() {
+                win.upload_image(pixels, w64, h64)
+            } else {
+                win.replace_image(cur_id, pixels, w64, h64)
+            }
+        }
+        s.preview_img_id = new_id
+        runner.invalidate(.Main)
+    } else if s.cached_ttf_bytes.is_none() && !s.preview_img_id.is_none() {
+        let old_id = s.preview_img_id
+        let _ = runner.with_window(.Main) { mut win =>
+            win.release_image(old_id)
+        }
+        s.preview_img_id = ui.ImageId.none()
+        s.preview_img_w = 0
+        s.preview_img_h = 0
+        runner.invalidate(.Main)
+    }
+
+    if base_opt is .Some(bbmp) {
+        s.base_preview_img_w = bbmp.width
+        s.base_preview_img_h = bbmp.height
+        let bpixels = bbmp.rgba
+        let bw64 = bbmp.width.to_u64()
+        let bh64 = bbmp.height.to_u64()
+        let cur_bid = s.base_preview_img_id
+        let new_bid = cur_bid
+        let _ = runner.with_window(.Main) { mut win =>
+            new_bid = if cur_bid.is_none() {
+                win.upload_image(bpixels, bw64, bh64)
+            } else {
+                win.replace_image(cur_bid, bpixels, bw64, bh64)
+            }
+        }
+        s.base_preview_img_id = new_bid
+        runner.invalidate(.Main)
+    }
+}
+
+priv fn rule_has_warning_or_error(diags: [bglyph.model.Diagnostic], rule_id: str) -> Option<bglyph.model.Severity> {
+    if rule_id.is_empty() { return .None }
+    let saw_warn = false
+    for d in diags {
+        if d.rule_id == rule_id {
+            if d.severity == .Error { return .Some(.Error) }
+            if d.severity == .Warning { saw_warn = true }
+        }
+    }
+    if saw_warn { .Some(.Warning) } else { .None }
+}
+
+priv fn next_unique_rule_id(rules: [bglyph.model.Rule], prefix: str) -> str {
+    let n: u64 = 1
+    loop {
+        let cand = "${prefix}_$n"
+        let exists = false
+        for r in rules {
+            if r.id == cand {
+                exists = true
+                break
+            }
+        }
+        if !exists { return cand }
+        n += 1
+    }
+}
+
+pub fn gui_update(
+    mut s: GuiState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    bglyph.platform.PlatformSys,
+    ui.desktop.Host,
+} {
+    match move msg {
+        .NoOp => {},
+        .Quit => cmds.quit(),
+        .ViewportChanged { w, h } => {
+            s.viewport_w = w
+            s.viewport_h = h
+        },
+        .SetLang { idx } => {
+            let next_lang: bglyph.i18n.Lang = if idx == 1 { .Ja } else { .En }
+            if s.lang != next_lang {
+                s.lang = next_lang
+                let _ = bglyph.model.save_user_lang_pref(next_lang)
+                // Re-localize validation diagnostics while preserving all unsaved edits and selection!
+                refresh_validation_in_state(mut s)
+            }
+        },
+        .SetCompactTab { idx } => {
+            s.compact_tab = idx
+        },
+        .DismissStatusBanner => {
+            s.status_banner = ""
+        },
+        .NewSampleProject => {
+            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose Folder for New Sample Project"),
+                can_choose_files: false,
+                can_choose_directories: true,
+                allows_multiple: false,
+            })).ok() ?? .None
+            if picked is .Some(paths) {
+                if paths.len() > 0 {
+                    let target_dir = std.path.join(paths[0].clone(), "archive")
+                    match bglyph.verify_font.init_sample_project(target_dir, s.lang) {
+                        .Ok(pp) => load_project_into_state(mut s, pp),
+                        .Err(d) => {
+                            s.status_banner = "[${d.code}] ${d.message}"
+                            s.status_is_error = true
+                        },
+                    }
+                }
+            }
+        },
+        .OpenProjectDialog => {
+            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Open project.json"),
+                can_choose_files: true,
+                can_choose_directories: false,
+                allows_multiple: false,
+                allowed_extensions: ["json"],
+            })).ok() ?? .None
+            if picked is .Some(paths) {
+                if paths.len() > 0 {
+                    load_project_into_state(mut s, paths[0].clone())
+                }
+            }
+        },
+        .SaveProject => {
+            if s.project_path.clone() is .Some(pp) {
+                let exp_opt: Option<str> = if s.loaded_disk_revision.is_empty() {
+                    .None
+                } else {
+                    .Some(s.loaded_disk_revision.clone())
+                }
+                match bglyph.collab.save_project_locked(pp.clone(), s.project, exp_opt, s.lang) {
+                    .Ok(new_rev) => {
+                        s.loaded_disk_revision = new_rev.clone()
+                        s.external_conflict_revision = .None
+                        s.unsaved = false
+                        s.status_banner = "Saved '$pp' ($new_rev)"
+                        s.status_is_error = false
+                    },
+                    .Err(err_pair) => {
+                        if err_pair.0 == 4 {
+                            // External edit arrived before save! Preserve unsaved work and notify!
+                            if (try std.sys.Fs.read_text(pp.clone())).ok() is .Some(dtxt) {
+                                if bglyph.model.parse_project_json(dtxt, pp, s.lang) is .Ok(dproj) {
+                                    s.external_conflict_revision = .Some(bglyph.model.compute_project_revision(s.project_dir.clone(), dproj))
+                                }
+                            }
+                        }
+                        if err_pair.1.len() > 0 {
+                            s.status_banner = "[${err_pair.1[0].code}] ${err_pair.1[0].message}"
+                            s.status_is_error = true
+                        }
+                    },
+                }
+            } else {
+                cmds.send(.SaveProjectAsDialog)
+            }
+        },
+        .SaveProjectAsDialog => {
+            let picked = (try ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                title: .Some("Save project.json As"),
+                default_name: .Some("project.json"),
+                allowed_extensions: ["json"],
+            })).ok() ?? .None
+            if picked is .Some(dest_path) {
+                let dest_dir = bglyph.model.project_dir_of(dest_path.clone())
+                // If saving into a new directory and base font isn't there yet, copy current base font into assets/base.ttf
+                let cur_base_full = bglyph.model.resolve_asset_path(s.project_dir, s.project.font.base)
+                let new_base_full = bglyph.model.resolve_asset_path(dest_dir, "assets/base.ttf")
+                let new_exists = (try std.sys.Fs.exists(new_base_full)).ok() ?? false
+                let cur_exists = (try std.sys.Fs.exists(cur_base_full)).ok() ?? false
+                if !new_exists && cur_exists {
+                    let _ = try std.sys.Fs.make_dir_all(std.path.join(dest_dir, "assets"))
+                    let _ = try std.sys.Fs.copy_file(cur_base_full, new_base_full)
+                    s.project.font.base = "assets/base.ttf"
+                }
+                match bglyph.collab.save_project_locked(dest_path.clone(), s.project, .None, s.lang) {
+                    .Ok(new_rev) => {
+                        s.project_path = .Some(dest_path.clone())
+                        s.project_dir = dest_dir
+                        s.loaded_disk_revision = new_rev.clone()
+                        s.external_conflict_revision = .None
+                        s.unsaved = false
+                        s.status_banner = "Saved '$dest_path' ($new_rev)"
+                        s.status_is_error = false
+                    },
+                    .Err(err_pair) => {
+                        if err_pair.1.len() > 0 {
+                            s.status_banner = err_pair.1[0].message.clone()
+                            s.status_is_error = true
+                        }
+                    },
+                }
+            }
+        },
+        .ReloadFromDisk => {
+            if s.project_path.clone() is .Some(pp) {
+                load_project_into_state(mut s, pp)
+            }
+        },
+        .CheckExternalDisk => {
+            if s.project_path.clone() is .Some(pp) {
+                if (try std.sys.Fs.read_text(pp.clone())).ok() is .Some(dtxt) {
+                    if bglyph.model.parse_project_json(dtxt, pp.clone(), s.lang) is .Ok(dproj) {
+                        let disk_rev = bglyph.model.compute_project_revision(s.project_dir.clone(), dproj)
+                        if !s.loaded_disk_revision.is_empty() && disk_rev != s.loaded_disk_revision {
+                            if s.unsaved {
+                                // Keep unsaved work untouched and surface conflict banner!
+                                s.external_conflict_revision = .Some(disk_rev)
+                            } else {
+                                load_project_into_state(mut s, pp)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .CompareExternalDisk => {
+            if s.project_path.clone() is .Some(pp) {
+                if (try std.sys.Fs.read_text(pp.clone())).ok() is .Some(dtxt) {
+                    if bglyph.model.parse_project_json(dtxt, pp, s.lang) is .Ok(dproj) {
+                        let disk_rev = bglyph.model.compute_project_revision(s.project_dir.clone(), dproj)
+                        s.status_banner = "In-memory rules: ${s.project.rules.len()} (base ${s.loaded_disk_revision}) vs Disk rules: ${dproj.rules.len()} ($disk_rev)"
+                        s.status_is_error = false
+                    }
+                }
+            }
+        },
+        .UndoEdit => {
+            if (try s.undo_stack.pop()).ok() is .Some(prev) {
+                s.redo_stack.push(s.project.clone())
+                s.project = move prev
+                s.unsaved = true
+                if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
+                    s.selected_rule_idx = s.project.rules.len() - 1
+                }
+                s.rules_generation += 1
+                s.preview_dirty = true
+                refresh_validation_in_state(mut s)
+            }
+        },
+        .RedoEdit => {
+            if (try s.redo_stack.pop()).ok() is .Some(next_p) {
+                s.undo_stack.push(s.project.clone())
+                s.project = move next_p
+                s.unsaved = true
+                if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
+                    s.selected_rule_idx = s.project.rules.len() - 1
+                }
+                s.rules_generation += 1
+                s.preview_dirty = true
+                refresh_validation_in_state(mut s)
+            }
+        },
+        .RunValidate => {
+            refresh_validation_in_state(mut s)
+            let err_cnt: u64 = 0
+            let warn_cnt: u64 = 0
+            for d in s.diagnostics {
+                if d.severity == .Error { err_cnt += 1 }
+                if d.severity == .Warning { warn_cnt += 1 }
+            }
+            s.status_banner = "Validation: $err_cnt error(s), $warn_cnt warning(s)"
+            s.status_is_error = err_cnt > 0
+        },
+        .ExportFontsDialog => {
+            let default_dist = std.path.join(s.project_dir.clone(), "dist")
+            let picked_dir_opt = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose Export Folder for TTF + WOFF2"),
+                directory: .Some(s.project_dir.clone()),
+                can_choose_files: false,
+                can_choose_directories: true,
+                allows_multiple: false,
+            })).ok() ?? .None
+            let out_dir = if picked_dir_opt is .Some(dirs) {
+                if dirs.len() > 0 { dirs[0].clone() } else { default_dist }
+            } else {
+                // User cancelled folder dialog
+                return
+            }
+            export_fonts_from_state(mut s, out_dir)
+        },
+        .SetFamily { text } => {
+            if s.project.font.family != text {
+                push_undo_snapshot(mut s)
+                s.project.font.family = text
+                mark_project_edited(mut s)
+            }
+        },
+        .PickBaseFontDialog => {
+            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Select Static TrueType Base Font (.ttf)"),
+                directory: .Some(s.project_dir.clone()),
+                can_choose_files: true,
+                can_choose_directories: false,
+                allows_multiple: false,
+                allowed_extensions: ["ttf"],
+            })).ok() ?? .None
+            if picked is .Some(paths) {
+                if paths.len() > 0 {
+                    let chosen = paths[0].clone()
+                    let rel = std.path.relative(s.project_dir.clone(), chosen.clone())
+                    push_undo_snapshot(mut s)
+                    if bglyph.model.is_safe_relative_path(rel.clone()) {
+                        s.project.font.base = rel
+                    } else {
+                        let assets_dir = std.path.join(s.project_dir.clone(), "assets")
+                        let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
+                        let dst = std.path.join(assets_dir, "base.ttf")
+                        let _ = try std.sys.Fs.copy_file(chosen, dst)
+                        s.project.font.base = "assets/base.ttf"
+                    }
+                    mark_project_edited(mut s)
+                }
+            }
+        },
+        .SetSearchQuery { text } => {
+            s.search_query = text
+        },
+        .SelectRule { index } => {
+            if index < s.project.rules.len() {
+                s.selected_rule_idx = index
+                if s.preview_mode == 0 && !s.project.rules[index].input.is_empty() {
+                    s.preview_word = s.project.rules[index].input.clone()
+                    s.preview_dirty = true
+                }
+            }
+        },
+        .JumpToDiagnosticRule { rule_id } => {
+            for i in 0..s.project.rules.len() {
+                if s.project.rules[i].id == rule_id {
+                    s.selected_rule_idx = i
+                    s.compact_tab = 0
+                    break
+                }
+            }
+        },
+        .AddRule => {
+            push_undo_snapshot(mut s)
+            let new_id = next_unique_rule_id(s.project.rules, "rule")
+            s.project.rules.push(bglyph.model.Rule {
+                id: new_id,
+                enabled: true,
+                input: "新規トリガー",
+                output: .Text { value: "反応テキスト", extra_json: [] },
+                extra_json: [],
+            })
+            s.selected_rule_idx = s.project.rules.len() - 1
+            mark_project_edited(mut s)
+        },
+        .DuplicateSelectedRule => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                push_undo_snapshot(mut s)
+                let src = s.project.rules[s.selected_rule_idx].clone()
+                let dup_id = next_unique_rule_id(s.project.rules, src.id)
+                s.project.rules.push(bglyph.model.Rule {
+                    id: dup_id,
+                    enabled: src.enabled,
+                    input: "${src.input}_copy",
+                    output: src.output,
+                    extra_json: src.extra_json,
+                })
+                s.selected_rule_idx = s.project.rules.len() - 1
+                mark_project_edited(mut s)
+            }
+        },
+        .DeleteSelectedRule => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                push_undo_snapshot(mut s)
+                let rebuilt: Vec<bglyph.model.Rule> = []
+                for i in 0..s.project.rules.len() {
+                    if i != s.selected_rule_idx {
+                        rebuilt.push(s.project.rules[i].clone())
+                    }
+                }
+                s.project.rules = move rebuilt
+                if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
+                    s.selected_rule_idx = s.project.rules.len() - 1
+                } else if s.project.rules.is_empty() {
+                    s.selected_rule_idx = 0
+                }
+                mark_project_edited(mut s)
+            }
+        },
+        .SetRuleId { text } => {
+            if s.selected_rule_idx < s.project.rules.len() && s.project.rules[s.selected_rule_idx].id != text {
+                push_undo_snapshot(mut s)
+                s.project.rules[s.selected_rule_idx].id = text
+                mark_project_edited(mut s)
+            }
+        },
+        .ToggleRuleEnabled => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                push_undo_snapshot(mut s)
+                let cur = s.project.rules[s.selected_rule_idx].enabled
+                s.project.rules[s.selected_rule_idx].enabled = !cur
+                mark_project_edited(mut s)
+            }
+        },
+        .SetRuleInput { text } => {
+            if s.selected_rule_idx < s.project.rules.len() && s.project.rules[s.selected_rule_idx].input != text {
+                push_undo_snapshot(mut s)
+                s.project.rules[s.selected_rule_idx].input = text.clone()
+                if s.preview_mode == 0 {
+                    s.preview_word = text
+                }
+                mark_project_edited(mut s)
+            }
+        },
+        .SetRuleOutputKind { kind_idx } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                push_undo_snapshot(mut s)
+                let new_out: bglyph.model.RuleOutput = match kind_idx {
+                    0 => .Text { value: "テキスト出力", extra_json: [] },
+                    1 => .Url { value: "https://example.com/archive/7", extra_json: [] },
+                    2 => .Image { path: "assets/plan.png", threshold: 144, extra_json: [] },
+                    _ => .Qr { value: "https://example.com/archive/7", ecc: .M, extra_json: [] },
+                }
+                s.project.rules[s.selected_rule_idx].output = move new_out
+                mark_project_edited(mut s)
+            }
+        },
+        .SetRuleTextValue { text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let cur_out = s.project.rules[ix].output.clone()
+                match cur_out {
+                    .Text { value, extra_json } => if value != text {
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Text { value: text, extra_json }
+                        mark_project_edited(mut s)
+                    },
+                    .Url { value, extra_json } => if value != text {
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Url { value: text, extra_json }
+                        mark_project_edited(mut s)
+                    },
+                    .Qr { value, ecc, extra_json } => if value != text {
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Qr { value: text, ecc, extra_json }
+                        mark_project_edited(mut s)
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .SetRuleImagePath { text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, extra_json } {
+                    if path != text {
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image { path: text, threshold, extra_json: ex }
+                        mark_project_edited(mut s)
+                    }
+                }
+            }
+        },
+        .PickRuleImageDialog => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    title: .Some("Select PNG or JPEG Image"),
+                    directory: .Some(s.project_dir.clone()),
+                    can_choose_files: true,
+                    can_choose_directories: false,
+                    allows_multiple: false,
+                    allowed_extensions: ["png", "jpg", "jpeg"],
+                })).ok() ?? .None
+                if picked is .Some(paths) {
+                    if paths.len() > 0 {
+                        let chosen = paths[0].clone()
+                        let rel = std.path.relative(s.project_dir.clone(), chosen.clone())
+                        let final_rel = if bglyph.model.is_safe_relative_path(rel.clone()) {
+                            rel
+                        } else {
+                            let assets_dir = std.path.join(s.project_dir.clone(), "assets")
+                            let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
+                            let parts = chosen.split("/")
+                            let fname = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "picked.png" }
+                            let dst = std.path.join(assets_dir, fname.clone())
+                            let _ = try std.sys.Fs.copy_file(chosen, dst)
+                            "assets/$fname"
+                        }
+                        cmds.send(.SetRuleImagePath { text: final_rel })
+                    }
+                }
+            }
+        },
+        .SetRuleThreshold { val } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let clamped = std.num.clamp<i64>(val.round().to_i64(), 0, 255).to_u8()
+                if s.project.rules[ix].output is .Image { path, threshold, extra_json } {
+                    if threshold != clamped {
+                        let p = path.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image { path: p, threshold: clamped, extra_json: ex }
+                        mark_project_edited(mut s)
+                    }
+                }
+            }
+        },
+        .SetRuleQrEcc { ecc_idx } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let next_ecc: bglyph.qr.QrEcc = match ecc_idx {
+                    0 => .L,
+                    1 => .M,
+                    2 => .Q,
+                    _ => .H,
+                }
+                if s.project.rules[ix].output is .Qr { value, ecc, extra_json } {
+                    if ecc != next_ecc {
+                        let v = value.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Qr { value: v, ecc: next_ecc, extra_json: ex }
+                        mark_project_edited(mut s)
+                    }
+                }
+            }
+        },
+
+        // Preview-only changes reuse `cached_ttf_bytes` WITHOUT bumping `rules_generation`!
+        .SetPreviewMode { mode_idx } => {
+            if s.preview_mode != mode_idx {
+                s.preview_mode = mode_idx
+                s.preview_dirty = true
+            }
+        },
+        .SetPreviewWord { text } => {
+            if s.preview_word != text {
+                s.preview_word = text
+                s.preview_dirty = true
+            }
+        },
+        .SetPreviewManuscriptLine { line_idx, text } => {
+            if line_idx < s.manuscript_lines.len() && s.manuscript_lines[line_idx] != text {
+                s.manuscript_lines[line_idx] = text
+                s.preview_dirty = true
+            }
+        },
+        .LoadSampleManuscript => {
+            s.manuscript_lines = sample_manuscript_lines()
+            s.preview_dirty = true
+        },
+        .TogglePreviewLiga => {
+            s.preview_liga = !s.preview_liga
+            s.preview_dirty = true
+        },
+        .TogglePreviewCompareBase => {
+            s.preview_compare_base = !s.preview_compare_base
+            s.preview_dirty = true
+        },
+        .TogglePreviewDarkBg => {
+            s.preview_dark_bg = !s.preview_dark_bg
+            s.preview_dirty = true
+        },
+        .SetPreviewSize { val } => {
+            let px = std.num.clamp<i64>(val.round().to_i64(), 18, 256).to_u32()
+            if s.preview_size_px != px {
+                s.preview_size_px = px
+                s.preview_dirty = true
+            }
+        },
+
+        // Proposal workflow
+        .LoadProposalDialog => {
+            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Open *.proposal.json"),
+                directory: .Some(s.project_dir.clone()),
+                can_choose_files: true,
+                can_choose_directories: false,
+                allows_multiple: false,
+                allowed_extensions: ["json"],
+            })).ok() ?? .None
+            if picked is .Some(paths) {
+                if paths.len() > 0 {
+                    load_proposal_file_into_state(mut s, paths[0].clone())
+                }
+            }
+        },
+        .ScanProjectProposals => {
+            scan_proposals_in_dir(mut s, s.project_dir.clone())
+        },
+        .SelectProposal { index } => {
+            if index < s.proposals.len() {
+                s.active_proposal_idx = index
+                if s.trial_proposal_active {
+                    s.rules_generation += 1
+                    s.preview_dirty = true
+                    refresh_validation_in_state(mut s)
+                }
+            }
+        },
+        .ToggleProposalOp { op_index } => {
+            if s.active_proposal_idx < s.proposals.len() {
+                let pidx = s.active_proposal_idx
+                if op_index < s.proposals[pidx].selected_ops.len() {
+                    let cur = s.proposals[pidx].selected_ops[op_index]
+                    s.proposals[pidx].selected_ops[op_index] = !cur
+                    if s.trial_proposal_active {
+                        s.rules_generation += 1
+                        s.preview_dirty = true
+                        refresh_validation_in_state(mut s)
+                    }
+                }
+            }
+        },
+        .TrialBuildSelectedProposal => {
+            if s.active_proposal_idx < s.proposals.len() {
+                s.trial_proposal_active = !s.trial_proposal_active
+                s.rules_generation += 1
+                s.preview_dirty = true
+                refresh_validation_in_state(mut s)
+                s.status_banner = if s.trial_proposal_active {
+                    "Trial-build active for selected proposal operations"
+                } else {
+                    "Returned to base project rules"
+                }
+                s.status_is_error = false
+            }
+        },
+        .ApplySelectedProposal => {
+            apply_selected_proposal_in_state(mut s)
+        },
+        .DismissSelectedProposal => {
+            if s.active_proposal_idx < s.proposals.len() {
+                let rebuilt: Vec<LoadedProposalItem> = []
+                for i in 0..s.proposals.len() {
+                    if i != s.active_proposal_idx {
+                        let sel_c = s.proposals[i].selected_ops.clone()
+                        let p_c = s.proposals[i].proposal.clone()
+                        rebuilt.push(LoadedProposalItem {
+                            path: s.proposals[i].path.clone(),
+                            proposal: p_c,
+                            selected_ops: sel_c,
+                        })
+                    }
+                }
+                s.proposals = move rebuilt
+                s.active_proposal_idx = 0
+                s.trial_proposal_active = false
+                s.rules_generation += 1
+                s.preview_dirty = true
+                refresh_validation_in_state(mut s)
+            }
+        },
+    }
+}
+
+pub fn load_proposal_file_into_state(mut s: GuiState, path: str) needs { std.sys.Fs } {
+    let .Some(txt) = (try std.sys.Fs.read_text(path)).ok() else {
+        s.status_banner = bglyph.i18n.fmt(s.lang, "err.file_not_found", [path.clone()])
+        s.status_is_error = true
+        return
+    }
+    match bglyph.collab.parse_proposal(txt, path, s.lang) {
+        .Ok(prop) => {
+            let sel = Vec.filled(prop.operations.len(), true)
+            s.proposals.push(LoadedProposalItem {
+                path: path.clone(),
+                proposal: move prop,
+                selected_ops: move sel,
+            })
+            s.active_proposal_idx = s.proposals.len() - 1
+            s.status_banner = "Loaded proposal '$path'"
+            s.status_is_error = false
+        },
+        .Err(d) => {
+            s.status_banner = "[${d.code}] ${d.message}"
+            s.status_is_error = true
+        },
+    }
+}
+
+pub fn apply_selected_proposal_in_state(mut s: GuiState) needs { std.sys.Fs } {
+    if s.active_proposal_idx >= s.proposals.len() { return }
+    let cur_rev = bglyph.model.compute_project_revision(s.project_dir.clone(), s.project)
+    let prop_base = s.proposals[s.active_proposal_idx].proposal.base_revision.clone()
+    if prop_base != cur_rev {
+        s.status_banner = bglyph.i18n.fmt(s.lang, "diag.conflict", [prop_base, cur_rev])
+        s.status_is_error = true
+        return
+    }
+
+    let chosen_ids: Vec<str> = []
+    let ops = s.proposals[s.active_proposal_idx].proposal.operations.clone()
+    for i in 0..ops.len() {
+        if i < s.proposals[s.active_proposal_idx].selected_ops.len() && s.proposals[s.active_proposal_idx].selected_ops[i] {
+            chosen_ids.push(ops[i].target_id())
+        }
+    }
+    let filter_opt: Option<Vec<str>> = .Some(chosen_ids)
+    match bglyph.collab.apply_ops_in_memory(s.project, ops, filter_opt, s.lang) {
+        .Ok(pair) => {
+            let vrep = bglyph.compiler.validate_project(s.project_dir.clone(), pair.0, s.lang)
+            if bglyph.model.has_errors(vrep.diagnostics) {
+                s.diagnostics = vrep.diagnostics
+                s.status_banner = "[${s.diagnostics[0].code}] ${s.diagnostics[0].message}"
+                s.status_is_error = true
+                return
+            }
+            push_undo_snapshot(mut s)
+            s.project = pair.0
+            s.trial_proposal_active = false
+            mark_project_edited(mut s)
+            s.status_banner = "Applied ${pair.1.len()} proposed change(s) into editor (press Save to commit to disk)"
+            s.status_is_error = false
+        },
+        .Err(d) => {
+            s.status_banner = "[${d.code}] ${d.message}"
+            s.status_is_error = true
+        },
+    }
+}
+
+pub fn export_fonts_from_state(mut s: GuiState, out_dir: str) needs { std.sys.Fs } {
+    match bglyph.compiler.compile_project_fonts(s.project_dir.clone(), s.project, s.lang) {
+        .Ok(compiled) => {
+            if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
+                s.status_banner = bglyph.i18n.fmt(s.lang, "err.io_failed", [out_dir.clone(), "mkdir failed"])
+                s.status_is_error = true
+                return
+            }
+            let stem = bglyph.compiler.output_font_stem(s.project.font.family)
+            let ttf_p = std.path.join(out_dir.clone(), "$stem.ttf")
+            let w2_p = std.path.join(out_dir.clone(), "$stem.woff2")
+            let _ = try std.sys.Fs.write_atomic(ttf_p.clone(), compiled.ttf_bytes)
+            let _ = try std.sys.Fs.write_atomic(w2_p.clone(), compiled.woff2_bytes)
+            let lic_files = bglyph.compiler.collect_distribution_license_files(s.project_dir, s.project, compiled.base_metadata)
+            for lf in lic_files {
+                let _ = try std.sys.Fs.write_atomic(std.path.join(out_dir, lf.filename), lf.contents)
+            }
+            s.diagnostics = compiled.diagnostics
+            s.status_banner = "Exported $ttf_p & $w2_p (base license notices attached)"
+            s.status_is_error = false
+        },
+        .Err(diags) => {
+            s.diagnostics = diags.clone()
+            s.status_banner = if diags.len() > 0 {
+                "[${diags[0].code}] ${diags[0].message}"
+            } else {
+                "Export failed"
+            }
+            s.status_is_error = true
+        },
+    }
+}
+
+priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
+    let title_Dirty = if s.unsaved { " *" } else { "" }
+    let title_base = bglyph.i18n.tr(s.lang, "gui.title")
+    sh.window(.Main, "$title_base - ${s.project.font.family}$title_Dirty", 1280.0, 820.0)
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+    sh.on_change { info => .ViewportChanged { w: info.w, h: info.h } }
+    sh.every("disk_watch", std.time.millis(1500), .CheckExternalDisk)
+}
+
+pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
+    let pal = ui.Theme.dark()
+    let lang = s.lang
+
+    // Keyboard shortcuts (Cmd+S, Cmd+Shift+S, Cmd+Z, Cmd+Shift+Z, Cmd+N, Cmd+E)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SaveProject)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveProjectAsDialog)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .UndoEdit)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .RedoEdit)
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .AddRule)
+    v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true }, .ExportFontsDialog)
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0, specified: true },
+    })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        // Top Header Bar: Project actions, save status, validate/export, and bilingual UI language switcher
+        v.row("topbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
+            v.row("top_left", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                ui.kit.button(mut v, "btn_new", bglyph.i18n.tr(lang, "gui.new_project"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .NewSampleProject)
+                ui.kit.button(mut v, "btn_open", bglyph.i18n.tr(lang, "gui.open"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .OpenProjectDialog)
+                ui.kit.button(mut v, "btn_save", bglyph.i18n.tr(lang, "gui.save"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }, .Dark, .SaveProject)
+                ui.kit.button(mut v, "btn_save_as", bglyph.i18n.tr(lang, "gui.save_as"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, .Dark, .SaveProjectAsDialog)
+                ui.kit.button(mut v, "btn_undo", bglyph.i18n.tr(lang, "gui.undo"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: s.undo_stack.is_empty() }, .Dark, .UndoEdit)
+                ui.kit.button(mut v, "btn_redo", bglyph.i18n.tr(lang, "gui.redo"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: s.redo_stack.is_empty() }, .Dark, .RedoEdit)
+                ui.kit.badge(
+                    mut v,
+                    "save_badge",
+                    if s.unsaved { bglyph.i18n.tr(lang, "gui.status.unsaved") } else { bglyph.i18n.tr(lang, "gui.status.saved") },
+                    if s.unsaved { .Warn } else { .Ok },
+                    .Dark,
+                )
+            }
+
+            v.row("top_right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "btn_val", bglyph.i18n.tr(lang, "gui.validate"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .RunValidate)
+                ui.kit.button(mut v, "btn_exp", bglyph.i18n.tr(lang, "gui.export"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }, .Dark, .ExportFontsDialog)
+                ui.kit.segments(
+                    mut v,
+                    "lang_seg",
+                    ["English", "日本語"],
+                    if lang == .Ja { 1 } else { 0 },
+                    156.0,
+                    .Dark,
+                    { idx => .SetLang { idx } },
+                )
+            }
+        }
+
+        // External conflict warning banner (when external edits arrive on disk while GUI has unsaved changes)
+        if s.external_conflict_revision is .Some(ext_rev) {
+            v.row("ext_conflict", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
+                v.text("ext_msg", "${bglyph.i18n.tr(lang, "gui.ext_conflict.banner")} ($ext_rev)", ui.StyleId.none())
+                v.row("ext_btns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "ext_cmp", "Compare", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .CompareExternalDisk)
+                    ui.kit.button(mut v, "ext_rel", bglyph.i18n.tr(lang, "gui.reload"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0 }, .Dark, .ReloadFromDisk)
+                    ui.kit.button(mut v, "ext_sa", bglyph.i18n.tr(lang, "gui.save_as"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }, .Dark, .SaveProjectAsDialog)
+                }
+            }
+        }
+
+        if !s.status_banner.is_empty() {
+            ui.kit.toast(
+                mut v,
+                "status_toast",
+                if s.status_is_error { .Danger } else { .Info },
+                s.status_banner,
+                "OK",
+                .Dark,
+                .Some(.DismissStatusBanner),
+            )
+        }
+
+        // Responsive workspace body: 3 columns when >= 1020 pt wide, compact tabbed mode when narrower!
+        let is_compact = s.viewport_w < 1020.0
+        if is_compact {
+            ui.kit.segments(
+                mut v,
+                "compact_tabs",
+                [
+                    bglyph.i18n.tr(lang, "gui.editor.heading"),
+                    bglyph.i18n.tr(lang, "gui.preview.heading"),
+                    bglyph.i18n.tr(lang, "gui.proposals.heading"),
+                ],
+                s.compact_tab,
+                420.0,
+                .Dark,
+                { ix => .SetCompactTab { idx: ix } },
+            )
+            v.row("compact_body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                if s.compact_tab == 0 {
+                    draw_rules_column(s, mut v, pal, card_st, muted_st, 240.0)
+                    draw_editor_column(s, mut v, pal, card_st, muted_st)
+                } else if s.compact_tab == 1 {
+                    draw_preview_column(s, mut v, pal, card_st, muted_st)
+                } else {
+                    draw_proposals_panel(s, mut v, card_st, muted_st)
+                }
+            }
+        } else {
+            v.row("wide_body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                draw_rules_column(s, mut v, pal, card_st, muted_st, 270.0)
+                draw_editor_column(s, mut v, pal, card_st, muted_st)
+                draw_preview_column(s, mut v, pal, card_st, muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_rules_column(
+    s: view GuiState,
+    mut v: ui.View<Msg>,
+    pal: ui.Theme,
+    card_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    col_w: f32,
+) {
+    let lang = s.lang
+    let sel_row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(pal.surface, pal.accent, 0.22)),
+        border: .Some(pal.accent),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true },
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        hover_bg: .Some(ui.Color.over_srgb(pal.bg, pal.text, 0.06)),
+        radius: 7.0,
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true },
+    })
+
+    v.col("left_col", ui.Box { w: .Fixed { pt: col_w }, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        ui.kit.section_heading(mut v, "font_sec", "Font & Base TTF", .Dark)
+        v.field("family_f", "Family", s.project.font.family, ui.FieldSpec {}, { move txt => .SetFamily { text: move txt } })
+        v.row("base_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+            v.text("base_lbl", s.project.font.base, muted_st)
+            ui.kit.button(mut v, "pick_base", "TTF...", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .PickBaseFontDialog)
+        }
+
+        ui.kit.divider_h(mut v, "div_l1", .Dark)
+        ui.kit.section_heading(mut v, "rules_hd", "${bglyph.i18n.tr(lang, "gui.rules.heading")} (${s.project.rules.len()})", .Dark)
+        v.field("search_f", bglyph.i18n.tr(lang, "gui.rules.search"), s.search_query, ui.FieldSpec {}, { move q => .SetSearchQuery { text: move q } })
+
+        v.row("rule_actions", ui.Box { gap: 4.0 }) { mut v =>
+            ui.kit.button(mut v, "r_add", bglyph.i18n.tr(lang, "gui.rules.add"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }, .Dark, .AddRule)
+            ui.kit.button(mut v, "r_dup", bglyph.i18n.tr(lang, "gui.rules.dup"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .DuplicateSelectedRule)
+            ui.kit.button(mut v, "r_del", bglyph.i18n.tr(lang, "gui.rules.delete"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0 }, .Dark, .DeleteSelectedRule)
+        }
+
+        let query_low = std.text.ascii_lower_str(s.search_query.trim())
+        v.scroll("rule_scroll", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+            for i in 0..s.project.rules.len() {
+                let r = s.project.rules.get_view(i)
+                let .Some(rule) = r else { continue }
+                if !query_low.is_empty() {
+                    let hay1 = std.text.ascii_lower_str(rule.id)
+                    let hay2 = std.text.ascii_lower_str(rule.input)
+                    if !hay1.contains(query_low) && !hay2.contains(query_low) {
+                        continue
+                    }
+                }
+                let is_sel = i == s.selected_rule_idx
+                let st = if is_sel { sel_row_st } else { row_st }
+                let badge_sev = rule_has_warning_or_error(s.diagnostics, rule.id)
+
+                v.col_ix(i, ui.Box { gap: 2.0, style: st }) { mut v =>
+                    v.on_click(.SelectRule { index: i })
+                    v.row("r_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        let prefix = if rule.enabled { "" } else { "(off) " }
+                        v.text("r_id", "$prefix${rule.id}", ui.StyleId.none())
+                        if badge_sev is .Some(sev) {
+                            ui.kit.badge(
+                                mut v,
+                                "r_sev",
+                                if sev == .Error { "!" } else { "W" },
+                                if sev == .Error { .Danger } else { .Warn },
+                                .Dark,
+                            )
+                        } else {
+                            ui.kit.badge(mut v, "r_kind", rule.output.kind_str(), .Neutral, .Dark)
+                        }
+                    }
+                    v.text("r_in", rule.input, muted_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_editor_column(
+    s: view GuiState,
+    mut v: ui.View<Msg>,
+    _pal: ui.Theme,
+    card_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    v.scroll("center_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: card_st }) { mut v =>
+        ui.kit.section_heading(mut v, "ed_hd", bglyph.i18n.tr(lang, "gui.editor.heading"), .Dark)
+
+        if s.selected_rule_idx < s.project.rules.len() {
+            let rule = s.project.rules.get_view(s.selected_rule_idx)
+            if rule is .Some(r) {
+                v.row("id_en_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.col("id_col", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("id_lbl", bglyph.i18n.tr(lang, "gui.editor.id"), muted_st)
+                        v.field("rule_id_f", bglyph.i18n.tr(lang, "gui.editor.id"), r.id, ui.FieldSpec {}, { move txt => .SetRuleId { text: move txt } })
+                    }
+                    ui.kit.switch(mut v, "rule_en_sw", bglyph.i18n.tr(lang, "gui.editor.enabled"), r.enabled, .ToggleRuleEnabled, .Dark)
+                }
+
+                v.text("trig_lbl", bglyph.i18n.tr(lang, "gui.editor.trigger"), muted_st)
+                v.field("rule_in_f", bglyph.i18n.tr(lang, "gui.editor.trigger"), r.input, ui.FieldSpec {}, { move txt => .SetRuleInput { text: move txt } })
+
+                v.text("kind_lbl", bglyph.i18n.tr(lang, "gui.editor.type"), muted_st)
+                let kind_choice: u64 = match r.output {
+                    .Text { .. } => 0,
+                    .Url { .. } => 1,
+                    .Image { .. } => 2,
+                    .Qr { .. } => 3,
+                }
+                ui.kit.segments(
+                    mut v,
+                    "out_kind_seg",
+                    ["text", "url", "image", "qr"],
+                    kind_choice,
+                    300.0,
+                    .Dark,
+                    { k => .SetRuleOutputKind { kind_idx: k } },
+                )
+
+                match r.output {
+                    .Text { value, .. } => {
+                        v.text("tv_lbl", bglyph.i18n.tr(lang, "gui.editor.text_val"), muted_st)
+                        v.field("rule_txt_f", bglyph.i18n.tr(lang, "gui.editor.text_val"), value, ui.FieldSpec {}, { move txt => .SetRuleTextValue { text: move txt } })
+                    },
+                    .Url { value, .. } => {
+                        v.text("uv_lbl", bglyph.i18n.tr(lang, "gui.editor.url_val"), muted_st)
+                        v.field("rule_url_f", "https://...", value, ui.FieldSpec {}, { move txt => .SetRuleTextValue { text: move txt } })
+                    },
+                    .Image { path, threshold, .. } => {
+                        v.text("ip_lbl", bglyph.i18n.tr(lang, "gui.editor.img_path"), muted_st)
+                        v.row("img_pick_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            v.field("rule_img_f", "assets/...", path, ui.FieldSpec {}, { move txt => .SetRuleImagePath { text: move txt } })
+                            ui.kit.button(mut v, "btn_pick_img", bglyph.i18n.tr(lang, "gui.editor.pick_asset"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .PickRuleImageDialog)
+                        }
+                        ui.kit.slider(
+                            mut v,
+                            "thresh_sl",
+                            "${bglyph.i18n.tr(lang, "gui.editor.threshold")}: $threshold",
+                            threshold.to_f32(),
+                            ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: 240.0 },
+                            .Dark,
+                            { val => .SetRuleThreshold { val } },
+                        )
+                    },
+                    .Qr { value, ecc, .. } => {
+                        v.text("qv_lbl", bglyph.i18n.tr(lang, "gui.editor.qr_val"), muted_st)
+                        v.field("rule_qr_f", "https://...", value, ui.FieldSpec {}, { move txt => .SetRuleTextValue { text: move txt } })
+                        v.text("qe_lbl", bglyph.i18n.tr(lang, "gui.editor.qr_ecc"), muted_st)
+                        let ecc_ix: u64 = match ecc {
+                            .L => 0,
+                            .M => 1,
+                            .Q => 2,
+                            .H => 3,
+                        }
+                        ui.kit.segments(
+                            mut v,
+                            "qr_ecc_seg",
+                            ["L (7%)", "M (15%)", "Q (25%)", "H (30%)"],
+                            ecc_ix,
+                            280.0,
+                            .Dark,
+                            { ix => .SetRuleQrEcc { ecc_idx: ix } },
+                        )
+                    },
+                }
+            }
+        }
+
+        ui.kit.divider_h(mut v, "div_c1", .Dark)
+        draw_proposals_panel(s, mut v, card_st, muted_st)
+
+        ui.kit.divider_h(mut v, "div_c2", .Dark)
+        ui.kit.section_heading(mut v, "diag_hd", "Diagnostics (${s.diagnostics.len()})", .Dark)
+        for di in 0..s.diagnostics.len() {
+            let d = s.diagnostics.get_view(di)
+            let .Some(diag) = d else { continue }
+            let tone: ui.kit.FeedbackTone = match diag.severity {
+                .Error => .Danger,
+                .Warning => .Warn,
+                .Info => .Info,
+            }
+            v.col_ix(di, ui.Box { gap: 4.0 }) { mut v =>
+                if !diag.rule_id.is_empty() {
+                    v.on_click(.JumpToDiagnosticRule { rule_id: diag.rule_id.clone() })
+                }
+                ui.kit.callout(mut v, "d_call", tone, "${diag.code} (${diag.rule_id})", "${diag.message} ${diag.suggestion}", .Dark)
+            }
+        }
+
+        ui.kit.divider_h(mut v, "div_c3", .Dark)
+        v.text("lic_info", bglyph.i18n.fmt(lang, "cli.license.notice", [s.base_license_summary.clone()]), muted_st)
+        v.text("bnd_info", bglyph.i18n.tr(lang, "cli.boundary.notice"), muted_st)
+    }
+}
+
+priv fn draw_proposals_panel(
+    s: view GuiState,
+    mut v: ui.View<Msg>,
+    _card_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    v.col("prop_panel", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("prop_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "prop_hd", "${bglyph.i18n.tr(lang, "gui.proposals.heading")} (${s.proposals.len()})", .Dark)
+            v.row("prop_load_btns", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                ui.kit.button(mut v, "btn_scan_p", "Refresh", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, .Dark, .ScanProjectProposals)
+                ui.kit.button(mut v, "btn_load_p", bglyph.i18n.tr(lang, "gui.proposals.load"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .LoadProposalDialog)
+            }
+        }
+
+        if s.proposals.is_empty() {
+            v.text("no_props", "No pending *.proposal.json loaded.", muted_st)
+        } else if s.active_proposal_idx < s.proposals.len() {
+            let item = s.proposals.get_view(s.active_proposal_idx)
+            if item is .Some(it) {
+                let cur_rev = s.loaded_disk_revision.clone()
+                let rev_mismatch = !cur_rev.is_empty() && it.proposal.base_revision != cur_rev
+                v.text("prop_id_txt", "${it.proposal.proposal_id} (base: ${it.proposal.base_revision})", muted_st)
+                if rev_mismatch {
+                    ui.kit.callout(mut v, "prop_stale", .Danger, "REVISION_CONFLICT", bglyph.i18n.fmt(lang, "diag.conflict", [it.proposal.base_revision.clone(), cur_rev]), .Dark)
+                }
+                for oi in 0..it.proposal.operations.len() {
+                    let op = it.proposal.operations.get_view(oi)
+                    let .Some(opv) = op else { continue }
+                    let checked = if oi < it.selected_ops.len() { it.selected_ops[oi] } else { true }
+                    let chk_state: ui.kit.CheckState = if checked { .Checked } else { .Unchecked }
+                    ui.kit.checkbox(
+                        mut v,
+                        "p_op_$oi",
+                        "[${opv.op_name()}] ${opv.target_id()}",
+                        chk_state,
+                        .ToggleProposalOp { op_index: oi },
+                        .Dark,
+                    )
+                }
+                v.row("prop_act_btns", ui.Box { gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "p_trial", bglyph.i18n.tr(lang, "gui.proposals.trial"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .TrialBuildSelectedProposal)
+                    ui.kit.button(mut v, "p_apply", bglyph.i18n.tr(lang, "gui.proposals.apply"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0, disabled: rev_mismatch }, .Dark, .ApplySelectedProposal)
+                    ui.kit.button(mut v, "p_rej", bglyph.i18n.tr(lang, "gui.proposals.reject"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0 }, .Dark, .DismissSelectedProposal)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_preview_column(
+    s: view GuiState,
+    mut v: ui.View<Msg>,
+    _pal: ui.Theme,
+    card_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    v.col("right_col", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+        ui.kit.section_heading(mut v, "pv_hd", bglyph.i18n.tr(lang, "gui.preview.heading"), .Dark)
+
+        ui.kit.segments(
+            mut v,
+            "pv_mode_seg",
+            [
+                bglyph.i18n.tr(lang, "gui.preview.mode_word"),
+                bglyph.i18n.tr(lang, "gui.preview.mode_doc"),
+            ],
+            s.preview_mode,
+            280.0,
+            .Dark,
+            { m => .SetPreviewMode { mode_idx: m } },
+        )
+
+        if s.preview_mode == 0 {
+            v.field("pv_word_f", "Input", s.preview_word, ui.FieldSpec {}, { move txt => .SetPreviewWord { text: move txt } })
+        } else {
+            v.row("ms_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("ms_lbl", bglyph.i18n.tr(lang, "gui.preview.mode_doc"), muted_st)
+                ui.kit.button(mut v, "ms_reset", "Reset Sample", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, .Dark, .LoadSampleManuscript)
+            }
+            for li in 0..s.manuscript_lines.len() {
+                let line_txt = s.manuscript_lines[li].clone()
+                v.field("ms_line_$li", "Line ${li + 1}", line_txt, ui.FieldSpec {}, { move txt => .SetPreviewManuscriptLine { line_idx: li, text: move txt } })
+            }
+        }
+
+        v.row("pv_toggles", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            ui.kit.switch_compact(mut v, "sw_liga", bglyph.i18n.tr(lang, "gui.preview.liga"), s.preview_liga, .TogglePreviewLiga, .Dark)
+            ui.kit.switch_compact(mut v, "sw_cmp", bglyph.i18n.tr(lang, "gui.preview.compare"), s.preview_compare_base, .TogglePreviewCompareBase, .Dark)
+            ui.kit.switch_compact(mut v, "sw_dbg", bglyph.i18n.tr(lang, "gui.preview.dark_bg"), s.preview_dark_bg, .TogglePreviewDarkBg, .Dark)
+        }
+
+        ui.kit.slider(
+            mut v,
+            "pv_size_sl",
+            "${bglyph.i18n.tr(lang, "gui.preview.size")}: ${s.preview_size_px}",
+            s.preview_size_px.to_f32(),
+            ui.kit.SliderSpec { min: 18.0, max: 256.0, step: 2.0, width: 240.0 },
+            .Dark,
+            { val => .SetPreviewSize { val } },
+        )
+
+        ui.kit.divider_h(mut v, "div_r1", .Dark)
+
+        if !s.compile_error_msg.is_empty() {
+            ui.kit.callout(mut v, "pv_err", .Danger, "Font Build Error", s.compile_error_msg, .Dark)
+        } else {
+            if !s.shaped_gid_summary.is_empty() {
+                v.text("pv_gids", s.shaped_gid_summary, muted_st)
+            }
+            v.scroll("pv_canvas_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                if !s.preview_img_id.is_none() && s.preview_img_w > 0 && s.preview_img_h > 0 {
+                    let disp_w = std.num.min<f32>(460.0, s.preview_img_w.to_f32() * 0.65)
+                    let disp_h = disp_w * (s.preview_img_h.to_f32() / s.preview_img_w.to_f32())
+                    v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
+                }
+                if s.preview_compare_base && !s.base_preview_img_id.is_none() && s.base_preview_img_w > 0 && s.base_preview_img_h > 0 {
+                    v.text("base_cmp_lbl", bglyph.i18n.tr(lang, "gui.preview.compare"), muted_st)
+                    let b_w = std.num.min<f32>(460.0, s.base_preview_img_w.to_f32() * 0.65)
+                    let b_h = b_w * (s.base_preview_img_h.to_f32() / s.base_preview_img_w.to_f32())
+                    v.image("pv_base_img", ui.Size { w: b_w, h: b_h }, s.base_preview_img_id)
+                }
+            }
+        }
+    }
+}
+
+pub fn run_desktop_gui(
+    initial_project_path: Option<str>,
+    explicit_lang: Option<bglyph.i18n.Lang>,
+) -> u8 needs {
+    std.sys.Host,
+    bglyph.platform.PlatformSys,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.DesktopSys,
+} {
+    let state = init_gui_state(initial_project_path, explicit_lang)
+    let runner = ui.app.Runner.open<WinId, Msg>()
+    defer runner.close()
+
+    while runner.next(
+        mut state,
+        gui_shell,
+        { _win, s, mut v => gui_draw(s, mut v) },
+        { mut s, move msg, mut cmds => gui_update(mut s, move msg, mut cmds) },
+    ) {
+        sync_window_textures(mut runner, mut state)
+    }
+    0
+}

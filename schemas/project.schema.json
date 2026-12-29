@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodyglyphantom.local/schemas/project.schema.json",
+  "title": "BloodyGlyphantom Project",
+  "type": "object",
+  "required": ["schemaVersion", "font", "rules"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "font": {
+      "type": "object",
+      "required": ["family", "base"],
+      "properties": {
+        "family": {
+          "type": "string",
+          "minLength": 1
+        },
+        "base": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "required": ["id", "enabled", "input", "output"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "input": {
+          "type": "string",
+          "minLength": 1
+        },
+        "output": {
+          "$ref": "#/$defs/output"
+        }
+      },
+      "additionalProperties": true
+    },
+    "output": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "value"],
+          "properties": {
+            "type": { "enum": ["text", "url"] },
+            "value": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "path"],
+          "properties": {
+            "type": { "const": "image" },
+            "path": { "type": "string", "minLength": 1 },
+            "threshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 144 }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "value"],
+          "properties": {
+            "type": { "const": "qr" },
+            "value": { "type": "string", "minLength": 1 },
+            "ecc": { "type": "string", "enum": ["L", "M", "Q", "H"], "default": "M" }
+          },
+          "additionalProperties": true
+        }
+      ]
+    }
+  },
+  "additionalProperties": true
+}

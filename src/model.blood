@@ -1,0 +1,599 @@
+namespace bglyph.model
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error
+    Warning
+    Info
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: str
+    pub rule_id: str
+    pub field: str
+    pub message: str
+    pub suggestion: str
+}
+
+pub fn has_errors(diags: [Diagnostic]) -> bool {
+    for d in diags {
+        if d.severity == .Error {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub enum RuleOutput {
+    Text { value: str, extra_json: Vec<(str, str)> }
+    Url { value: str, extra_json: Vec<(str, str)> }
+    Image { path: str, threshold: u8, extra_json: Vec<(str, str)> }
+    Qr { value: str, ecc: bglyph.qr.QrEcc, extra_json: Vec<(str, str)> }
+}
+
+pub fn RuleOutput.kind_str(o: view RuleOutput) -> str {
+    match o {
+        .Text { .. } => "text",
+        .Url { .. } => "url",
+        .Image { .. } => "image",
+        .Qr { .. } => "qr",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub id: str
+    pub enabled: bool
+    pub input: str
+    pub output: RuleOutput
+    pub extra_json: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct FontConfig {
+    pub family: str
+    pub base: str
+    pub extra_json: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+pub struct Project {
+    pub schema_version: u64
+    pub font: FontConfig
+    pub rules: Vec<Rule>
+    pub extra_json: Vec<(str, str)>
+}
+
+pub fn project_dir_of(project_path: str) -> str {
+    let p = (try std.path.parent(project_path)).ok() ?? ""
+    if p.is_empty() { "." } else { p }
+}
+
+/// Checks that `rel` is a non-empty relative POSIX path that does not escape the project root via `..`.
+pub fn is_safe_relative_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") || rel.contains("\\") {
+        return false
+    }
+    // Reject Windows drive prefix like C:...
+    if rel.len() >= 2 && rel.byte(1) == ':' {
+        return false
+    }
+    let depth: i64 = 0
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            depth -= 1
+            if depth < 0 {
+                return false
+            }
+        } else {
+            depth += 1
+        }
+    }
+    true
+}
+
+pub fn resolve_asset_path(project_dir: str, rel: str) -> str {
+    if project_dir == "." || project_dir.is_empty() {
+        std.path.normalize(rel)
+    } else {
+        std.path.normalize(std.path.join(project_dir, rel))
+    }
+}
+
+priv fn collect_unknown_fields(obj: view std.json.Value, known: [str]) -> Vec<(str, str)> {
+    let extras: Vec<(str, str)> = []
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let is_known = false
+                for kw in known {
+                    if k == kw {
+                        is_known = true
+                        break
+                    }
+                }
+                if !is_known {
+                    extras.push((k.clone(), values.get(i).encode()))
+                }
+            }
+        },
+        _ => {},
+    }
+    extras
+}
+
+priv fn err_diag(code: str, rule_id: str, field: str, message: str) -> Diagnostic {
+    Diagnostic {
+        severity: .Error,
+        code: code.clone(),
+        rule_id: rule_id.clone(),
+        field: field.clone(),
+        message: message.clone(),
+        suggestion: "",
+    }
+}
+
+pub fn parse_rule_output_value(
+    val: view std.json.Value,
+    rule_id: str,
+    field_prefix: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<RuleOutput, Diagnostic> {
+    if !val.is_object() {
+        return .Err(err_diag("INVALID_SCHEMA", rule_id, field_prefix, bglyph.i18n.fmt(lang, "err.json_parse", [field_prefix.clone(), "expected object"])))
+    }
+    let .Some(type_v) = val.get_view("type") else {
+        return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.type", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.type"])))
+    }
+    let .Some(kind) = type_v.as_str() else {
+        return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.type", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.type", "expected string"])))
+    }
+
+    match kind {
+        "text" => {
+            let .Some(vv) = val.get_view("value") else {
+                return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.value"])))
+            }
+            let .Some(s) = vv.as_str() else {
+                return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.value", "expected string"])))
+            }
+            let extras = collect_unknown_fields(val, ["type", "value"])
+            .Ok(RuleOutput.Text { value: s, extra_json: move extras })
+        },
+        "url" => {
+            let .Some(vv) = val.get_view("value") else {
+                return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.value"])))
+            }
+            let .Some(s) = vv.as_str() else {
+                return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.value", "expected string"])))
+            }
+            let extras = collect_unknown_fields(val, ["type", "value"])
+            .Ok(RuleOutput.Url { value: s, extra_json: move extras })
+        },
+        "image" => {
+            let .Some(pv) = val.get_view("path") else {
+                return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.path", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.path"])))
+            }
+            let .Some(p) = pv.as_str() else {
+                return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.path", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.path", "expected string"])))
+            }
+            let thresh: u8 = if val.get_view("threshold") is .Some(tv) {
+                let .Some(ti) = tv.as_i64() else {
+                    return .Err(err_diag("INVALID_THRESHOLD", rule_id, "$field_prefix.threshold", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.threshold", "expected integer 0..255"])))
+                }
+                if ti < 0 || ti > 255 {
+                    return .Err(err_diag("INVALID_THRESHOLD", rule_id, "$field_prefix.threshold", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.threshold", "must be in 0..255"])))
+                }
+                ti.to_u8()
+            } else {
+                144
+            }
+            let extras = collect_unknown_fields(val, ["type", "path", "threshold"])
+            .Ok(RuleOutput.Image { path: p, threshold: thresh, extra_json: move extras })
+        },
+        "qr" => {
+            let .Some(vv) = val.get_view("value") else {
+                return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.value"])))
+            }
+            let .Some(s) = vv.as_str() else {
+                return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.value", "expected string"])))
+            }
+            let ecc: bglyph.qr.QrEcc = if val.get_view("ecc") is .Some(ev) {
+                let .Some(es) = ev.as_str() else {
+                    return .Err(err_diag("INVALID_QR_ECC", rule_id, "$field_prefix.ecc", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.ecc", "expected L, M, Q, or H"])))
+                }
+                let .Some(parsed_ecc) = bglyph.qr.QrEcc.parse(es) else {
+                    return .Err(err_diag("INVALID_QR_ECC", rule_id, "$field_prefix.ecc", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.ecc", "expected L, M, Q, or H"])))
+                }
+                parsed_ecc
+            } else {
+                .M
+            }
+            let extras = collect_unknown_fields(val, ["type", "value", "ecc"])
+            .Ok(RuleOutput.Qr { value: s, ecc, extra_json: move extras })
+        },
+        _ => .Err(err_diag("INVALID_OUTPUT_TYPE", rule_id, "$field_prefix.type", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.type", "expected text, url, image, or qr"]))),
+    }
+}
+
+pub fn parse_rule_value(val: view std.json.Value, idx_label: str, lang: bglyph.i18n.Lang) -> Result<Rule, Diagnostic> {
+    if !val.is_object() {
+        return .Err(err_diag("INVALID_SCHEMA", "", idx_label, bglyph.i18n.fmt(lang, "err.json_parse", [idx_label.clone(), "expected rule object"])))
+    }
+    let .Some(id_v) = val.get_view("id") else {
+        return .Err(err_diag("MISSING_FIELD", "", "$idx_label.id", bglyph.i18n.fmt(lang, "err.missing_arg", ["$idx_label.id"])))
+    }
+    let .Some(id) = id_v.as_str() else {
+        return .Err(err_diag("INVALID_SCHEMA", "", "$idx_label.id", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.id", "expected string"])))
+    }
+
+    let enabled: bool = if val.get_view("enabled") is .Some(ev) {
+        let .Some(b) = ev.as_bool() else {
+            return .Err(err_diag("INVALID_SCHEMA", id, "$idx_label.enabled", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.enabled", "expected boolean"])))
+        }
+        b
+    } else {
+        true
+    }
+
+    let .Some(in_v) = val.get_view("input") else {
+        return .Err(err_diag("MISSING_FIELD", id, "$idx_label.input", bglyph.i18n.fmt(lang, "err.missing_arg", ["$idx_label.input"])))
+    }
+    let .Some(input) = in_v.as_str() else {
+        return .Err(err_diag("INVALID_SCHEMA", id, "$idx_label.input", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.input", "expected string"])))
+    }
+
+    let .Some(out_v) = val.get_view("output") else {
+        return .Err(err_diag("MISSING_FIELD", id, "$idx_label.output", bglyph.i18n.fmt(lang, "err.missing_arg", ["$idx_label.output"])))
+    }
+    let output = match parse_rule_output_value(out_v, id, "$idx_label.output", lang) {
+        .Ok(o) => o,
+        .Err(d) => return .Err(d),
+    }
+
+    let extras = collect_unknown_fields(val, ["id", "enabled", "input", "output"])
+    .Ok(Rule { id, enabled, input, output, extra_json: move extras })
+}
+
+/// Parses `project.json` text strictly per schemaVersion 1 while preserving unknown fields.
+pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<Project, Diagnostic> {
+    let root = std.json.Value.parse(text) catch {
+        _ => return .Err(err_diag("INVALID_JSON", "", "", bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "malformed JSON syntax"]))),
+    }
+    if !root.is_object() {
+        return .Err(err_diag("INVALID_SCHEMA", "", "", bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "top-level value must be an object"])))
+    }
+
+    let .Some(sv_v) = root.get_view("schemaVersion") else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "schemaVersion",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["schemaVersion"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.schema_version.fix"),
+        })
+    }
+    let .Some(sv) = sv_v.as_i64() else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "UNSUPPORTED_SCHEMA_VERSION",
+            rule_id: "",
+            field: "schemaVersion",
+            message: bglyph.i18n.fmt(lang, "diag.schema_version", [sv_v.encode()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.schema_version.fix"),
+        })
+    }
+    if sv != 1 {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "UNSUPPORTED_SCHEMA_VERSION",
+            rule_id: "",
+            field: "schemaVersion",
+            message: bglyph.i18n.fmt(lang, "diag.schema_version", ["$sv"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.schema_version.fix"),
+        })
+    }
+
+    let .Some(font_v) = root.get_view("font") else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "font",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["font"]),
+            suggestion: "",
+        })
+    }
+    if !font_v.is_object() {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "font",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["font", "expected object"]),
+            suggestion: "",
+        })
+    }
+    let .Some(fam_v) = font_v.get_view("family") else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "font.family",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["font.family"]),
+            suggestion: "",
+        })
+    }
+    let .Some(family) = fam_v.as_str() else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "font.family",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["font.family", "expected string"]),
+            suggestion: "",
+        })
+    }
+    let .Some(base_v) = font_v.get_view("base") else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "font.base",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["font.base"]),
+            suggestion: "",
+        })
+    }
+    let .Some(base) = base_v.as_str() else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "font.base",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["font.base", "expected string"]),
+            suggestion: "",
+        })
+    }
+    let font_extras = collect_unknown_fields(font_v, ["family", "base"])
+
+    let .Some(rules_v) = root.get_view("rules") else {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "MISSING_FIELD",
+            rule_id: "",
+            field: "rules",
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", ["rules"]),
+            suggestion: "",
+        })
+    }
+    if !rules_v.is_array() {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: "",
+            field: "rules",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["rules", "expected array"]),
+            suggestion: "",
+        })
+    }
+
+    let rules: Vec<Rule> = Vec.with_capacity(rules_v.len())
+    for i in 0..rules_v.len() {
+        if rules_v.at_view(i) is .Some(rv) {
+            let parsed_rule = match parse_rule_value(rv, "rules[$i]", lang) {
+                .Ok(r) => r,
+                .Err(d) => return .Err(d),
+            }
+            rules.push(move parsed_rule)
+        }
+    }
+
+    let proj_extras = collect_unknown_fields(root, ["schemaVersion", "font", "rules"])
+    .Ok(Project {
+        schema_version: 1,
+        font: FontConfig { family, base, extra_json: move font_extras },
+        rules: move rules,
+        extra_json: move proj_extras,
+    })
+}
+
+pub fn write_rule_output_json(mut w: std.json.Writer, o: view RuleOutput) {
+    w.object { mut w =>
+        match o {
+            .Text { value, extra_json } => {
+                w.field_str("type", "text")
+                w.field_str("value", value)
+                for ex in extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            },
+            .Url { value, extra_json } => {
+                w.field_str("type", "url")
+                w.field_str("value", value)
+                for ex in extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            },
+            .Image { path, threshold, extra_json } => {
+                w.field_str("type", "image")
+                w.field_str("path", path)
+                w.field_u64("threshold", threshold.to_u64())
+                for ex in extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            },
+            .Qr { value, ecc, extra_json } => {
+                w.field_str("type", "qr")
+                w.field_str("value", value)
+                w.field_str("ecc", ecc.as_str())
+                for ex in extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            },
+        }
+    }
+}
+
+pub fn write_rule_json(mut w: std.json.Writer, r: view Rule) {
+    w.object { mut w =>
+        w.field_str("id", r.id)
+        w.field_bool("enabled", r.enabled)
+        w.field_str("input", r.input)
+        w.key("output")
+        write_rule_output_json(mut w, r.output)
+        for ex in r.extra_json {
+            let _ = try w.field_raw(ex.0, ex.1)
+        }
+    }
+}
+
+pub fn encode_project_compact(proj: view Project) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("schemaVersion", proj.schema_version)
+        w.key("font")
+        w.object { mut w =>
+            w.field_str("family", proj.font.family)
+            w.field_str("base", proj.font.base)
+            for ex in proj.font.extra_json {
+                let _ = try w.field_raw(ex.0, ex.1)
+            }
+        }
+        w.key("rules")
+        w.array { mut w =>
+            for r in proj.rules {
+                write_rule_json(mut w, r)
+            }
+        }
+        for ex in proj.extra_json {
+            let _ = try w.field_raw(ex.0, ex.1)
+        }
+    }
+    w.finish()
+}
+
+pub fn encode_project_pretty(proj: view Project) -> str {
+    let compact = encode_project_compact(proj)
+    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+    if pretty.ends_with("\n") {
+        pretty
+    } else {
+        let s = pretty
+        s.push("\n")
+        s
+    }
+}
+
+priv fn hash_asset_into(mut h: std.hash.Blake3, label: str, rel_path: str, project_dir: str) needs { std.sys.Fs } {
+    h.update(b"asset:")
+    h.update(std.bytes.of_str(label))
+    h.update(b":")
+    h.update(std.bytes.of_str(rel_path))
+    h.update(b":")
+    if !is_safe_relative_path(rel_path) {
+        h.update(b"UNSAFE\n")
+        return
+    }
+    let full = resolve_asset_path(project_dir, rel_path)
+    let exists = (try std.sys.Fs.exists(full)).ok() ?? false
+    if !exists {
+        h.update(b"MISSING\n")
+        return
+    }
+    if (try std.sys.Fs.read(full)).ok() is .Some(bytes) {
+        let len_s = "${bytes.len()}:"
+        h.update(std.bytes.of_str(len_s))
+        let file_digest = std.hash.blake3(bytes)
+        h.update(file_digest)
+        h.update(b"\n")
+    } else {
+        h.update(b"IOERR\n")
+    }
+}
+
+/// Computes a deterministic revision identifier (`rev1_<32-hex>`) covering both canonicalized
+/// `project.json` fields and the exact byte contents of every referenced asset (`font.base` and
+/// every rule's `image.path`), detecting in-place asset replacements under the same filename.
+pub fn compute_project_revision(project_dir: str, proj: view Project) -> str needs { std.sys.Fs } {
+    let h = std.hash.Blake3.new()
+    h.update(b"bglyph-project-rev-v1\n")
+    let canonical = encode_project_compact(proj)
+    h.update(std.bytes.of_str(canonical))
+    h.update(b"\n")
+
+    hash_asset_into(mut h, "font.base", proj.font.base, project_dir)
+    for r in proj.rules {
+        if r.output is .Image { path, .. } {
+            hash_asset_into(mut h, "rule:${r.id}", path, project_dir)
+        }
+    }
+
+    let digest = h.finish()
+    let hex = std.enc.hex_str(digest[0..16])
+    "rev1_$hex"
+}
+
+pub fn user_settings_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BGLYPH_CONFIG_DIR") is .Some(dir) {
+        if !dir.trim().is_empty() {
+            return .Some(std.path.join(dir.trim(), "settings.json"))
+        }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return .Some(std.path.join(xdg.trim(), "bloodyglyphantom/settings.json"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            if std.os.target() is .MacOs {
+                return .Some(std.path.join(home.trim(), "Library/Application Support/BloodyGlyphantom/settings.json"))
+            } else {
+                return .Some(std.path.join(home.trim(), ".config/bloodyglyphantom/settings.json"))
+            }
+        }
+    }
+    .None
+}
+
+pub fn load_user_lang_pref() -> Option<bglyph.i18n.Lang> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = user_settings_path() else { return .None }
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return .None }
+    let .Some(lv) = root.get_view("lang") else { return .None }
+    let .Some(ls) = lv.as_str() else { return .None }
+    bglyph.i18n.Lang.parse_strict(ls)
+}
+
+pub fn save_user_lang_pref(lang: bglyph.i18n.Lang) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = user_settings_path() else { return false }
+    let parent = (try std.path.parent(path)).ok() ?? ""
+    if !parent.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("schemaVersion", 1)
+        w.field_str("lang", lang.code())
+    }
+    let json = "${w.finish()}\n"
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(json))).is_ok()
+}

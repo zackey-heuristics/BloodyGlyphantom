@@ -1,0 +1,18 @@
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Blood build outputs and local stores
+/bin/
+/build/
+/target/
+/dist/
+/.blood/
+/.blood-db/
+*.app/
+
+# Temporary working directories and scratch outputs
+/tmp/
+*.tmp
+*.bak
+.bglyph/

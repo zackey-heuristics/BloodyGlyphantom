@@ -1,0 +1,372 @@
+namespace bglyph.contour
+
+@derive(Copy, Eq, Show)
+pub struct PtI16 {
+    pub x: i16
+    pub y: i16
+}
+
+@derive(Copy, Eq, Show)
+pub struct RectI16 {
+    pub x0: i16
+    pub y0: i16
+    pub x1: i16
+    pub y1: i16
+}
+
+@derive(Eq, Show)
+pub struct GlyphOutline {
+    pub contours: Vec<Vec<PtI16>>
+    pub advance_width: u16
+    pub lsb: i16
+    pub x_min: i16
+    pub y_min: i16
+    pub x_max: i16
+    pub y_max: i16
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContourError {
+    InvalidDimensions
+    TooManyContours { count: u64 }
+    TooManyPoints { count: u64 }
+}
+
+pub fn empty_outline(advance_width: u16) -> GlyphOutline {
+    GlyphOutline {
+        contours: [],
+        advance_width,
+        lsb: 0,
+        x_min: 0,
+        y_min: 0,
+        x_max: 0,
+        y_max: 0,
+    }
+}
+
+pub fn GlyphOutline.contour_count(g: view GlyphOutline) -> u64 {
+    g.contours.len()
+}
+
+pub fn GlyphOutline.point_count(g: view GlyphOutline) -> u64 {
+    let total: u64 = 0
+    for c in g.contours {
+        total += c.len()
+    }
+    total
+}
+
+/// Builds a simple rectangular marker glyph `[(x0, y0), (x0, y1), (x1, y1), (x1, y0)]` (clockwise in Y-up coordinates).
+pub fn rect_outline(x0: i16, y0: i16, x1: i16, y1: i16, advance_width: u16) -> GlyphOutline {
+    if x0 >= x1 || y0 >= y1 {
+        return empty_outline(advance_width)
+    }
+    let pts: Vec<PtI16> = [
+        PtI16 { x: x0, y: y0 },
+        PtI16 { x: x0, y: y1 },
+        PtI16 { x: x1, y: y1 },
+        PtI16 { x: x1, y: y0 },
+    ]
+    GlyphOutline {
+        contours: [move pts],
+        advance_width,
+        lsb: x0,
+        x_min: x0,
+        y_min: y0,
+        x_max: x1,
+        y_max: y1,
+    }
+}
+
+pub fn outlines_from_rects(rects: [RectI16], advance_width: u16) -> GlyphOutline {
+    if rects.len() == 0 {
+        return empty_outline(advance_width)
+    }
+    let contours: Vec<Vec<PtI16>> = Vec.with_capacity(rects.len())
+    let x_min: i16 = 32767
+    let y_min: i16 = 32767
+    let x_max: i16 = -32767
+    let y_max: i16 = -32767
+    for r in rects {
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            continue
+        }
+        if r.x0 < x_min { x_min = r.x0 }
+        if r.y0 < y_min { y_min = r.y0 }
+        if r.x1 > x_max { x_max = r.x1 }
+        if r.y1 > y_max { y_max = r.y1 }
+        let pts: Vec<PtI16> = [
+            PtI16 { x: r.x0, y: r.y0 },
+            PtI16 { x: r.x0, y: r.y1 },
+            PtI16 { x: r.x1, y: r.y1 },
+            PtI16 { x: r.x1, y: r.y0 },
+        ]
+        contours.push(move pts)
+    }
+    if contours.is_empty() {
+        return empty_outline(advance_width)
+    }
+    GlyphOutline {
+        contours: move contours,
+        advance_width,
+        lsb: x_min,
+        x_min,
+        y_min,
+        x_max,
+        y_max,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ActiveSpan {
+    c0: u32
+    c1: u32
+    r0: u32
+    r1: u32
+}
+
+/// Converts a top-to-bottom monochrome grid (`dark.len() == grid_w * grid_h`) into merged
+/// clockwise TrueType contours over a shared rounded integer coordinate grid, preserving aspect ratio.
+pub fn bitmap_to_outline(
+    dark: [bool],
+    grid_w: u32,
+    grid_h: u32,
+    quiet_cells: u32,
+    upem: u16,
+    ascent: i16,
+    descent: i16,
+) -> GlyphOutline fails { ContourError } {
+    if grid_w == 0 || grid_h == 0 {
+        fail ContourError.InvalidDimensions
+    }
+    let expected = grid_w.to_u64() * grid_h.to_u64()
+    if dark.len() != expected {
+        fail ContourError.InvalidDimensions
+    }
+
+    let total_w = (grid_w + quiet_cells * 2).to_i64()
+    let total_h = (grid_h + quiet_cells * 2).to_i64()
+    let em = upem.to_i64()
+    let asc = ascent.to_i64()
+    let desc = descent.to_i64()
+    let box_h = if asc > desc { asc - desc } else { em }
+
+    // Fit height to 1 em while preserving aspect ratio horizontally (clamped cleanly within i16 bounds).
+    let span_h: i64 = em
+    let span_w: i64 = (span_h * total_w * 2 + total_h) / (total_h * 2)
+    let max_adv: i64 = 16000
+    let final_span_w = if span_w > max_adv { max_adv } else { span_w }
+    let final_span_h = if span_w > max_adv {
+        (max_adv * total_h * 2 + total_w) / (total_w * 2)
+    } else {
+        span_h
+    }
+
+    let y_top: i64 = desc + (box_h + final_span_h) / 2
+
+    // Pre-round shared integer boundaries so adjacent modules share exact coordinates with zero seam gap.
+    let gx: Vec<i16> = Vec.with_capacity((total_w + 1).to_u64())
+    for c in 0..=total_w {
+        let x = (c * final_span_w * 2 + total_w) / (total_w * 2)
+        gx.push(x.to_i16())
+    }
+    let gy: Vec<i16> = Vec.with_capacity((total_h + 1).to_u64())
+    for r in 0..=total_h {
+        let dy = (r * final_span_h * 2 + total_h) / (total_h * 2)
+        gy.push((y_top - dy).to_i16())
+    }
+
+    // Merge horizontal runs on each row, then merge vertically identical [c0, c1) spans across consecutive rows.
+    let active: Vec<ActiveSpan> = []
+    let rects: Vec<RectI16> = []
+    let q = quiet_cells
+
+    for r in 0..grid_h {
+        let row_spans: Vec<(u32, u32)> = []
+        let c: u32 = 0
+        while c < grid_w {
+            let idx = r.to_u64() * grid_w.to_u64() + c.to_u64()
+            if !dark[idx] {
+                c += 1
+                continue
+            }
+            let c_start = c
+            c += 1
+            while c < grid_w && dark[r.to_u64() * grid_w.to_u64() + c.to_u64()] {
+                c += 1
+            }
+            row_spans.push((c_start, c))
+        }
+
+        let next_active: Vec<ActiveSpan> = Vec.with_capacity(row_spans.len())
+        let used_new: Vec<bool> = Vec.filled(row_spans.len(), false)
+
+        for prev in active {
+            let matched = false
+            for j in 0..row_spans.len() {
+                if !used_new[j] && row_spans[j].0 == prev.c0 && row_spans[j].1 == prev.c1 {
+                    used_new[j] = true
+                    next_active.push(ActiveSpan {
+                        c0: prev.c0,
+                        c1: prev.c1,
+                        r0: prev.r0,
+                        r1: r + 1,
+                    })
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                let x0 = gx[(q + prev.c0).to_u64()]
+                let x1 = gx[(q + prev.c1).to_u64()]
+                let y1 = gy[(q + prev.r0).to_u64()]
+                let y0 = gy[(q + prev.r1).to_u64()]
+                if x0 < x1 && y0 < y1 {
+                    rects.push(RectI16 { x0, y0, x1, y1 })
+                }
+            }
+        }
+
+        for j in 0..row_spans.len() {
+            if !used_new[j] {
+                next_active.push(ActiveSpan {
+                    c0: row_spans[j].0,
+                    c1: row_spans[j].1,
+                    r0: r,
+                    r1: r + 1,
+                })
+            }
+        }
+        active = move next_active
+    }
+
+    for prev in active {
+        let x0 = gx[(q + prev.c0).to_u64()]
+        let x1 = gx[(q + prev.c1).to_u64()]
+        let y1 = gy[(q + prev.r0).to_u64()]
+        let y0 = gy[(q + prev.r1).to_u64()]
+        if x0 < x1 && y0 < y1 {
+            rects.push(RectI16 { x0, y0, x1, y1 })
+        }
+    }
+
+    if rects.len() > 32767 {
+        fail ContourError.TooManyContours { count: rects.len() }
+    }
+    if rects.len() * 4 > 65535 {
+        fail ContourError.TooManyPoints { count: rects.len() * 4 }
+    }
+
+    let adv = if final_span_w < 0 { 0u16 } else { final_span_w.to_u16() }
+    outlines_from_rects(rects, adv)
+}
+
+/// Encodes a simple TrueType `glyf` record (unpadded or 2-byte aligned; caller aligns `loca` offsets to 4 bytes).
+pub fn encode_simple_glyf(g: view GlyphOutline) -> Vec<u8> fails { ContourError } {
+    let nc = g.contours.len()
+    if nc == 0 {
+        return []
+    }
+    if nc > 32767 {
+        fail ContourError.TooManyContours { count: nc }
+    }
+    let total_pts = g.point_count()
+    if total_pts == 0 {
+        return []
+    }
+    if total_pts > 65535 {
+        fail ContourError.TooManyPoints { count: total_pts }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(16 + nc * 2 + total_pts * 5)
+    // Simple glyph header: numberOfContours (i16), xMin, yMin, xMax, yMax
+    out.push_u16_be(nc.to_u16())
+    out.push_u16_be(g.x_min.to_u16())
+    out.push_u16_be(g.y_min.to_u16())
+    out.push_u16_be(g.x_max.to_u16())
+    out.push_u16_be(g.y_max.to_u16())
+
+    // endPtsOfContours[nc]
+    let running: u64 = 0
+    for c in g.contours {
+        running += c.len()
+        out.push_u16_be((running - 1).to_u16())
+    }
+
+    // instructionLength = 0
+    out.push_u16_be(0)
+
+    // Compute compact delta flags + xCoordinates + yCoordinates
+    let flags: Vec<u8> = Vec.with_capacity(total_pts)
+    let x_bytes = std.bytes.Bytes.with_capacity(total_pts * 2)
+    let y_bytes = std.bytes.Bytes.with_capacity(total_pts * 2)
+
+    let prev_x: i32 = 0
+    let prev_y: i32 = 0
+    for c in g.contours {
+        for pt in c {
+            let cx = pt.x.to_i32()
+            let cy = pt.y.to_i32()
+            let dx = cx - prev_x
+            let dy = cy - prev_y
+            prev_x = cx
+            prev_y = cy
+
+            // Bit 0 = ON_CURVE_POINT (1)
+            let fl: u8 = 0x01
+            if dx == 0 {
+                fl |= 0x10 // X_IS_SAME_OR_POSITIVE_X_SHORT_VECTOR (with X_SHORT_VECTOR=0 -> delta is 0)
+            } else if dx > 0 && dx <= 255 {
+                fl |= 0x02 | 0x10
+                x_bytes.push_byte(dx.to_u8())
+            } else if dx < 0 && dx >= -255 {
+                fl |= 0x02
+                x_bytes.push_byte((-dx).to_u8())
+            } else {
+                x_bytes.push_u16_be(dx.to_i16().to_u16())
+            }
+
+            if dy == 0 {
+                fl |= 0x20 // Y_IS_SAME_OR_POSITIVE_Y_SHORT_VECTOR (with Y_SHORT_VECTOR=0 -> delta is 0)
+            } else if dy > 0 && dy <= 255 {
+                fl |= 0x04 | 0x20
+                y_bytes.push_byte(dy.to_u8())
+            } else if dy < 0 && dy >= -255 {
+                fl |= 0x04
+                y_bytes.push_byte((-dy).to_u8())
+            } else {
+                y_bytes.push_u16_be(dy.to_i16().to_u16())
+            }
+
+            flags.push(fl)
+        }
+    }
+
+    // RLE-compress identical consecutive flags (REPEAT_FLAG = 0x08)
+    let fi: u64 = 0
+    while fi < flags.len() {
+        let base_fl = flags[fi]
+        let rep: u64 = 0
+        while fi + 1 + rep < flags.len() && flags[fi + 1 + rep] == base_fl && rep < 255 {
+            rep += 1
+        }
+        if rep > 0 {
+            out.push_byte(base_fl | 0x08)
+            out.push_byte(rep.to_u8())
+            fi += 1 + rep
+        } else {
+            out.push_byte(base_fl)
+            fi += 1
+        }
+    }
+
+    out.push_bytes(x_bytes)
+    out.push_bytes(y_bytes)
+
+    // Pad glyph entry to 4-byte boundary for clean long/short loca compatibility.
+    while (out.len() & 3) != 0 {
+        out.push_byte(0)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

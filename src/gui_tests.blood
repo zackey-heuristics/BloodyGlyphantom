@@ -1,0 +1,130 @@
+namespace bglyph.gui
+
+test "headless bilingual GUI covers project edit, font reuse cache, language switch & persistence, proposal selective apply, undo/redo, external conflict, narrow width, and export" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+        ui.desktop.Host = ui.desktop.Host.Memory,
+        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("gui_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        // 1. Open GUI state in Japanese and step headless Scene at both wide (1280) and narrow (720) widths!
+        let s = init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        assert s.lang == .Ja
+        assert !s.unsaved
+        assert s.project.rules.len() == 5
+
+        let scene_wide = ui.Scene.open<Msg>(128, 1280.0, 820.0)
+        let shell_fake = ui.FakeShell {}
+        let _ = scene_wide.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+
+        // Test responsive narrow window (< 1020 pt) in English with long labels!
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .ViewportChanged { w: 720.0, h: 640.0 }, mut cmds)
+        let scene_narrow = ui.Scene.open<Msg>(128, 720.0, 640.0)
+        let _ = scene_narrow.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+
+        // 2. Preview compilation and font reuse cache: changing preview text must NOT recompile the font!
+        let _ = refresh_compiled_preview(mut s)
+        let gen_after_first_compile = s.cached_font_gen
+        assert gen_after_first_compile == s.rules_generation
+        assert s.cached_ttf_bytes.is_some()
+
+        gui_update(mut s, .SetPreviewWord { text: "第七倉庫と旧市庁舎" }, mut cmds)
+        assert s.rules_generation == gen_after_first_compile
+        assert s.preview_dirty
+        let _ = refresh_compiled_preview(mut s)
+        assert s.cached_font_gen == gen_after_first_compile
+
+        // 3. Edit rule while unsaved, then switch UI language Ja -> En: unsaved edit and selection MUST survive!
+        gui_update(mut s, .SelectRule { index: 1 }, mut cmds)
+        gui_update(mut s, .SetRuleTextValue { text: "Check room B2-7 immediately." }, mut cmds)
+        assert s.unsaved
+        assert s.selected_rule_idx == 1
+        assert s.rules_generation > gen_after_first_compile
+
+        gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
+        assert s.lang == .En
+        assert s.unsaved
+        assert s.selected_rule_idx == 1
+        let _ = scene_narrow.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+
+        // 4. Undo and Redo restore exact rule states!
+        gui_update(mut s, .UndoEdit, mut cmds)
+        assert s.project.rules[1].output == .Text { value: "Check the second basement.", extra_json: [] }
+        gui_update(mut s, .RedoEdit, mut cmds)
+        assert s.project.rules[1].output == .Text { value: "Check room B2-7 immediately.", extra_json: [] }
+
+        // 5. Save from GUI, then create a CLI proposal, load in GUI, toggle selective operation, trial-build, and apply!
+        gui_update(mut s, .SaveProject, mut cmds)
+        assert !s.unsaved
+        let saved_rev = s.loaded_disk_revision.clone()
+
+        let req = bglyph.collab.ChangeRequest {
+            schema_version: 1,
+            base_revision: saved_rev,
+            operations: [
+                .Add {
+                    rule: bglyph.model.Rule {
+                        id: "reply",
+                        enabled: true,
+                        input: "あなたは誰ですか",
+                        output: .Text { value: "まだ、覚えていたんですね。", extra_json: [] },
+                        extra_json: [],
+                    },
+                },
+                .Add {
+                    rule: bglyph.model.Rule {
+                        id: "skip_me",
+                        enabled: true,
+                        input: "ダミー入力",
+                        output: .Text { value: "適用しない候補", extra_json: [] },
+                        extra_json: [],
+                    },
+                },
+            ],
+        }
+        let prop = match bglyph.collab.create_proposal(proj_dir.clone(), s.project, req, .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let prop_path = std.path.join(proj_dir.clone(), "gui_test.proposal.json")
+        std.sys.Fs.write_atomic(prop_path.clone(), std.bytes.of_str(bglyph.collab.encode_proposal_pretty(prop)))?
+
+        load_proposal_file_into_state(mut s, prop_path)
+        assert s.proposals.len() >= 1
+        // Deselect second operation ("skip_me") and trial-build + apply only first operation ("reply")!
+        gui_update(mut s, .ToggleProposalOp { op_index: 1 }, mut cmds)
+        gui_update(mut s, .TrialBuildSelectedProposal, mut cmds)
+        assert s.trial_proposal_active
+        let _ = refresh_compiled_preview(mut s)
+        assert s.cached_ttf_bytes.is_some()
+
+        gui_update(mut s, .ApplySelectedProposal, mut cmds)
+        assert s.project.rules.len() == 6
+        assert s.project.rules[5].id == "reply"
+
+        // 6. Simulate concurrent external disk modification while GUI has unsaved changes: must NOT clobber!
+        let ext_proj = default_empty_project()
+        std.sys.Fs.write_atomic(proj_path, std.bytes.of_str(bglyph.model.encode_project_pretty(ext_proj)))?
+        gui_update(mut s, .CheckExternalDisk, mut cmds)
+        assert s.external_conflict_revision.is_some()
+        assert s.project.rules.len() == 6 // Unsaved GUI edits preserved intact!
+
+        // 7. Export TTF + WOFF2 directly from GUI state and verify output files!
+        let gui_dist = std.path.join(proj_dir, "gui_dist")
+        export_fonts_from_state(mut s, gui_dist.clone())
+        assert std.sys.Fs.exists(std.path.join(gui_dist.clone(), "ArchiveSeven.ttf"))?
+        assert std.sys.Fs.exists(std.path.join(gui_dist.clone(), "ArchiveSeven.woff2"))?
+        assert std.sys.Fs.exists(std.path.join(gui_dist, "FONT_LICENSE_NOTICE.txt"))?
+    }
+}

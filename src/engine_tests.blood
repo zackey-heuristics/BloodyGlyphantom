@@ -1,0 +1,166 @@
+namespace bglyph.ttf_core
+
+priv fn map_text_gids(base: view ParsedBaseFont, s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        let u: u32 = ch
+        if base.cmap.lookup(u) is .Some(g) {
+            out.push(g)
+        }
+    }
+    out
+}
+
+test "rejects TTC, CFF, WOFF2, and variable fonts as base inputs" {
+    let ttc: [u8; 16] = b"ttcf\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x10"
+    assert (try parse_base_ttf(ttc)).err() == .Some(TtfParseError.UnsupportedTtc)
+
+    let otto: [u8; 16] = b"OTTO\x00\x01\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert (try parse_base_ttf(otto)).err() == .Some(TtfParseError.UnsupportedCff)
+
+    let woff2: [u8; 16] = b"wOF2\x00\x01\x00\x00\x00\x00\x00\x30\x00\x01\x00\x00"
+    assert (try parse_base_ttf(woff2)).err() == .Some(TtfParseError.UnsupportedWebContainer)
+
+    // Synthetic sfnt containing an `fvar` table must be rejected as UnsupportedVariableFont
+    let var_sfnt = bglyph.ttf_minimal.assemble_sfnt([
+        bglyph.ttf_minimal.RawTable { tag: b"fvar", data: [0, 1, 0, 0] },
+        bglyph.ttf_minimal.RawTable { tag: b"head", data: Vec.filled(54, 0) },
+    ])
+    assert (try parse_base_ttf(var_sfnt)).err() == .Some(TtfParseError.UnsupportedVariableFont)
+}
+
+test "BIZ UDGothic practical font merge, 4 output types, license preservation, existing fi ligature, WOFF2 round-trip, and QR decode" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let base_path = "assets/sample/BIZUDGothic-Regular.ttf"
+        if !std.sys.Fs.exists(base_path)? { return }
+        let base_bytes = std.sys.Fs.read(base_path)?
+        let base = parse_base_ttf(base_bytes)?
+
+        assert base.upem == 2048
+        assert base.num_glyphs == 13932
+        assert base.has_gsub
+        assert base.has_vmtx
+        assert base.metadata.copyright.contains("BIZ UDGothic")
+        assert base.metadata.license_description.contains("Open Font License")
+        assert base.metadata.license_url.contains("OFL")
+
+        // Build 4 rule outputs:
+        // 1. text (JA): "旧市庁舎" -> "地下二階を調べてください。"
+        // 2. text (EN): "warehouse" -> "Check the second basement."
+        // 3. image: "旧庁舎平面図" -> sample floor plan PNG
+        // 4. url: "閲覧記録" -> "https://example.com/archive/7"
+        // 5. qr: "第七倉庫" -> QR("https://example.com/archive/7", M)
+        let plan_png = bglyph.image_glyph.generate_sample_plan_png()?
+        let img_res = bglyph.image_glyph.compile_image_to_glyph(
+            plan_png,
+            144,
+            96,
+            base.upem,
+            base.ascent,
+            base.descent,
+        )?
+        assert !img_res.empty_after_threshold
+        assert img_res.orig_width == 96 && img_res.orig_height == 64
+
+        let qr_res = bglyph.qr.qr_to_glyph(
+            "https://example.com/archive/7",
+            .M,
+            4,
+            base.upem,
+            base.ascent,
+            base.descent,
+        )?
+
+        let gid_start = base.num_glyphs
+        let mid_basement = gid_start
+        let mid_warehouse = gid_start + 1
+        let gid_plan = gid_start + 2
+        let mid_url = gid_start + 3
+        let gid_qr = gid_start + 4
+
+        let dummy_mid = bglyph.contour.empty_outline(base.upem)
+        let appended: Vec<bglyph.contour.GlyphOutline> = [
+            dummy_mid.clone(),
+            dummy_mid.clone(),
+            img_res.outline,
+            dummy_mid,
+            qr_res.1,
+        ]
+
+        let ligs: Vec<bglyph.ttf_minimal.LigRule> = [
+            bglyph.ttf_minimal.LigRule { trigger_gids: map_text_gids(base, "旧市庁舎"), target_gid: mid_basement },
+            bglyph.ttf_minimal.LigRule { trigger_gids: map_text_gids(base, "warehouse"), target_gid: mid_warehouse },
+            bglyph.ttf_minimal.LigRule { trigger_gids: map_text_gids(base, "旧庁舎平面図"), target_gid: gid_plan },
+            bglyph.ttf_minimal.LigRule { trigger_gids: map_text_gids(base, "閲覧記録"), target_gid: mid_url },
+            bglyph.ttf_minimal.LigRule { trigger_gids: map_text_gids(base, "第七倉庫"), target_gid: gid_qr },
+        ]
+        let exps: Vec<bglyph.ttf_minimal.ExpandRule> = [
+            bglyph.ttf_minimal.ExpandRule { src_gid: mid_basement, dst_gids: map_text_gids(base, "地下二階を調べてください。") },
+            bglyph.ttf_minimal.ExpandRule { src_gid: mid_warehouse, dst_gids: map_text_gids(base, "Check the second basement.") },
+            bglyph.ttf_minimal.ExpandRule { src_gid: mid_url, dst_gids: map_text_gids(base, "https://example.com/archive/7") },
+        ]
+
+        let lkp4 = bglyph.ttf_minimal.build_lookup_type4(ligs) catch {
+            _ => fail TtfParseError.GsubIncompatible { detail: "type 4 overflow" },
+        }
+        let lkp2 = bglyph.ttf_minimal.build_lookup_type2(exps) catch {
+            _ => fail TtfParseError.GsubIncompatible { detail: "type 2 overflow" },
+        }
+
+        let derived_ttf = build_derived_ttf(
+            base,
+            "Archive Seven",
+            appended,
+            [lkp4, lkp2],
+        )?
+
+        // Reload derived TTF and inspect license preservation + derivative naming
+        let reloaded_ttf = parse_base_ttf(derived_ttf)?
+        assert reloaded_ttf.num_glyphs == base.num_glyphs + 5
+        assert reloaded_ttf.metadata.family == "Archive Seven"
+        assert reloaded_ttf.metadata.postscript_name == "ArchiveSeven-Regular"
+        assert reloaded_ttf.metadata.copyright == base.metadata.copyright
+        assert reloaded_ttf.metadata.license_description == base.metadata.license_description
+        assert reloaded_ttf.metadata.license_url == base.metadata.license_url
+        assert !reloaded_ttf.metadata.license_description.contains("MIT License")
+
+        // Encode WOFF2 and reload WOFF2 -> TTF
+        let woff2_bytes = bglyph.woff2.encode_woff2(derived_ttf) catch {
+            _ => fail TtfParseError.CorruptTable { tag: "wOF2", detail: "woff2 encode failed" },
+        }
+        assert woff2_bytes.len() < derived_ttf.len()
+        let decoded_from_woff2 = bglyph.woff2.decode_woff2_to_ttf(woff2_bytes) catch {
+            _ => fail TtfParseError.CorruptTable { tag: "wOF2", detail: "woff2 decode failed" },
+        }
+        let reloaded_woff2_font = parse_base_ttf(decoded_from_woff2)?
+        assert reloaded_woff2_font.metadata.copyright == base.metadata.copyright
+        assert reloaded_woff2_font.metadata.license_description == base.metadata.license_description
+
+        if !bglyph.platform.has_coretext() { return }
+
+        // Verify Japanese & English triggers, case sensitivity ("Warehouse" untouched!), and existing "fi" ligature + normal GIDs/advances!
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "旧市庁舎", true)? == map_text_gids(base, "地下二階を調べてください。")
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "warehouse", true)? == map_text_gids(base, "Check the second basement.")
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "Warehouse", true)? == bglyph.platform.shape_coretext_gids(base_bytes, "Warehouse", true)?
+        assert bglyph.platform.shape_coretext(derived_ttf, "find office Normal 通常の日本語文章", true)?
+            == bglyph.platform.shape_coretext(base_bytes, "find office Normal 通常の日本語文章", true)?
+
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "旧庁舎平面図", true)? == [gid_plan]
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "閲覧記録", true)? == map_text_gids(base, "https://example.com/archive/7")
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "第七倉庫", true)? == [gid_qr]
+        assert bglyph.platform.shape_coretext_gids(derived_ttf, "第七倉庫", false)? == map_text_gids(base, "第七倉庫")
+
+        // Compare TTF vs WOFF2 shaping results (both direct WOFF2 in CoreText and decoded WOFF2->TTF)
+        for sample in ["旧市庁舎", "warehouse", "Warehouse", "旧庁舎平面図", "閲覧記録", "第七倉庫", "find office 通常の文"] {
+            let ttf_shaped = bglyph.platform.shape_coretext(derived_ttf, sample, true)?
+            let woff2_direct = bglyph.platform.shape_coretext(woff2_bytes, sample, true)?
+            let woff2_decoded = bglyph.platform.shape_coretext(decoded_from_woff2, sample, true)?
+            assert ttf_shaped == woff2_direct
+            assert ttf_shaped == woff2_decoded
+        }
+
+        // Render QR from BIZ UDGothic-derived font and decode via quirc!
+        let qr256 = bglyph.platform.render_coretext_rgba(derived_ttf, "第七倉庫", 256, true, 0xFFFFFF, 0x000000)?
+        assert bglyph.platform.decode_qr_from_rgba(qr256)? == .Some("https://example.com/archive/7")
+    }
+}

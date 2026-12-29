@@ -1,0 +1,48 @@
+Package {
+    name: "bglyph"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    entry: "bglyph.main"
+    deps: [
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bglyph_has_coretext"
+            "bglyph_ct_shape"
+            "bglyph_ct_render_rgba"
+            "bglyph_qr_decode_rgba"
+            "bglyph_detect_os_locale"
+        ]
+        common: Link {
+            c_sources: [
+                "csrc/bglyph_platform.c"
+                "third_party/quirc/quirc.c"
+                "third_party/quirc/decode.c"
+                "third_party/quirc/identify.c"
+                "third_party/quirc/version_db.c"
+            ]
+            include_dirs: [
+                "csrc"
+                "third_party/quirc"
+            ]
+        }
+        macos: Link {
+            frameworks: [
+                "CoreText"
+                "CoreGraphics"
+                "CoreFoundation"
+            ]
+        }
+        linux: Link {
+            libs: ["m"]
+        }
+    }
+}

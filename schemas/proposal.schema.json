@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodyglyphantom.local/schemas/proposal.schema.json",
+  "title": "BloodyGlyphantom Validated Proposal",
+  "type": "object",
+  "required": ["schemaVersion", "proposalId", "baseRevision", "operations", "changes"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "proposalId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "baseRevision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operations": {
+      "type": "array"
+    },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["op", "ruleId"],
+        "properties": {
+          "op": { "enum": ["add", "update", "remove"] },
+          "ruleId": { "type": "string", "minLength": 1 },
+          "before": { "type": ["object", "null"] },
+          "after": { "type": ["object", "null"] }
+        }
+      }
+    },
+    "diagnostics": {
+      "type": "array"
+    }
+  },
+  "additionalProperties": true
+}

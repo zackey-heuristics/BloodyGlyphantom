@@ -1,0 +1,58 @@
+namespace bglyph.platform
+
+test "in-process Core Text shaper, rasterizer, and quirc QR decoder verify synthetic reactive font" {
+    provide { std.sys.Host, PlatformSys } {
+        if !has_coretext() { return }
+
+        let qr_url = "https://example.com/archive/7"
+        let qr_pair = bglyph.qr.qr_to_glyph(qr_url, .M, 4, 1000, 800, -200)?
+        let chars = [
+            bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x7B2C, // '第' -> GID 1
+                outline: bglyph.contour.rect_outline(60, 0, 900, 740, 1000),
+            },
+            bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x4E03, // '七' -> GID 2
+                outline: bglyph.contour.rect_outline(60, 0, 900, 740, 1000),
+            },
+            bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x5009, // '倉' -> GID 3
+                outline: bglyph.contour.rect_outline(60, 0, 900, 740, 1000),
+            },
+            bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x5EAB, // '庫' -> GID 4
+                outline: bglyph.contour.rect_outline(60, 0, 900, 740, 1000),
+            },
+        ]
+        let ligs = [
+            bglyph.ttf_minimal.LigRule {
+                trigger_gids: [1, 2, 3, 4],
+                target_gid: 5,
+            },
+        ]
+        let font_bytes = bglyph.ttf_minimal.build_synthetic_ttf(
+            "PlatformVerify",
+            "PlatformVerify-Regular",
+            1000,
+            800,
+            -200,
+            chars,
+            [qr_pair.1],
+            ligs,
+            [],
+            [],
+        )?
+
+        assert shape_coretext_gids(font_bytes, "第七倉庫", true)? == [5u16]
+        assert shape_coretext_gids(font_bytes, "第七倉庫", false)? == [1u16, 2u16, 3u16, 4u16]
+
+        let qr128 = render_coretext_rgba(font_bytes, "第七倉庫", 128, true, 0xFFFFFF, 0x000000)?
+        assert decode_qr_from_rgba(qr128)? == .Some(qr_url.clone())
+
+        let qr256 = render_coretext_rgba(font_bytes, "第七倉庫", 256, true, 0xFFFFFF, 0x000000)?
+        assert decode_qr_from_rgba(qr256)? == .Some(qr_url.clone())
+
+        let qr512 = render_coretext_rgba(font_bytes, "第七倉庫", 512, true, 0xFFFFFF, 0x000000)?
+        assert decode_qr_from_rgba(qr512)? == .Some(qr_url)
+    }
+}

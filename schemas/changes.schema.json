@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodyglyphantom.local/schemas/changes.schema.json",
+  "title": "BloodyGlyphantom Change Request",
+  "type": "object",
+  "required": ["schemaVersion", "baseRevision", "operations"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "baseRevision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["op", "rule"],
+            "properties": {
+              "op": { "const": "add" },
+              "rule": { "$ref": "project.schema.json#/$defs/rule" }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["op", "id", "set"],
+            "properties": {
+              "op": { "const": "update" },
+              "id": { "type": "string", "minLength": 1 },
+              "set": {
+                "type": "object",
+                "minProperties": 1,
+                "properties": {
+                  "enabled": { "type": "boolean" },
+                  "input": { "type": "string" },
+                  "output": { "$ref": "project.schema.json#/$defs/output" }
+                },
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["op", "id"],
+            "properties": {
+              "op": { "const": "remove" },
+              "id": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  },
+  "additionalProperties": true
+}

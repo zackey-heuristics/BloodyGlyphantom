@@ -1,0 +1,661 @@
+namespace bglyph.verify_font
+
+pub struct DoctorItem {
+    pub name: str
+    pub required: bool
+    pub available: bool
+    pub detail: str
+}
+
+pub struct DoctorReport {
+    pub ok: bool
+    pub items: Vec<DoctorItem>
+}
+
+pub struct QrSizeCheck {
+    pub rule_id: str
+    pub expected: str
+    pub px_64: bool
+    pub px_128: bool
+    pub px_256: bool
+    pub px_512: bool
+    pub recommended_min_px: u32
+}
+
+pub struct VerifyReport {
+    pub ok: bool
+    pub ttf_path: str
+    pub woff2_path: str
+    pub license_preserved: bool
+    pub ttf_woff2_shaping_equal: bool
+    pub harfbuzz_checked: bool
+    pub ots_checked: bool
+    pub qr_checks: Vec<QrSizeCheck>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+pub fn find_executable_on_path(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path_var) {
+        for dir in path_var.split(":") {
+            if dir.is_empty() { continue }
+            let cand = std.path.join(dir, binary)
+            if (try std.sys.Fs.exists(cand)).ok() ?? false {
+                return .Some(cand)
+            }
+        }
+    }
+    for fallback_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let cand = std.path.join(fallback_dir, binary)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn run_synthetic_pipeline_self_check(ct_ok: bool) -> bool needs { bglyph.platform.PlatformSys } {
+    let qr_payload = "https://example.com/doctor"
+    let qr_pair_opt: Option<(bglyph.qr.QrMatrix, bglyph.contour.GlyphOutline)> =
+        try bglyph.qr.qr_to_glyph(qr_payload, .M, 4, 1000, 800, -200)
+    let .Some(qr_pair) = qr_pair_opt else { return false }
+
+    let chars = [
+        bglyph.ttf_minimal.SyntheticChar {
+            codepoint: 0x41, // 'A' -> GID 1
+            outline: bglyph.contour.rect_outline(60, 0, 440, 700, 500),
+        },
+        bglyph.ttf_minimal.SyntheticChar {
+            codepoint: 0x42, // 'B' -> GID 2
+            outline: bglyph.contour.rect_outline(60, 0, 440, 700, 500),
+        },
+    ]
+    let ligs = [
+        bglyph.ttf_minimal.LigRule {
+            trigger_gids: [1, 2],
+            target_gid: 3,
+        },
+    ]
+    let .Ok(ttf) = try bglyph.ttf_minimal.build_synthetic_ttf(
+        "BglyphDoctorProbe",
+        "BglyphDoctorProbe-Regular",
+        1000,
+        800,
+        -200,
+        chars,
+        [qr_pair.1],
+        ligs,
+        [],
+        [],
+    ) else { return false }
+
+    let .Ok(w2) = try bglyph.woff2.encode_woff2(ttf) else { return false }
+    let .Ok(roundtrip_ttf) = try bglyph.woff2.decode_woff2_to_ttf(w2) else { return false }
+    if roundtrip_ttf.is_empty() { return false }
+
+    if ct_ok {
+        let gids = (try bglyph.platform.shape_coretext_gids(ttf, "AB", true)).ok() ?? []
+        if gids != [3] { return false }
+        let .Some(bmp) = (try bglyph.platform.render_coretext_rgba(ttf, "AB", 192, true, 0xFFFFFF, 0x000000)).ok() else {
+            return false
+        }
+        let decoded = (try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None
+        if decoded != .Some(qr_payload) { return false }
+    }
+    true
+}
+
+pub fn run_doctor() -> DoctorReport needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    let items: Vec<DoctorItem> = []
+    let ct_ok = bglyph.platform.has_coretext()
+    let hb_opt = find_executable_on_path("hb-shape")
+    let ots_opt = find_executable_on_path("ots-sanitize")
+    let self_ok = run_synthetic_pipeline_self_check(ct_ok)
+
+    // On macOS Core Text is built in; on Linux hb-shape covers CLI shaping checks.
+    let shaper_ok = (ct_ok || hb_opt.is_some()) && self_ok
+
+    items.push(DoctorItem {
+        name: "pipeline-self-check",
+        required: true,
+        available: self_ok,
+        detail: if self_ok { "In-memory sfnt/GSUB/QR/WOFF2 compilation & decode verified" } else { "In-memory pipeline self-check failed" },
+    })
+
+    items.push(DoctorItem {
+        name: "coretext",
+        required: std.os.target() is .MacOs,
+        available: ct_ok,
+        detail: if ct_ok { "In-process macOS Core Text shaper and rasterizer active" } else { "Not running on macOS" },
+    })
+    items.push(DoctorItem {
+        name: "quirc",
+        required: true,
+        available: true,
+        detail: "In-process independent quirc QR decoder linked",
+    })
+    items.push(DoctorItem {
+        name: "brotli-woff2",
+        required: true,
+        available: true,
+        detail: "Pure-Blood W3C WOFF 2.0 encoder and decoder active",
+    })
+    items.push(DoctorItem {
+        name: "image-codec",
+        required: true,
+        available: true,
+        detail: "Pure-Blood PNG/JPEG decoder, Lanczos resizer, and PNG encoder active",
+    })
+    items.push(DoctorItem {
+        name: "hb-shape",
+        required: !ct_ok,
+        available: hb_opt.is_some(),
+        detail: if hb_opt is .Some(p) { "Found at $p" } else { "Optional on macOS (install via 'brew install harfbuzz')" },
+    })
+    items.push(DoctorItem {
+        name: "ots-sanitize",
+        required: false,
+        available: ots_opt.is_some(),
+        detail: if ots_opt is .Some(p) { "Found at $p" } else { "Optional OpenType Sanitizer not installed" },
+    })
+
+    DoctorReport {
+        ok: shaper_ok,
+        items: move items,
+    }
+}
+
+/// Locates the bundled sample OFL Japanese/English static TTF (`BIZUDGothic-Regular.ttf`) and `OFL.txt`.
+pub fn find_sample_base_font_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("BGLYPH_ASSETS_DIR") is .Some(ad) {
+        if !ad.trim().is_empty() {
+            candidates.push(ad.trim())
+        }
+    }
+    candidates.push("assets/sample")
+    candidates.push("../assets/sample")
+    candidates.push("../../assets/sample")
+    if std.os.args().len() > 0 {
+        // Also check relative to executable path if invoked by path
+        if std.sys.Env.arg(0) is .Some(arg0) {
+            if (try std.path.parent(arg0)).ok() is .Some(bin_dir) {
+                if !bin_dir.is_empty() {
+                    candidates.push(std.path.join(bin_dir.clone(), "assets/sample"))
+                    candidates.push(std.path.join(bin_dir.clone(), "../assets/sample"))
+                    candidates.push(std.path.join(bin_dir, "../Resources/assets/sample"))
+                }
+            }
+        }
+    }
+    for dir in candidates {
+        let ttf = std.path.join(dir, "BIZUDGothic-Regular.ttf")
+        if (try std.sys.Fs.exists(ttf)).ok() ?? false {
+            return .Some(dir.clone())
+        }
+    }
+    .None
+}
+
+/// Creates a complete sample project (`Archive Seven`) with an OFL base font, floor-plan PNG, and example change request.
+pub fn init_sample_project(
+    target_dir: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<str, bglyph.model.Diagnostic> needs { std.sys.Env, std.sys.Fs } {
+    let assets_dir = std.path.join(target_dir.clone(), "assets")
+    if (try std.sys.Fs.make_dir_all(assets_dir.clone())).is_err() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INIT_IO_ERROR",
+            rule_id: "",
+            field: "",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [target_dir.clone(), "could not create project directory"]),
+            suggestion: "",
+        })
+    }
+
+    let base_dst = std.path.join(assets_dir.clone(), "base.ttf")
+    let ofl_dst = std.path.join(assets_dir.clone(), "OFL.txt")
+    if find_sample_base_font_dir() is .Some(sample_dir) {
+        let src_ttf = std.path.join(sample_dir.clone(), "BIZUDGothic-Regular.ttf")
+        let src_ofl = std.path.join(sample_dir, "OFL.txt")
+        let _ = try std.sys.Fs.copy_file(src_ttf, base_dst)
+        if (try std.sys.Fs.exists(src_ofl)).ok() ?? false {
+            let _ = try std.sys.Fs.copy_file(src_ofl, ofl_dst)
+        }
+    } else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "SAMPLE_FONT_MISSING",
+            rule_id: "",
+            field: "assets/base.ttf",
+            message: "Bundled OFL sample font (assets/sample/BIZUDGothic-Regular.ttf) was not found.",
+            suggestion: "Set BGLYPH_ASSETS_DIR to the repository's assets/sample directory.",
+        })
+    }
+
+    let plan_png = bglyph.image_glyph.generate_sample_plan_png() catch {
+        _ => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INIT_IMAGE_ERROR",
+            rule_id: "",
+            field: "assets/plan.png",
+            message: "Failed to encode sample floor-plan PNG.",
+            suggestion: "",
+        }),
+    }
+    let plan_dst = std.path.join(assets_dir, "plan.png")
+    if (try std.sys.Fs.write_atomic(plan_dst, plan_png)).is_err() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INIT_IO_ERROR",
+            rule_id: "",
+            field: "assets/plan.png",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [plan_dst, "write failed"]),
+            suggestion: "",
+        })
+    }
+
+    let sample_proj = bglyph.model.Project {
+        schema_version: 1,
+        font: bglyph.model.FontConfig {
+            family: "Archive Seven",
+            base: "assets/base.ttf",
+            extra_json: [],
+        },
+        rules: [
+            bglyph.model.Rule {
+                id: "basement",
+                enabled: true,
+                input: "旧市庁舎",
+                output: .Text { value: "地下二階を調べてください。", extra_json: [] },
+                extra_json: [],
+            },
+            bglyph.model.Rule {
+                id: "warehouse",
+                enabled: true,
+                input: "warehouse",
+                output: .Text { value: "Check the second basement.", extra_json: [] },
+                extra_json: [],
+            },
+            bglyph.model.Rule {
+                id: "plan",
+                enabled: true,
+                input: "旧庁舎平面図",
+                output: .Image { path: "assets/plan.png", threshold: 144, extra_json: [] },
+                extra_json: [],
+            },
+            bglyph.model.Rule {
+                id: "index",
+                enabled: true,
+                input: "閲覧記録",
+                output: .Url { value: "https://example.com/archive/7", extra_json: [] },
+                extra_json: [],
+            },
+            bglyph.model.Rule {
+                id: "door",
+                enabled: true,
+                input: "第七倉庫",
+                output: .Qr { value: "https://example.com/archive/7", ecc: .M, extra_json: [] },
+                extra_json: [],
+            },
+        ],
+        extra_json: [],
+    }
+
+    let proj_path = std.path.join(target_dir.clone(), "project.json")
+    let pretty = bglyph.model.encode_project_pretty(sample_proj)
+    if (try std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(pretty))).is_err() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INIT_IO_ERROR",
+            rule_id: "",
+            field: "project.json",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [proj_path, "write failed"]),
+            suggestion: "",
+        })
+    }
+
+    // Also emit an example changes.example.json initialized with the project's actual initial revision!
+    let rev = bglyph.model.compute_project_revision(target_dir.clone(), sample_proj)
+    let sample_req = bglyph.collab.ChangeRequest {
+        schema_version: 1,
+        base_revision: rev,
+        operations: [
+            .Update {
+                id: "basement",
+                patch: bglyph.collab.RulePatch {
+                    enabled: .None,
+                    input: .None,
+                    output: .Some(.Text { value: "地下二階。七番の扉です。", extra_json: [] }),
+                },
+            },
+            .Add {
+                rule: bglyph.model.Rule {
+                    id: "reply",
+                    enabled: true,
+                    input: "あなたは誰ですか",
+                    output: .Text { value: "まだ、覚えていたんですね。", extra_json: [] },
+                    extra_json: [],
+                },
+            },
+        ],
+    }
+    let cw = std.json.Writer.new()
+    cw.object { mut cw =>
+        cw.field_u64("schemaVersion", 1)
+        cw.field_str("baseRevision", sample_req.base_revision)
+        cw.key("operations")
+        cw.array { mut cw =>
+            for op in sample_req.operations {
+                bglyph.collab.write_change_op_json(mut cw, op)
+            }
+        }
+    }
+    if (try std.json.format_pretty(cw.finish())).ok() is .Some(changes_pretty) {
+        if !changes_pretty.is_empty() {
+            let changes_path = std.path.join(target_dir, "changes.example.json")
+            let _ = try std.sys.Fs.write_atomic(changes_path, std.bytes.of_str("$changes_pretty\n"))
+        }
+    }
+
+    .Ok(proj_path)
+}
+
+/// Reloads built `.ttf` and `.woff2` files from `dist_dir` and executes comprehensive structural,
+/// license-preservation, TTF-vs-WOFF2 shaping parity, HarfBuzz/OTS (when installed), and
+/// 64/128/256/512 px rendered QR decoding verification.
+pub fn verify_built_fonts(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    dist_dir: str,
+    lang: bglyph.i18n.Lang,
+) -> VerifyReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, bglyph.platform.PlatformSys } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let stem = bglyph.compiler.output_font_stem(proj.font.family)
+    let ttf_path = std.path.join(dist_dir.clone(), "$stem.ttf")
+    let woff2_path = std.path.join(dist_dir.clone(), "$stem.woff2")
+
+    let ttf_exists = (try std.sys.Fs.exists(ttf_path)).ok() ?? false
+    let woff2_exists = (try std.sys.Fs.exists(woff2_path)).ok() ?? false
+    if !ttf_exists {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "MISSING_BUILT_TTF",
+            rule_id: "",
+            field: ttf_path.clone(),
+            message: bglyph.i18n.fmt(lang, "err.file_not_found", [ttf_path.clone()]),
+            suggestion: "Run 'bglyph build' first.",
+        })
+    }
+
+    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
+    let base_bytes = (try std.sys.Fs.read(base_full)).ok() ?? []
+    let base_parsed_opt = (try bglyph.ttf_core.parse_base_ttf(base_bytes)).ok()
+
+    let ttf_bytes: Vec<u8> = if ttf_exists { (try std.sys.Fs.read(ttf_path)).ok() ?? [] } else { [] }
+    let woff2_bytes: Vec<u8> = if woff2_exists { (try std.sys.Fs.read(woff2_path)).ok() ?? [] } else { [] }
+
+    let license_preserved = false
+    let reloaded_ttf_opt: Option<bglyph.ttf_core.ParsedBaseFont> = if !ttf_bytes.is_empty() {
+        match try bglyph.ttf_core.parse_base_ttf(ttf_bytes) {
+            .Ok(p) => .Some(p),
+            .Err(e) => {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "RELOAD_TTF_FAILED",
+                    rule_id: "",
+                    field: ttf_path.clone(),
+                    message: "Built TTF failed structural reload: $e",
+                    suggestion: "",
+                })
+                .None
+            },
+        }
+    } else {
+        .None
+    }
+
+    let decoded_woff2_ttf: Vec<u8> = if !woff2_bytes.is_empty() {
+        match try bglyph.woff2.decode_woff2_to_ttf(woff2_bytes) {
+            .Ok(t) => t,
+            .Err(e) => {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "RELOAD_WOFF2_FAILED",
+                    rule_id: "",
+                    field: woff2_path.clone(),
+                    message: "Built WOFF2 failed W3C container decode: $e",
+                    suggestion: "",
+                })
+                []
+            },
+        }
+    } else {
+        []
+    }
+
+    if base_parsed_opt is .Some(bp) {
+        if reloaded_ttf_opt is .Some(rt) {
+            let copy_ok = rt.metadata.copyright == bp.metadata.copyright
+            let lic_ok = rt.metadata.license_description == bp.metadata.license_description
+            let url_ok = rt.metadata.license_url == bp.metadata.license_url
+            let not_mit_overwritten = bp.metadata.license_description.contains("MIT") || !rt.metadata.license_description.contains("MIT License")
+            let notice_exists = (try std.sys.Fs.exists(std.path.join(dist_dir, "FONT_LICENSE_NOTICE.txt"))).ok() ?? false
+            license_preserved = copy_ok && lic_ok && url_ok && not_mit_overwritten && notice_exists
+            if !license_preserved {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "LICENSE_METADATA_MISMATCH",
+                    rule_id: "",
+                    field: "name",
+                    message: "Generated font did not preserve base font copyright/license records or accompanying notice file.",
+                    suggestion: "",
+                })
+            }
+        }
+    }
+
+    let shaping_equal = true
+    let qr_checks: Vec<QrSizeCheck> = []
+
+    if bglyph.platform.has_coretext() && !ttf_bytes.is_empty() {
+        // Check normal unregistered text + existing ligatures against base font
+        if !base_bytes.is_empty() {
+            let probe_normal = "Normal English text, find office, 登録されていない通常の文章。"
+            // Only compare if none of the active triggers appear inside `probe_normal`
+            let collides = false
+            for r in proj.rules {
+                if r.enabled && !r.input.is_empty() && probe_normal.contains(r.input) {
+                    collides = true
+                    break
+                }
+            }
+            if !collides {
+                let b_sh = (try bglyph.platform.shape_coretext(base_bytes, probe_normal, true)).ok() ?? []
+                let d_sh = (try bglyph.platform.shape_coretext(ttf_bytes, probe_normal, true)).ok() ?? []
+                if b_sh != d_sh {
+                    shaping_equal = false
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "BASE_SHAPING_DRIFT",
+                        rule_id: "",
+                        field: "GSUB",
+                        message: "Unregistered text GIDs or glyph advances differed from the base font.",
+                        suggestion: "",
+                    })
+                }
+            }
+        }
+
+        for r in proj.rules {
+            if r.input.is_empty() || r.input.contains("\n") { continue }
+            let ttf_on = (try bglyph.platform.shape_coretext(ttf_bytes, r.input, true)).ok() ?? []
+            let ttf_off = (try bglyph.platform.shape_coretext(ttf_bytes, r.input, false)).ok() ?? []
+
+            if !woff2_bytes.is_empty() && !decoded_woff2_ttf.is_empty() {
+                let w2_direct = (try bglyph.platform.shape_coretext(woff2_bytes, r.input, true)).ok() ?? []
+                let w2_reloaded = (try bglyph.platform.shape_coretext(decoded_woff2_ttf, r.input, true)).ok() ?? []
+                if ttf_on != w2_direct || ttf_on != w2_reloaded {
+                    shaping_equal = false
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "TTF_WOFF2_SHAPING_MISMATCH",
+                        rule_id: r.id.clone(),
+                        field: "woff2",
+                        message: "Shaping output differed between TTF and WOFF2 for trigger '${r.input}'.",
+                        suggestion: "",
+                    })
+                }
+            }
+
+            if !r.enabled {
+                // Disabled rule must NOT react (unless another enabled rule matches it)
+                let other_matches = false
+                for other in proj.rules {
+                    if other.enabled && !other.input.is_empty() && r.input.contains(other.input) {
+                        other_matches = true
+                        break
+                    }
+                }
+                if !other_matches && ttf_on != ttf_off {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "DISABLED_RULE_FIRED",
+                        rule_id: r.id.clone(),
+                        field: "enabled",
+                        message: "Disabled rule '${r.id}' unexpectedly modified shaping output.",
+                        suggestion: "",
+                    })
+                }
+                continue
+            }
+
+            // Enabled QR rule: render at 64, 128, 256, and 512 px and decode via independent quirc!
+            if r.output is .Qr { value, .. } {
+                let ok64 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 64, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
+                } else { false }
+                let ok128 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 128, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
+                } else { false }
+                let ok256 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 256, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
+                } else { false }
+                let ok512 = if (try bglyph.platform.render_coretext_rgba(ttf_bytes, r.input, 512, true, 0xFFFFFF, 0x000000)).ok() is .Some(bmp) {
+                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
+                } else { false }
+
+                let rec_px: u32 = if ok64 && ok128 && ok256 && ok512 {
+                    64
+                } else if ok128 && ok256 && ok512 {
+                    128
+                } else if ok256 && ok512 {
+                    256
+                } else if ok512 {
+                    512
+                } else {
+                    0
+                }
+                if rec_px == 0 {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "QR_DECODE_FAILED",
+                        rule_id: r.id.clone(),
+                        field: "output.value",
+                        message: "Rendered QR glyph for rule '${r.id}' could not be decoded even at 512 px.",
+                        suggestion: "Shorten the QR URL/text or use ECC level M or L to reduce module density.",
+                    })
+                }
+                qr_checks.push(QrSizeCheck {
+                    rule_id: r.id.clone(),
+                    expected: value.clone(),
+                    px_64: ok64,
+                    px_128: ok128,
+                    px_256: ok256,
+                    px_512: ok512,
+                    recommended_min_px: rec_px,
+                })
+            }
+        }
+    }
+
+    // Optional HarfBuzz `hb-shape` check
+    let hb_checked = false
+    if ttf_exists {
+        if find_executable_on_path("hb-shape") is .Some(hb_bin) {
+            hb_checked = true
+            for r in proj.rules {
+                if !r.enabled || r.input.is_empty() || r.input.contains("\n") { continue }
+                let cmd_on = std.sys.Command {
+                    args: ["--no-glyph-names", ttf_path.clone(), r.input.clone()],
+                    ..std.sys.command(hb_bin)
+                }
+                let cmd_off = std.sys.Command {
+                    args: ["--no-glyph-names", "--features=-liga", ttf_path.clone(), r.input.clone()],
+                    ..std.sys.command(hb_bin)
+                }
+                let out_on: Option<std.sys.Output> = try std.sys.Process.run(cmd_on)
+                let out_off: Option<std.sys.Output> = try std.sys.Process.run(cmd_off)
+                if out_on is .Some(on_res) && out_off is .Some(off_res) {
+                    if on_res.stdout == off_res.stdout {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "HARFBUZZ_RULE_DID_NOT_FIRE",
+                            rule_id: r.id.clone(),
+                            field: "input",
+                            message: "HarfBuzz hb-shape produced identical GIDs with liga=on and liga=off for '${r.input}'.",
+                            suggestion: "",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional OpenType Sanitizer `ots-sanitize` check
+    let ots_checked = false
+    if find_executable_on_path("ots-sanitize") is .Some(ots_bin) {
+        ots_checked = true
+        if ttf_exists {
+            let cmd_ttf = std.sys.Command { args: [ttf_path.clone()], ..std.sys.command(ots_bin.clone()) }
+            let ots_ttf_res: Option<std.sys.Output> = try std.sys.Process.run(cmd_ttf)
+            if ots_ttf_res.is_none() {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "OTS_TTF_REJECTED",
+                    rule_id: "",
+                    field: ttf_path.clone(),
+                    message: "ots-sanitize rejected generated TTF.",
+                    suggestion: "",
+                })
+            }
+        }
+        if woff2_exists {
+            let cmd_w2 = std.sys.Command { args: [woff2_path.clone()], ..std.sys.command(ots_bin) }
+            let ots_w2_res: Option<std.sys.Output> = try std.sys.Process.run(cmd_w2)
+            if ots_w2_res.is_none() {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "OTS_WOFF2_REJECTED",
+                    rule_id: "",
+                    field: woff2_path.clone(),
+                    message: "ots-sanitize rejected generated WOFF2.",
+                    suggestion: "",
+                })
+            }
+        }
+    }
+
+    let ok = !bglyph.model.has_errors(diags) && ttf_exists && license_preserved && shaping_equal
+    VerifyReport {
+        ok,
+        ttf_path,
+        woff2_path,
+        license_preserved,
+        ttf_woff2_shaping_equal: shaping_equal,
+        harfbuzz_checked: hb_checked,
+        ots_checked,
+        qr_checks: move qr_checks,
+        diagnostics: move diags,
+    }
+}

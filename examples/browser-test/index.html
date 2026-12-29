@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BloodyGlyphantom - Pure CSS &amp; WOFF2 Shaping Test (No JavaScript)</title>
+  <style>
+    @font-face {
+      font-family: "Archive Seven";
+      src: url("./ArchiveSeven.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: block;
+    }
+
+    :root {
+      color-scheme: light;
+    }
+
+    body {
+      margin: 24px;
+      background: #ffffff;
+      color: #111111;
+      font-family: system-ui, -apple-system, sans-serif;
+      line-height: 1.6;
+    }
+
+    h1 {
+      font-size: 20px;
+      margin: 0 0 8px 0;
+    }
+
+    .note {
+      font-size: 13px;
+      color: #444444;
+      margin-bottom: 18px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    .card {
+      border: 1px solid #cccccc;
+      border-radius: 8px;
+      padding: 16px;
+      background: #ffffff;
+    }
+
+    .card h2 {
+      font-size: 14px;
+      margin: 0 0 10px 0;
+      color: #333333;
+      font-family: system-ui, sans-serif;
+    }
+
+    .reactive-font {
+      font-family: "Archive Seven", sans-serif;
+      font-variant-ligatures: common-ligatures;
+      font-feature-settings: "liga" 1;
+      font-size: 28px;
+      line-height: 1.5;
+    }
+
+    .reactive-qr {
+      font-family: "Archive Seven", sans-serif;
+      font-variant-ligatures: common-ligatures;
+      font-feature-settings: "liga" 1;
+      font-size: 220px;
+      line-height: 1.1;
+      white-space: nowrap;
+      background: #ffffff;
+      color: #000000;
+      padding: 8px;
+    }
+
+    .reactive-plan {
+      font-family: "Archive Seven", sans-serif;
+      font-variant-ligatures: common-ligatures;
+      font-feature-settings: "liga" 1;
+      font-size: 140px;
+      line-height: 1.15;
+      white-space: nowrap;
+    }
+
+    .liga-off {
+      font-family: "Archive Seven", sans-serif;
+      font-variant-ligatures: none;
+      font-feature-settings: "liga" 0;
+      font-size: 22px;
+    }
+
+    textarea.live-input {
+      width: 100%;
+      box-sizing: border-box;
+      min-height: 120px;
+      padding: 12px;
+      border: 2px solid #222222;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #000000;
+      font-family: "Archive Seven", sans-serif;
+      font-variant-ligatures: common-ligatures;
+      font-feature-settings: "liga" 1;
+      font-size: 28px;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <h1>BloodyGlyphantom WOFF2 + Pure CSS Test / JavaScript Disabled Verification</h1>
+  <p class="note">
+    This page contains zero JavaScript. All reactions below are performed purely by the browser's OpenType text shaper loading <code>ArchiveSeven.woff2</code>. Copy/select any paragraph to verify the underlying Unicode text remains unchanged.
+  </p>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1. Static Manuscript Paragraphs (liga ON)</h2>
+      <p class="reactive-font" id="p-ja">旧市庁舎</p>
+      <p class="reactive-font" id="p-reply">あなたは誰ですか</p>
+      <p class="reactive-font" id="p-en">warehouse / Warehouse / find office</p>
+      <p class="reactive-font" id="p-url">閲覧記録</p>
+      <div class="reactive-plan" id="p-plan">旧庁舎平面図</div>
+    </section>
+
+    <section class="card">
+      <h2>2. QR Trigger "第七倉庫" Rendered via WOFF2 (220px)</h2>
+      <div class="reactive-qr" id="p-qr">第七倉庫</div>
+      <h2>3. Same Text with Ligatures Disabled (liga OFF)</h2>
+      <p class="liga-off">旧市庁舎 / warehouse / 第七倉庫</p>
+    </section>
+  </div>
+
+  <section class="card" style="margin-top: 20px;">
+    <h2>4. Editable Input Area (Type "旧市庁舎", "warehouse", or "第七倉庫" — works with JS disabled)</h2>
+    <textarea class="live-input" aria-label="Live Font Input">議事録抜粋：旧市庁舎およびwarehouseを確認せよ。</textarea>
+  </section>
+</body>
+</html>

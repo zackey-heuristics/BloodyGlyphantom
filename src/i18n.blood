@@ -1,0 +1,643 @@
+namespace bglyph.i18n
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Lang {
+    En
+    Ja
+}
+
+pub fn Lang.code(lang: Lang) -> str {
+    match lang {
+        .En => "en",
+        .Ja => "ja",
+    }
+}
+
+pub fn Lang.parse_strict(tag: str) -> Option<Lang> {
+    match tag {
+        "en" | "EN" | "En" => .Some(.En),
+        "ja" | "JA" | "Ja" => .Some(.Ja),
+        _ => .None,
+    }
+}
+
+pub fn Lang.from_locale_str(locale: str) -> Lang {
+    let lower = std.text.ascii_lower_str(locale.trim())
+    if lower.starts_with("ja") {
+        .Ja
+    } else {
+        .En
+    }
+}
+
+/// Detects runtime display language from POSIX environment (`LC_ALL`, `LC_MESSAGES`, `LANG`)
+/// and falls back to OS preferred locale (`CFLocaleCopyPreferredLanguages` on macOS) or English.
+pub fn detect_env_lang() -> Lang needs { std.sys.Env, bglyph.platform.PlatformSys } {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var(key) is .Some(val) {
+            let trimmed = val.trim()
+            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                return Lang.from_locale_str(trimmed)
+            }
+        }
+    }
+    if bglyph.platform.detect_os_locale_tag() is .Some(os_tag) {
+        return Lang.from_locale_str(os_tag)
+    }
+    .En
+}
+
+pub struct Entry {
+    pub key: str
+    pub en: str
+    pub ja: str
+}
+
+pub fn catalog() -> Vec<Entry> {
+    [
+        Entry {
+            key: "cli.help.summary",
+            en: "BloodyGlyphantom (bglyph) - Author static OpenType fonts that react to specific words and phrases.",
+            ja: "BloodyGlyphantom (bglyph) - 特定の言葉に反応する静的 OpenType フォントを人間と AI で共同制作するツール。",
+        },
+        Entry {
+            key: "cli.help.usage",
+            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor     Check local shaping, QR decoding, and optional font verifier dependencies\n  init       Create a sample Archive Seven project with OFL base font and assets\n  gui        Launch the desktop editor window (optionally opening project.json)\n  inspect    Inspect project metadata, rules, base font license, and content revision\n  validate   Validate project.json, assets, glyph coverage, and rule interactions\n  propose    Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff       Show rule-by-rule differences and revision status for a proposal\n  preview    Render text through the actual compiled font (with optional proposal) to PNG\n  apply      Atomically apply a proposal (or selected rule IDs) with lock and revision check\n  undo       Revert the most recent applied change safely\n  build      Compile desktop TTF and web WOFF2 fonts with base-font license notices\n  verify     Reload built TTF/WOFF2, verify shaping and 64..512px QR decoding\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
+            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor     シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init       OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui        デスクトップ編集画面を起動します（project.json の指定可）\n  inspect    プロジェクト内容、ベース書体ライセンス、revision を表示します\n  validate   project.json、素材、欠字、トリガー競合を検証します\n  propose    changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff       変更提案のルール単位の差分と revision 整合性を表示します\n  preview    実際の生成フォント（提案の仮適用可）で文字列を PNG に描画します\n  apply      排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo       直前の適用内容を安全に取り消します\n  build      デスクトップ用 TTF と Web 用 WOFF2、必要なライセンス文書を書き出します\n  verify     生成済み TTF/WOFF2 を再読込し、組版結果と 64〜512px の QR 復号を検査します\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+        },
+        Entry {
+            key: "cli.license.notice",
+            en: "License Notice: BloodyGlyphantom itself is MIT-licensed, but generated TTF/WOFF2 fonts inherit the BASE FONT's license terms ({0}). Verify modification, embedding, and redistribution permissions of your base font and embedded assets before sharing.",
+            ja: "ライセンス案内: BloodyGlyphantom 本体は MIT License ですが、生成された TTF/WOFF2 フォントにはベースフォントのライセンス条件（{0}）が適用されます。共有・埋め込み・再配布の前に、ベースフォントおよび追加素材の許諾条件を必ず確認してください。",
+        },
+        Entry {
+            key: "cli.license.unknown",
+            en: "Base font license terms could not be determined automatically from font metadata. Do NOT assume modification or redistribution is permitted; check the font distributor's terms of use or bundled license files.",
+            ja: "ベースフォントのメタデータからライセンス条件を自動判別できませんでした。改変や再配布が可能と断定せず、配布元の利用規約や同梱のライセンス文書を確認してください。",
+        },
+        Entry {
+            key: "cli.boundary.notice",
+            en: "Technical Boundaries: Triggers match literal substrings within a single shaping run (same font, script, direction, and style). Underlying Unicode text is unchanged (copy/search/screen-readers read the original text; URLs are visual glyphs only, not clickable links). Font tables can be inspected by anyone—never store secrets or access-control tokens in rules.",
+            ja: "仕様上の境界: 判定単位は同一フォント・用字系・方向・書式で組版される単一区間（run）の部分列一致です。原文の Unicode 文字列は変化しません（コピー・検索・読み上げでは原文が使われ、URL は字形表示のみで自動リンクにはなりません）。配布フォントの内部は解析可能なため、秘密情報やアクセス制御には使用できません。",
+        },
+        Entry {
+            key: "err.invalid_lang",
+            en: "Unsupported --lang value '{0}'. Expected 'en' or 'ja'.",
+            ja: "未対応の --lang 値 '{0}' です。'en' または 'ja' を指定してください。",
+        },
+        Entry {
+            key: "err.unknown_command",
+            en: "Unknown command '{0}'. Run 'bglyph --help' for usage.",
+            ja: "不明なコマンド '{0}' です。使い方は 'bglyph --help' を参照してください。",
+        },
+        Entry {
+            key: "err.missing_arg",
+            en: "Missing required argument '{0}'.",
+            ja: "必須引数 '{0}' が指定されていません。",
+        },
+        Entry {
+            key: "err.file_not_found",
+            en: "File not found: '{0}'.",
+            ja: "ファイルが見つかりません: '{0}'。",
+        },
+        Entry {
+            key: "err.io_failed",
+            en: "File I/O failed at '{0}': {1}.",
+            ja: "'{0}' のファイル入出力に失敗しました: {1}。",
+        },
+        Entry {
+            key: "err.json_parse",
+            en: "Invalid UTF-8 JSON in '{0}': {1}.",
+            ja: "'{0}' の JSON 解析に失敗しました: {1}。",
+        },
+        Entry {
+            key: "diag.schema_version",
+            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1.",
+            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1 に対応しています。",
+        },
+        Entry {
+            key: "diag.schema_version.fix",
+            en: "Set \"schemaVersion\": 1 or upgrade BloodyGlyphantom without overwriting the file.",
+            ja: "ファイルを上書きせず、\"schemaVersion\": 1 を使用するか新しいバージョンを利用してください。",
+        },
+        Entry {
+            key: "diag.empty_family",
+            en: "font.family must not be empty.",
+            ja: "font.family が空です。",
+        },
+        Entry {
+            key: "diag.empty_family.fix",
+            en: "Specify a distinct derivative family name such as \"Archive Seven\".",
+            ja: "元書体と区別できる派生ファミリー名（例: \"Archive Seven\"）を指定してください。",
+        },
+        Entry {
+            key: "diag.same_family_as_base",
+            en: "Derivative font.family '{0}' is identical to the base font family; many font licenses (such as SIL OFL with Reserved Font Names) and OS caches require a distinct derivative name.",
+            ja: "font.family '{0}' がベース書体名と同一です。予約フォント名を含むライセンス（SIL OFL 等）や OS キャッシュとの衝突を避けるため、異なる名前を推奨します。",
+        },
+        Entry {
+            key: "diag.same_family_as_base.fix",
+            en: "Choose a distinct family name for the generated font.",
+            ja: "元書体と区別できる別のファミリー名を設定してください。",
+        },
+        Entry {
+            key: "diag.unsafe_rel_path",
+            en: "Asset path '{0}' must be a project-relative path and must not escape the project directory.",
+            ja: "素材パス '{0}' はプロジェクト基準の相対パスである必要があり、親ディレクトリ外を参照できません。",
+        },
+        Entry {
+            key: "diag.unsafe_rel_path.fix",
+            en: "Place the asset inside the project directory (for example 'assets/file.png') and reference it with a relative path.",
+            ja: "素材をプロジェクト内の 'assets/' 等に配置し、相対パスで指定してください。",
+        },
+        Entry {
+            key: "diag.base_not_found",
+            en: "Base font file '{0}' does not exist.",
+            ja: "ベースフォント '{0}' が見つかりません。",
+        },
+        Entry {
+            key: "diag.base_not_found.fix",
+            en: "Place a static TrueType (.ttf) file at '{0}' or update font.base.",
+            ja: "静的な単体 TrueType (.ttf) を '{0}' に配置するか、font.base を修正してください。",
+        },
+        Entry {
+            key: "diag.base_ttc",
+            en: "Base font '{0}' is a TrueType Collection (.ttc), which is not supported in v1.",
+            ja: "ベースフォント '{0}' は TrueType Collection (.ttc) のため対応外です。",
+        },
+        Entry {
+            key: "diag.base_cff",
+            en: "Base font '{0}' uses OpenType-CFF/CFF2 PostScript outlines instead of TrueType glyf/loca tables.",
+            ja: "ベースフォント '{0}' は CFF/CFF2 輪郭のフォントです。glyf/loca を持つ静的 TrueType (.ttf) を使用してください。",
+        },
+        Entry {
+            key: "diag.base_variable",
+            en: "Base font '{0}' is a variable font (contains fvar/gvar tables), which is not supported in v1.",
+            ja: "ベースフォント '{0}' は可変フォント（fvar/gvar を含む）のため対応外です。",
+        },
+        Entry {
+            key: "diag.base_web",
+            en: "Base font '{0}' is a WOFF/WOFF2 container rather than a standalone static .ttf.",
+            ja: "ベースフォント '{0}' は WOFF/WOFF2 形式です。元の静的 TrueType (.ttf) を指定してください。",
+        },
+        Entry {
+            key: "diag.base_format.fix",
+            en: "Provide a horizontal, standalone static TrueType (.ttf) font with glyf and loca tables.",
+            ja: "横組み用の単体・静的 TrueType (.ttf, glyf/loca 形式) を指定してください。",
+        },
+        Entry {
+            key: "diag.base_corrupt",
+            en: "Base font '{0}' could not be parsed: {1}.",
+            ja: "ベースフォント '{0}' を読み取れませんでした: {1}。",
+        },
+        Entry {
+            key: "diag.dup_rule_id",
+            en: "Duplicate rule ID '{0}'. Every rule must have a unique stable ID.",
+            ja: "ルール ID '{0}' が重複しています。すべてのルールに一意の安定 ID を設定してください。",
+        },
+        Entry {
+            key: "diag.dup_rule_id.fix",
+            en: "Rename one of the duplicate rules so each ID is unique.",
+            ja: "重複している一方のルール ID を別の名前に変更してください。",
+        },
+        Entry {
+            key: "diag.empty_rule_id",
+            en: "Rule ID must not be empty.",
+            ja: "ルール ID を空にすることはできません。",
+        },
+        Entry {
+            key: "diag.empty_trigger",
+            en: "Trigger input for rule '{0}' must not be empty.",
+            ja: "ルール '{0}' の入力トリガーが空です。",
+        },
+        Entry {
+            key: "diag.empty_trigger.fix",
+            en: "Enter a literal word or phrase of at least 1 character, or disable/remove the rule.",
+            ja: "1文字以上のリテラル語句を入力するか、ルールを無効化または削除してください。",
+        },
+        Entry {
+            key: "diag.multiline_trigger",
+            en: "Trigger input for rule '{0}' contains a line break. Single triggers across line breaks are not supported by OpenType run shaping.",
+            ja: "ルール '{0}' の入力トリガーに改行が含まれています。改行をまたぐ単一トリガーは OpenType の区間組版では対象外です。",
+        },
+        Entry {
+            key: "diag.multiline_trigger.fix",
+            en: "Remove line breaks or split into separate per-line rules.",
+            ja: "改行を取り除くか、行ごとの別ルールに分割してください。",
+        },
+        Entry {
+            key: "diag.trigger_too_long",
+            en: "Trigger input for rule '{0}' has {1} glyphs, exceeding the maximum supported ligature length ({2}).",
+            ja: "ルール '{0}' の入力トリガーが {1} 字形あり、上限（{2} 字形）を超えています。",
+        },
+        Entry {
+            key: "diag.trigger_too_long.fix",
+            en: "Shorten the trigger phrase to {0} characters or fewer.",
+            ja: "入力トリガーを {0} 文字以内に短くしてください。",
+        },
+        Entry {
+            key: "diag.dup_trigger",
+            en: "Duplicate enabled trigger '{0}' in rules '{1}' and '{2}'.",
+            ja: "有効な入力トリガー '{0}' がルール '{1}' と '{2}' で重複しています。",
+        },
+        Entry {
+            key: "diag.dup_trigger.fix",
+            en: "Disable or remove one of the conflicting rules, or give them distinct trigger strings.",
+            ja: "片方のルールを無効化・削除するか、異なるトリガー語句に変更してください。",
+        },
+        Entry {
+            key: "diag.gid_collision",
+            en: "Triggers '{0}' (rule '{1}') and '{2}' (rule '{3}') map to the exact same base glyph sequence.",
+            ja: "トリガー '{0}'（ルール '{1}'）と '{2}'（ルール '{3}'）がベース書体上で同一の GID 列に解決されます。",
+        },
+        Entry {
+            key: "diag.missing_input_glyph",
+            en: "Character '{0}' (U+{1}) in trigger of rule '{2}' is missing from the base font cmap.",
+            ja: "ルール '{2}' の入力トリガーに含まれる文字 '{0}' (U+{1}) がベース書体に収録されていません（欠字）。",
+        },
+        Entry {
+            key: "diag.missing_output_glyph",
+            en: "Character '{0}' (U+{1}) in output of rule '{2}' is missing from the base font cmap.",
+            ja: "ルール '{2}' の出力に含まれる文字 '{0}' (U+{1}) がベース書体に収録されていません（欠字）。",
+        },
+        Entry {
+            key: "diag.missing_glyph.fix",
+            en: "Replace the missing character or switch to a base font that covers U+{0}.",
+            ja: "別の表記に置き換えるか、U+{0} を収録したベース書体を使用してください。",
+        },
+        Entry {
+            key: "diag.overlap_prefix",
+            en: "Trigger '{0}' (rule '{1}') is a prefix of '{2}' (rule '{3}'). At the same start position, '{2}' wins; typing '{0}' reacts immediately until completed to '{2}'.",
+            ja: "トリガー '{0}'（ルール '{1}'）は '{2}'（ルール '{3}'）の先頭と重なっています。同一開始位置では長い '{2}' が優先されますが、入力途中の '{0}' の時点で先に反応します（例: 「{2}」）。",
+        },
+        Entry {
+            key: "diag.overlap_chain",
+            en: "Suffix of trigger '{0}' (rule '{1}') overlaps prefix of '{2}' (rule '{3}'). In combined text '{4}', left-to-right matching fires '{0}' first.",
+            ja: "トリガー '{0}'（ルール '{1}'）の末尾と '{2}'（ルール '{3}'）の先頭が重なっています。連結文「{4}」では左からの単一走査により '{0}' が先に成立します。",
+        },
+        Entry {
+            key: "diag.overlap.fix",
+            en: "Verify the sample phrase in the preview pane or choose non-overlapping trigger phrases.",
+            ja: "プレビュー欄で作例の挙動を確認するか、重ならない語句に調整してください。",
+        },
+        Entry {
+            key: "diag.mixed_script",
+            en: "Trigger '{0}' (rule '{1}') mixes multiple scripts or spaces; browsers and rich-text editors often split CJK and Latin runs, preventing cross-script ligatures.",
+            ja: "ルール '{1}' のトリガー '{0}' は日本語（漢字・かな）と英数字または空白が混在しています。ブラウザや実アプリでは用字系ごとに組版区間（run）が分割され、反応しない場合があります。",
+        },
+        Entry {
+            key: "diag.mixed_script.fix",
+            en: "Prefer a single-script trigger such as '{0}' or test every target app carefully.",
+            ja: "同一用字系のみの代替表記（例: '{0}'）にするか、対象環境での実アプリ検証を行ってください。",
+        },
+        Entry {
+            key: "diag.kanji_kana_run",
+            en: "Trigger '{0}' (rule '{1}') mixes Kanji (Han) and Kana; Core Text and Safari shape it as one run, whereas Chromium/Blink splits Han and Kana into separate shaping runs.",
+            ja: "ルール '{1}' のトリガー '{0}' は漢字とかな（ひらがな／カタカナ）が混在しています。Core Text や Safari では単一区間として反応しますが、Chromium 系ブラウザ（Blink）では漢字とかなで組版区間が分割されるため反応しない場合があります。",
+        },
+        Entry {
+            key: "diag.kanji_kana_run.fix",
+            en: "If targeting Chromium web browsers, consider an all-Kanji or all-Kana trigger phrase.",
+            ja: "Chromium 系ブラウザでの Web 表示も対象にする場合は、漢字のみ（例: 旧市庁舎）またはかなのみのトリガー語句も検討してください。",
+        },
+        Entry {
+            key: "diag.norm_combining",
+            en: "Trigger '{0}' (rule '{1}') contains combining or variation codepoints; NFC and NFD text have different Unicode sequences and are not conflated automatically.",
+            ja: "ルール '{1}' のトリガー '{0}' に合成文字または異体字セレクタが含まれています。NFC と NFD は暗黙に同一視されないため、入力環境によって一致しない場合があります。",
+        },
+        Entry {
+            key: "diag.norm_variant",
+            en: "Trigger '{0}' (rule '{1}') has case, width, or kana-script variants that are NOT matched implicitly (for example '{2}').",
+            ja: "ルール '{1}' のトリガー '{0}' は大小文字・全半角・ひらがな／カタカナを暗黙に同一視しません（例: '{2}' は未登録ならそのまま表示されます）。",
+        },
+        Entry {
+            key: "diag.norm_variant.fix",
+            en: "Add an explicit separate rule if '{0}' should also trigger.",
+            ja: "表記ゆれ（例: '{0}'）も反応させたい場合は、明示的に別ルールとして追加してください。",
+        },
+        Entry {
+            key: "diag.empty_output",
+            en: "Output value for rule '{0}' must not be empty.",
+            ja: "ルール '{0}' の出力値が空です。",
+        },
+        Entry {
+            key: "diag.output_too_long",
+            en: "Output text for rule '{0}' expands to {1} glyphs, exceeding the safe single-glyph GSUB expansion limit ({2}).",
+            ja: "ルール '{0}' の出力文が {1} 字形あり、GSUB 単一展開の上限（{2} 字形）を超えています。途中で黙って切り詰めることはしません。",
+        },
+        Entry {
+            key: "diag.output_too_long.fix",
+            en: "Shorten the output text to {0} characters or fewer, or encode long content in a URL/QR rule.",
+            ja: "出力文を {0} 文字以内に収めるか、長文は URL や QR ルールの利用を検討してください。",
+        },
+        Entry {
+            key: "diag.url_scheme",
+            en: "URL output '{0}' in rule '{1}' does not start with 'https://' or 'http://'. Remember URL outputs render visual glyphs only and do not create clickable links.",
+            ja: "ルール '{1}' の URL 出力 '{0}' が 'https://' または 'http://' で始まっていません。URL 出力は表示用の字形列であり、自動リンクにはなりません。",
+        },
+        Entry {
+            key: "diag.image_missing",
+            en: "Image asset '{0}' for rule '{1}' was not found.",
+            ja: "ルール '{1}' の画像素材 '{0}' が見つかりません。",
+        },
+        Entry {
+            key: "diag.image_format",
+            en: "Image asset '{0}' for rule '{1}' must be a PNG or JPEG file.",
+            ja: "ルール '{1}' の画像素材 '{0}' は PNG または JPEG 形式である必要があります。",
+        },
+        Entry {
+            key: "diag.image_corrupt",
+            en: "Image asset '{0}' for rule '{1}' could not be decoded.",
+            ja: "ルール '{1}' の画像素材 '{0}' をデコードできませんでした（壊れた画像データ）。",
+        },
+        Entry {
+            key: "diag.image_empty",
+            en: "Image '{0}' in rule '{1}' became completely white at threshold {2}.",
+            ja: "ルール '{1}' の画像 '{0}' がしきい値 {2} で完全に白（黒画素ゼロ）になりました。",
+        },
+        Entry {
+            key: "diag.image_empty.fix",
+            en: "Increase threshold (for example toward 180-220) so dark lines are captured.",
+            ja: "暗い線が抽出されるよう、しきい値（threshold）をより大きな値（例: 180〜220）に上げてください。",
+        },
+        Entry {
+            key: "diag.image_complex",
+            en: "Image '{0}' in rule '{1}' produced {2} vertices across {3} contours; intricate halftones increase font size and slow rasterization.",
+            ja: "ルール '{1}' の画像 '{0}' から {3} 輪郭・{2} 頂点が生成されました。頂点数や面積が極端に大きいとフォントサイズ増大や描画負荷の原因になります。",
+        },
+        Entry {
+            key: "diag.image_complex.fix",
+            en: "Use high-contrast line art, crop margins, or simplify fine textures before importing.",
+            ja: "高コントラストな線画・見取り図に加工するか、余白のトリミングや縮小を行ってください。",
+        },
+        Entry {
+            key: "diag.qr_too_large",
+            en: "QR value in rule '{0}' ({1} bytes) exceeds maximum QR capacity at ECC '{2}'.",
+            ja: "ルール '{0}' の QR データ（{1} バイト）が誤り訂正レベル '{2}' の最大容量を超えています。",
+        },
+        Entry {
+            key: "diag.qr_too_large.fix",
+            en: "Shorten the QR string/URL or lower ECC from H/Q to M/L.",
+            ja: "URL・文字列を短くするか、誤り訂正レベル（ecc）を M または L に下げてください。",
+        },
+        Entry {
+            key: "diag.conflict",
+            en: "Revision conflict: proposal expects baseRevision '{0}', but current project revision is '{1}'.",
+            ja: "revision の競合: 提案の baseRevision は '{0}' ですが、現在のプロジェクトの revision は '{1}' です。",
+        },
+        Entry {
+            key: "diag.conflict.fix",
+            en: "Run 'bglyph inspect project.json --json' to read the latest revision and regenerate or rebase the proposal.",
+            ja: "'bglyph inspect project.json --json' で最新の revision を取得し、変更案を再作成してください。",
+        },
+        Entry {
+            key: "diag.unknown_rule_id",
+            en: "Operation references non-existent rule ID '{0}'.",
+            ja: "変更操作が存在しないルール ID '{0}' を参照しています。",
+        },
+        Entry {
+            key: "diag.undo_unavailable",
+            en: "No undo snapshot is available for this project, or the project was edited after the last apply.",
+            ja: "取り消し用の履歴が存在しないか、直前の適用後にプロジェクトが変更されています。",
+        },
+        Entry {
+            key: "gui.title",
+            en: "BloodyGlyphantom",
+            ja: "BloodyGlyphantom（ブラッディグリファントム）",
+        },
+        Entry {
+            key: "gui.new_project",
+            en: "New Sample",
+            ja: "新規サンプル",
+        },
+        Entry {
+            key: "gui.open",
+            en: "Open...",
+            ja: "開く...",
+        },
+        Entry {
+            key: "gui.save",
+            en: "Save",
+            ja: "保存",
+        },
+        Entry {
+            key: "gui.save_as",
+            en: "Save As...",
+            ja: "別名保存...",
+        },
+        Entry {
+            key: "gui.reload",
+            en: "Reload",
+            ja: "再読込",
+        },
+        Entry {
+            key: "gui.undo",
+            en: "Undo",
+            ja: "取り消し",
+        },
+        Entry {
+            key: "gui.redo",
+            en: "Redo",
+            ja: "やり直し",
+        },
+        Entry {
+            key: "gui.validate",
+            en: "Validate",
+            ja: "検証",
+        },
+        Entry {
+            key: "gui.export",
+            en: "Export TTF + WOFF2",
+            ja: "TTF + WOFF2 書き出し",
+        },
+        Entry {
+            key: "gui.status.saved",
+            en: "Saved",
+            ja: "保存済み",
+        },
+        Entry {
+            key: "gui.status.unsaved",
+            en: "Unsaved changes",
+            ja: "未保存の変更あり",
+        },
+        Entry {
+            key: "gui.rules.heading",
+            en: "Rules",
+            ja: "ルール一覧",
+        },
+        Entry {
+            key: "gui.rules.search",
+            en: "Filter rules...",
+            ja: "ルールを検索...",
+        },
+        Entry {
+            key: "gui.rules.add",
+            en: "+ Add",
+            ja: "+ 追加",
+        },
+        Entry {
+            key: "gui.rules.dup",
+            en: "Duplicate",
+            ja: "複製",
+        },
+        Entry {
+            key: "gui.rules.delete",
+            en: "Delete",
+            ja: "削除",
+        },
+        Entry {
+            key: "gui.editor.heading",
+            en: "Rule Editor",
+            ja: "ルール編集",
+        },
+        Entry {
+            key: "gui.editor.id",
+            en: "Rule ID",
+            ja: "ルール ID",
+        },
+        Entry {
+            key: "gui.editor.enabled",
+            en: "Enabled",
+            ja: "有効",
+        },
+        Entry {
+            key: "gui.editor.trigger",
+            en: "Trigger Phrase (Literal)",
+            ja: "反応する言葉（リテラル入力語）",
+        },
+        Entry {
+            key: "gui.editor.type",
+            en: "Output Kind",
+            ja: "出力の種類",
+        },
+        Entry {
+            key: "gui.editor.text_val",
+            en: "Replacement Text",
+            ja: "現れる文章",
+        },
+        Entry {
+            key: "gui.editor.url_val",
+            en: "Display URL (visual glyphs only)",
+            ja: "表示する URL（字形列のみ・自動リンクなし）",
+        },
+        Entry {
+            key: "gui.editor.img_path",
+            en: "Image Path (PNG/JPEG)",
+            ja: "画像パス（PNG/JPEG 相対パス）",
+        },
+        Entry {
+            key: "gui.editor.pick_asset",
+            en: "Choose File...",
+            ja: "素材を選択...",
+        },
+        Entry {
+            key: "gui.editor.threshold",
+            en: "Binarize Threshold",
+            ja: "二値化しきい値",
+        },
+        Entry {
+            key: "gui.editor.qr_val",
+            en: "QR Payload / URL",
+            ja: "QR コードに埋め込む文字列・URL",
+        },
+        Entry {
+            key: "gui.editor.qr_ecc",
+            en: "QR Error Correction",
+            ja: "QR 誤り訂正レベル",
+        },
+        Entry {
+            key: "gui.preview.heading",
+            en: "Live Font Shaping Preview (Core Text)",
+            ja: "実フォント組版プレビュー（Core Text 直接描画）",
+        },
+        Entry {
+            key: "gui.preview.mode_word",
+            en: "Try Phrase",
+            ja: "一語を試す",
+        },
+        Entry {
+            key: "gui.preview.mode_doc",
+            en: "Paste Manuscript",
+            ja: "原稿を貼る",
+        },
+        Entry {
+            key: "gui.preview.liga",
+            en: "Ligatures (liga)",
+            ja: "合字（liga）",
+        },
+        Entry {
+            key: "gui.preview.compare",
+            en: "Compare Base Font",
+            ja: "元書体と比較",
+        },
+        Entry {
+            key: "gui.preview.dark_bg",
+            en: "Dark Canvas",
+            ja: "暗色背景",
+        },
+        Entry {
+            key: "gui.preview.size",
+            en: "Size (px)",
+            ja: "文字サイズ (px)",
+        },
+        Entry {
+            key: "gui.proposals.heading",
+            en: "AI / CLI Proposals",
+            ja: "AI・CLI 変更提案",
+        },
+        Entry {
+            key: "gui.proposals.load",
+            en: "Load Proposal...",
+            ja: "提案を読込...",
+        },
+        Entry {
+            key: "gui.proposals.trial",
+            en: "Trial-Build Selected",
+            ja: "選択分を仮ビルド",
+        },
+        Entry {
+            key: "gui.proposals.apply",
+            en: "Apply Selected",
+            ja: "選択分を適用",
+        },
+        Entry {
+            key: "gui.proposals.reject",
+            en: "Dismiss",
+            ja: "却下",
+        },
+        Entry {
+            key: "gui.ext_conflict.banner",
+            en: "External change detected on disk while you have unsaved edits. Your edits are preserved: Compare, Reload from disk, or Save As.",
+            ja: "未保存の編集がある状態で外部からのファイル変更を検出しました。編集内容は保持されています。比較・再読込・別名保存から選んでください。",
+        },
+        Entry {
+            key: "gui.settings.lang",
+            en: "UI Language",
+            ja: "表示言語",
+        },
+    ]
+}
+
+/// Looks up a localized template string by key, falling back to English if missing.
+pub fn tr(lang: Lang, key: str) -> str {
+    let entries = catalog()
+    for e in entries {
+        if e.key == key {
+            return match lang {
+                .Ja => if e.ja.is_empty() { e.en.clone() } else { e.ja.clone() },
+                .En => e.en.clone(),
+            }
+        }
+    }
+    key.clone()
+}
+
+/// Formats a localized message replacing `{0}`, `{1}`, `{2}`, `{3}`, `{4}` with `args`.
+pub fn fmt(lang: Lang, key: str, args: [str]) -> str {
+    let s = tr(lang, key)
+    for i in 0..args.len() {
+        let token = "{$i}"
+        s = s.replace(token, args[i])
+    }
+    s
+}

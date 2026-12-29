@@ -1,0 +1,1135 @@
+namespace bglyph.cli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_INPUT_ERROR: u8 = 2
+pub const EXIT_DEPENDENCY_MISSING: u8 = 3
+pub const EXIT_CONFLICT: u8 = 4
+pub const EXIT_BUILD_FAILED: u8 = 5
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn read_stdin_text() -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            _ => return .Err("stdin read error"),
+        }
+        if n == 0 {
+            break
+        }
+    }
+    let s = buf.to_str() catch {
+        _ => return .Err("stdin is not valid UTF-8"),
+    }
+    .Ok(s)
+}
+
+priv fn emit_json_envelope(
+    ok: bool,
+    command: str,
+    exit_code: u8,
+    revision: str,
+    diags: [bglyph.model.Diagnostic],
+    artifacts: [str],
+    data_raw_json: Option<str>,
+) needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", ok)
+        w.field_str("command", command)
+        w.field_u64("exitCode", exit_code.to_u64())
+        w.field_str("revision", revision)
+        w.key("diagnostics")
+        w.array { mut w =>
+            for d in diags {
+                bglyph.collab.write_diagnostic_json(mut w, d)
+            }
+        }
+        w.key("artifacts")
+        w.array { mut w =>
+            for a in artifacts {
+                w.str(a)
+            }
+        }
+        if data_raw_json is .Some(raw) {
+            let _ = try w.field_raw("data", raw)
+        } else {
+            w.key("data")
+            w.object { mut _w => {} }
+        }
+    }
+    let compact = w.finish()
+    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+    write_stdout("$pretty\n")
+}
+
+priv fn print_human_diagnostics(diags: [bglyph.model.Diagnostic], to_stderr: bool) needs { std.sys.Stdio } {
+    for d in diags {
+        let sev = match d.severity {
+            .Error => "ERROR",
+            .Warning => "WARN",
+            .Info => "INFO",
+        }
+        let loc = if !d.rule_id.is_empty() && !d.field.is_empty() {
+            " (rule=${d.rule_id}, field=${d.field})"
+        } else if !d.rule_id.is_empty() {
+            " (rule=${d.rule_id})"
+        } else if !d.field.is_empty() {
+            " (field=${d.field})"
+        } else {
+            ""
+        }
+        let line = "[$sev ${d.code}]$loc: ${d.message}"
+        if to_stderr {
+            write_stderr_line(line)
+            if !d.suggestion.is_empty() {
+                write_stderr_line("  -> ${d.suggestion}")
+            }
+        } else {
+            write_stdout("$line\n")
+            if !d.suggestion.is_empty() {
+                write_stdout("  -> ${d.suggestion}\n")
+            }
+        }
+    }
+}
+
+priv fn load_project_from_disk(
+    project_path: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(str, bglyph.model.Project, str), bglyph.model.Diagnostic> needs { std.sys.Fs } {
+    let exists = (try std.sys.Fs.exists(project_path)).ok() ?? false
+    if !exists {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PROJECT_NOT_FOUND",
+            rule_id: "",
+            field: "project",
+            message: bglyph.i18n.fmt(lang, "err.file_not_found", [project_path.clone()]),
+            suggestion: "",
+        })
+    }
+    let text = std.sys.Fs.read_text(project_path) catch {
+        _ => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PROJECT_READ_ERROR",
+            rule_id: "",
+            field: "project",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [project_path.clone(), "UTF-8 read failed"]),
+            suggestion: "",
+        }),
+    }
+    let proj = match bglyph.model.parse_project_json(text, project_path, lang) {
+        .Ok(p) => p,
+        .Err(d) => return .Err(d),
+    }
+    let dir = bglyph.model.project_dir_of(project_path)
+    let rev = bglyph.model.compute_project_revision(dir.clone(), proj)
+    .Ok((dir, proj, rev))
+}
+
+priv fn fail_cli(
+    json_mode: bool,
+    command: str,
+    exit_code: u8,
+    rev: str,
+    diags: [bglyph.model.Diagnostic],
+) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        emit_json_envelope(false, command, exit_code, rev, diags, [], .None)
+    } else {
+        print_human_diagnostics(diags, true)
+    }
+    exit_code
+}
+
+priv fn single_error(code: str, field: str, msg: str) -> Vec<bglyph.model.Diagnostic> {
+    [bglyph.model.Diagnostic {
+        severity: .Error,
+        code: code.clone(),
+        rule_id: "",
+        field: field.clone(),
+        message: msg.clone(),
+        suggestion: "",
+    }]
+}
+
+priv fn parse_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Runs the CLI command given full `argv` (`std.os.args()`, which excludes `argv[0]` program name in Blood).
+pub fn run_cli(args: [str]) -> u8 needs {
+    std.sys.Host,
+    bglyph.platform.PlatformSys,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.DesktopSys,
+} {
+    // First scan global flags (--lang, --json, -h/--help, -V/--version) anywhere in args
+    let json_mode = false
+    let help_flag = false
+    let version_flag = false
+    let explicit_lang_raw: Option<str> = .None
+    let filtered: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok == "--json" {
+            json_mode = true
+            i += 1
+        } else if tok == "-h" || tok == "--help" {
+            help_flag = true
+            i += 1
+        } else if tok == "-V" || tok == "--version" {
+            version_flag = true
+            i += 1
+        } else if tok == "--lang" {
+            if i + 1 >= args.len() {
+                let def_lang = bglyph.i18n.detect_env_lang()
+                return fail_cli(
+                    json_mode,
+                    "root",
+                    EXIT_INPUT_ERROR,
+                    "",
+                    single_error("MISSING_OPTION_VALUE", "--lang", bglyph.i18n.fmt(def_lang, "err.missing_arg", ["--lang"])),
+                )
+            }
+            explicit_lang_raw = .Some(args[i + 1].clone())
+            i += 2
+        } else if tok.starts_with("--lang=") {
+            let val: view str = tok[7..]
+            explicit_lang_raw = .Some(val.to_owned())
+            i += 1
+        } else {
+            filtered.push(move tok)
+            i += 1
+        }
+    }
+
+    let explicit_lang: Option<bglyph.i18n.Lang> = if explicit_lang_raw is .Some(raw_l) {
+        let .Some(parsed_l) = bglyph.i18n.Lang.parse_strict(raw_l) else {
+            let fb_lang = bglyph.i18n.detect_env_lang()
+            return fail_cli(
+                json_mode,
+                "root",
+                EXIT_INPUT_ERROR,
+                "",
+                single_error("INVALID_LANG", "--lang", bglyph.i18n.fmt(fb_lang, "err.invalid_lang", [raw_l])),
+            )
+        }
+        .Some(parsed_l)
+    } else {
+        .None
+    }
+
+    let lang = explicit_lang ?? bglyph.i18n.detect_env_lang()
+
+    if version_flag {
+        if json_mode {
+            let dw = std.json.Writer.new()
+            dw.object { mut dw =>
+                dw.field_str("name", "BloodyGlyphantom")
+                dw.field_str("binary", "bglyph")
+                dw.field_str("version", "0.1.0")
+                dw.field_str("license", "MIT")
+            }
+            emit_json_envelope(true, "version", EXIT_OK, "", [], [], .Some(dw.finish()))
+        } else {
+            write_stdout("bglyph 0.1.0 (BloodyGlyphantom, MIT License)\n")
+        }
+        return EXIT_OK
+    }
+
+    if help_flag || filtered.is_empty() {
+        let summary = bglyph.i18n.tr(lang, "cli.help.summary")
+        let usage = bglyph.i18n.tr(lang, "cli.help.usage")
+        let lic = bglyph.i18n.fmt(lang, "cli.license.notice", ["OFL / Base Font License"])
+        let bound = bglyph.i18n.tr(lang, "cli.boundary.notice")
+        if json_mode {
+            let dw = std.json.Writer.new()
+            dw.object { mut dw =>
+                dw.field_str("summary", summary)
+                dw.field_str("usage", usage)
+            }
+            emit_json_envelope(true, "help", EXIT_OK, "", [], [], .Some(dw.finish()))
+        } else {
+            write_stdout("$summary\n\n$usage\n\n$lic\n\n$bound\n")
+        }
+        return if help_flag { EXIT_OK } else { EXIT_INPUT_ERROR }
+    }
+
+    let cmd = filtered[0].clone()
+    let sub = filtered.view_of()[1..filtered.len()]
+
+    match cmd {
+        "doctor" => cmd_doctor(json_mode),
+        "init" => cmd_init(sub, lang, json_mode),
+        "gui" => cmd_gui(sub, explicit_lang),
+        "inspect" => cmd_inspect(sub, lang, json_mode),
+        "validate" => cmd_validate(sub, lang, json_mode),
+        "propose" => cmd_propose(sub, lang, json_mode),
+        "diff" => cmd_diff(sub, lang, json_mode),
+        "preview" => cmd_preview(sub, lang, json_mode),
+        "apply" => cmd_apply(sub, lang, json_mode),
+        "undo" => cmd_undo(sub, lang, json_mode),
+        "build" => cmd_build(sub, lang, json_mode),
+        "verify" => cmd_verify(sub, lang, json_mode),
+        _ => fail_cli(
+            json_mode,
+            cmd.clone(),
+            EXIT_INPUT_ERROR,
+            "",
+            single_error("UNKNOWN_COMMAND", "command", bglyph.i18n.fmt(lang, "err.unknown_command", [cmd])),
+        ),
+    }
+}
+
+priv fn cmd_doctor(json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bglyph.platform.PlatformSys } {
+    let rep = bglyph.verify_font.run_doctor()
+    let code = if rep.ok { EXIT_OK } else { EXIT_DEPENDENCY_MISSING }
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.key("dependencies")
+            dw.array { mut dw =>
+                for it in rep.items {
+                    dw.object { mut dw =>
+                        dw.field_str("name", it.name)
+                        dw.field_bool("required", it.required)
+                        dw.field_bool("available", it.available)
+                        dw.field_str("detail", it.detail)
+                    }
+                }
+            }
+        }
+        emit_json_envelope(rep.ok, "doctor", code, "", [], [], .Some(dw.finish()))
+    } else {
+        for it in rep.items {
+            let mark = if it.available { "OK" } else if it.required { "MISSING" } else { "OPTIONAL" }
+            write_stdout("[$mark] ${it.name}: ${it.detail}\n")
+        }
+    }
+    code
+}
+
+priv fn cmd_init(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if sub.is_empty() {
+        return fail_cli(
+            json_mode,
+            "init",
+            EXIT_INPUT_ERROR,
+            "",
+            single_error("MISSING_OPERAND", "directory", bglyph.i18n.fmt(lang, "err.missing_arg", ["<directory>"])),
+        )
+    }
+    let dir = sub[0].clone()
+    match bglyph.verify_font.init_sample_project(dir.clone(), lang) {
+        .Ok(proj_path) => {
+            let loaded = load_project_from_disk(proj_path.clone(), lang)
+            let rev = if loaded is .Ok(t) { t.2 } else { "" }
+            let artifacts = [
+                proj_path.clone(),
+                std.path.join(dir.clone(), "assets/base.ttf"),
+                std.path.join(dir.clone(), "assets/OFL.txt"),
+                std.path.join(dir.clone(), "assets/plan.png"),
+                std.path.join(dir, "changes.example.json"),
+            ]
+            if json_mode {
+                let dw = std.json.Writer.new()
+                dw.object { mut dw =>
+                    dw.field_str("projectPath", proj_path)
+                }
+                emit_json_envelope(true, "init", EXIT_OK, rev, [], artifacts, .Some(dw.finish()))
+            } else {
+                write_stdout("Initialized BloodyGlyphantom sample project at '$proj_path' (revision: $rev)\n")
+            }
+            EXIT_OK
+        },
+        .Err(d) => fail_cli(json_mode, "init", EXIT_INPUT_ERROR, "", [d]),
+    }
+}
+
+priv fn cmd_gui(sub: [str], explicit_lang: Option<bglyph.i18n.Lang>) -> u8 needs {
+    std.sys.Host,
+    bglyph.platform.PlatformSys,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.DesktopSys,
+} {
+    let proj_opt: Option<str> = if sub.len() > 0 { .Some(sub[0].clone()) } else { .None }
+    bglyph.gui.run_desktop_gui(proj_opt, explicit_lang)
+}
+
+priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = if sub.len() > 0 { sub[0].clone() } else { "project.json" }
+    let (dir, proj, rev) = match load_project_from_disk(proj_path.clone(), lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "inspect", EXIT_INPUT_ERROR, "", [d]),
+    }
+    let vrep = bglyph.compiler.validate_project(dir, proj, lang)
+    let ok = !bglyph.model.has_errors(vrep.diagnostics)
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_str("projectPath", proj_path)
+            dw.field_str("revision", rev.clone())
+            let _ = try dw.field_raw("project", bglyph.model.encode_project_compact(proj))
+            if vrep.base_metadata is .Some(meta) {
+                dw.key("baseFont")
+                dw.object { mut dw =>
+                    dw.field_str("family", meta.family)
+                    dw.field_str("subfamily", meta.subfamily)
+                    dw.field_str("copyright", meta.copyright)
+                    dw.field_str("license", meta.license_description)
+                    dw.field_str("licenseUrl", meta.license_url)
+                }
+            }
+        }
+        emit_json_envelope(ok, "inspect", if ok { EXIT_OK } else { EXIT_INPUT_ERROR }, rev, vrep.diagnostics, [], .Some(dw.finish()))
+    } else {
+        write_stdout("Project:  $proj_path\n")
+        write_stdout("Revision: $rev\n")
+        write_stdout("Family:   ${proj.font.family}\n")
+        write_stdout("Base:     ${proj.font.base}\n")
+        if vrep.base_metadata is .Some(meta) {
+            let lic_lbl = if meta.license_description.is_empty() {
+                bglyph.i18n.tr(lang, "cli.license.unknown")
+            } else {
+                meta.license_description.clone()
+            }
+            write_stdout("Base Font Family:  ${meta.family}\n")
+            write_stdout("Base Font License: $lic_lbl\n")
+        }
+        write_stdout("Rules (${proj.rules.len()}):\n")
+        for r in proj.rules {
+            let st = if r.enabled { "on " } else { "off" }
+            write_stdout("  - [${r.id}] ($st) '${r.input}' -> ${r.output.kind_str()}\n")
+        }
+        print_human_diagnostics(vrep.diagnostics, false)
+    }
+    if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
+}
+
+priv fn parse_flag_value(args: [str], mut i: u64, flag: str, lang: bglyph.i18n.Lang) -> Result<str, bglyph.model.Diagnostic> {
+    let cur = args[i].clone()
+    let eq_prefix = "$flag="
+    if cur.starts_with(eq_prefix) {
+        let rest: view str = cur[eq_prefix.len()..]
+        return .Ok(rest.to_owned())
+    }
+    if i + 1 >= args.len() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "MISSING_OPTION_VALUE",
+            rule_id: "",
+            field: flag.clone(),
+            message: bglyph.i18n.fmt(lang, "err.missing_arg", [flag.clone()]),
+            suggestion: "",
+        })
+    }
+    i += 1
+    .Ok(args[i].clone())
+}
+
+priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = ""
+    let proposal_path: Option<str> = .None
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--proposal" || sub[i].starts_with("--proposal=") {
+            match parse_flag_value(sub, mut i, "--proposal", lang) {
+                .Ok(v) => proposal_path = .Some(v),
+                .Err(d) => return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+
+    let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, "", [d]),
+    }
+
+    let target_proj = if proposal_path is .Some(pp) {
+        let .Some(ptxt) = (try std.sys.Fs.read_text(pp)).ok() else {
+            return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, rev, single_error("PROPOSAL_NOT_FOUND", "--proposal", bglyph.i18n.fmt(lang, "err.file_not_found", [pp])))
+        }
+        let prop = match bglyph.collab.parse_proposal(ptxt, pp, lang) {
+            .Ok(p) => p,
+            .Err(d) => return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, rev, [d]),
+        }
+        if prop.base_revision != rev {
+            return fail_cli(json_mode, "validate", EXIT_CONFLICT, rev.clone(), [bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "REVISION_CONFLICT",
+                rule_id: "",
+                field: "baseRevision",
+                message: bglyph.i18n.fmt(lang, "diag.conflict", [prop.base_revision, rev]),
+                suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+            }])
+        }
+        let no_filter: Option<Vec<str>> = .None
+        match bglyph.collab.apply_ops_in_memory(proj, prop.operations, no_filter, lang) {
+            .Ok(pair) => pair.0,
+            .Err(d) => return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, rev, [d]),
+        }
+    } else {
+        proj
+    }
+
+    let rep = bglyph.compiler.validate_project(dir, target_proj, lang)
+    let ok = !bglyph.model.has_errors(rep.diagnostics)
+    let code = if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_u64("ruleCount", target_proj.rules.len())
+        }
+        emit_json_envelope(ok, "validate", code, rev, rep.diagnostics, [], .Some(dw.finish()))
+    } else {
+        print_human_diagnostics(rep.diagnostics, !ok)
+        if ok {
+            write_stdout("Validation succeeded (revision: $rev, rules: ${target_proj.rules.len()}).\n")
+        }
+    }
+    code
+}
+
+priv fn cmd_propose(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = ""
+    let changes_src = "-"
+    let out_path: Option<str> = .None
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--changes" || sub[i].starts_with("--changes=") {
+            match parse_flag_value(sub, mut i, "--changes", lang) {
+                .Ok(v) => changes_src = v,
+                .Err(d) => return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--out" || sub[i].starts_with("--out=") {
+            match parse_flag_value(sub, mut i, "--out", lang) {
+                .Ok(v) => out_path = .Some(v),
+                .Err(d) => return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") && sub[i] != "-" {
+            return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+
+    let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, "", [d]),
+    }
+
+    let changes_text = if changes_src == "-" {
+        match read_stdin_text() {
+            .Ok(s) => s,
+            .Err(msg) => return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, rev, single_error("STDIN_READ_ERROR", "--changes", msg)),
+        }
+    } else {
+        let .Some(t) = (try std.sys.Fs.read_text(changes_src)).ok() else {
+            return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, rev, single_error("CHANGES_NOT_FOUND", "--changes", bglyph.i18n.fmt(lang, "err.file_not_found", [changes_src.clone()])))
+        }
+        t
+    }
+
+    let req = match bglyph.collab.parse_change_request(changes_text, changes_src, lang) {
+        .Ok(r) => r,
+        .Err(d) => return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, rev, [d]),
+    }
+
+    let prop = match bglyph.collab.create_proposal(dir, proj, req, lang) {
+        .Ok(p) => p,
+        .Err(err_pair) => return fail_cli(json_mode, "propose", err_pair.0, rev, err_pair.1),
+    }
+
+    let encoded = bglyph.collab.encode_proposal_pretty(prop)
+    let artifacts: Vec<str> = []
+    if out_path is .Some(op) {
+        let parent = (try std.path.parent(op.clone())).ok() ?? ""
+        if !parent.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        if (try std.sys.Fs.write_atomic(op.clone(), std.bytes.of_str(encoded.clone()))).is_err() {
+            return fail_cli(json_mode, "propose", EXIT_INPUT_ERROR, rev, single_error("PROPOSAL_WRITE_ERROR", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [op, "atomic write failed"])))
+        }
+        artifacts.push(op)
+    }
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_str("proposalId", prop.proposal_id)
+            dw.field_str("baseRevision", prop.base_revision)
+            dw.field_u64("operationCount", prop.operations.len())
+            dw.key("changes")
+            dw.array { mut dw =>
+                for ch in prop.changes {
+                    bglyph.collab.write_rule_diff_json(mut dw, ch)
+                }
+            }
+        }
+        emit_json_envelope(true, "propose", EXIT_OK, rev, prop.diagnostics, artifacts, .Some(dw.finish()))
+    } else {
+        if artifacts.is_empty() {
+            write_stdout(encoded)
+        } else {
+            write_stdout("Created proposal '${prop.proposal_id}' at '${artifacts[0]}' (${prop.changes.len()} rule changes, baseRevision: $rev).\n")
+            print_human_diagnostics(prop.diagnostics, false)
+        }
+    }
+    EXIT_OK
+}
+
+priv fn cmd_diff(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = ""
+    let prop_path = ""
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--proposal" || sub[i].starts_with("--proposal=") {
+            match parse_flag_value(sub, mut i, "--proposal", lang) {
+                .Ok(v) => prop_path = v,
+                .Err(d) => return fail_cli(json_mode, "diff", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "diff", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+    if prop_path.is_empty() {
+        return fail_cli(json_mode, "diff", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--proposal", bglyph.i18n.fmt(lang, "err.missing_arg", ["--proposal"])))
+    }
+
+    let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "diff", EXIT_INPUT_ERROR, "", [d]),
+    }
+    let .Some(ptxt) = (try std.sys.Fs.read_text(prop_path)).ok() else {
+        return fail_cli(json_mode, "diff", EXIT_INPUT_ERROR, rev, single_error("PROPOSAL_NOT_FOUND", "--proposal", bglyph.i18n.fmt(lang, "err.file_not_found", [prop_path.clone()])))
+    }
+    let prop = match bglyph.collab.parse_proposal(ptxt, prop_path, lang) {
+        .Ok(p) => p,
+        .Err(d) => return fail_cli(json_mode, "diff", EXIT_INPUT_ERROR, rev, [d]),
+    }
+
+    let summary = bglyph.collab.diff_proposal(dir, proj, prop, lang)
+    let ok = !summary.is_conflict && !bglyph.model.has_errors(summary.diagnostics)
+    let code = if summary.is_conflict {
+        EXIT_CONFLICT
+    } else if ok {
+        EXIT_OK
+    } else {
+        EXIT_INPUT_ERROR
+    }
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_str("proposalId", prop.proposal_id)
+            dw.field_str("currentRevision", summary.current_revision)
+            dw.field_str("proposalBaseRevision", summary.proposal_base_revision)
+            dw.field_bool("conflict", summary.is_conflict)
+            dw.key("changes")
+            dw.array { mut dw =>
+                for ch in summary.changes {
+                    bglyph.collab.write_rule_diff_json(mut dw, ch)
+                }
+            }
+        }
+        emit_json_envelope(ok, "diff", code, rev, summary.diagnostics, [], .Some(dw.finish()))
+    } else {
+        write_stdout("Proposal '${prop.proposal_id}' against revision '$rev' (base: '${summary.proposal_base_revision}'):\n")
+        for ch in summary.changes {
+            write_stdout("  [${ch.op}] rule '${ch.rule_id}'\n")
+            if ch.before is .Some(b) {
+                write_stdout("    - before: input='${b.input}', type=${b.output.kind_str()}, enabled=${b.enabled}\n")
+            }
+            if ch.after is .Some(a) {
+                write_stdout("    + after:  input='${a.input}', type=${a.output.kind_str()}, enabled=${a.enabled}\n")
+            }
+        }
+        print_human_diagnostics(summary.diagnostics, !ok)
+    }
+    code
+}
+
+priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    bglyph.platform.PlatformSys,
+} {
+    let proj_path = ""
+    let prop_path: Option<str> = .None
+    let only_ids: Option<Vec<str>> = .None
+    let text_opt: Option<str> = .None
+    let out_png = ""
+    let size_px: u32 = 96
+    let liga_on = true
+    let dark_bg = false
+
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--proposal" || sub[i].starts_with("--proposal=") {
+            match parse_flag_value(sub, mut i, "--proposal", lang) {
+                .Ok(v) => prop_path = .Some(v),
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--only" || sub[i].starts_with("--only=") {
+            match parse_flag_value(sub, mut i, "--only", lang) {
+                .Ok(v) => only_ids = .Some(parse_csv_list(v)),
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--text" || sub[i].starts_with("--text=") {
+            match parse_flag_value(sub, mut i, "--text", lang) {
+                .Ok(v) => text_opt = .Some(v),
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--out" || sub[i].starts_with("--out=") {
+            match parse_flag_value(sub, mut i, "--out", lang) {
+                .Ok(v) => out_png = v,
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--size" || sub[i].starts_with("--size=") {
+            match parse_flag_value(sub, mut i, "--size", lang) {
+                .Ok(v) => {
+                    let .Some(parsed) = (try std.num.parse_u64(v)).ok() else {
+                        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_SIZE", "--size", "Invalid --size pixel value '$v'"))
+                    }
+                    if parsed < 12 || parsed > 1024 {
+                        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_SIZE", "--size", "--size must be between 12 and 1024"))
+                    }
+                    size_px = parsed.to_u32()
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--liga" || sub[i].starts_with("--liga=") {
+            match parse_flag_value(sub, mut i, "--liga", lang) {
+                .Ok(v) => match v {
+                    "on" | "true" | "1" => liga_on = true,
+                    "off" | "false" | "0" => liga_on = false,
+                    _ => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--liga", "Expected --liga on or off")),
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--bg" || sub[i].starts_with("--bg=") {
+            match parse_flag_value(sub, mut i, "--bg", lang) {
+                .Ok(v) => match v {
+                    "light" => dark_bg = false,
+                    "dark" => dark_bg = true,
+                    _ => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--bg", "Expected --bg light or dark")),
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+
+    if proj_path.is_empty() { proj_path = "project.json" }
+    let .Some(sample_text) = text_opt else {
+        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--text", bglyph.i18n.fmt(lang, "err.missing_arg", ["--text"])))
+    }
+    if out_png.is_empty() {
+        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--out", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out"])))
+    }
+    if !bglyph.platform.has_coretext() {
+        return fail_cli(json_mode, "preview", EXIT_DEPENDENCY_MISSING, "", single_error("RENDERER_UNAVAILABLE", "coretext", "Core Text rasterizer is unavailable on this host."))
+    }
+
+    let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+    }
+
+    let effective_proj = if prop_path is .Some(pp) {
+        let .Some(ptxt) = (try std.sys.Fs.read_text(pp)).ok() else {
+            return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, rev, single_error("PROPOSAL_NOT_FOUND", "--proposal", bglyph.i18n.fmt(lang, "err.file_not_found", [pp])))
+        }
+        let prop = match bglyph.collab.parse_proposal(ptxt, pp, lang) {
+            .Ok(p) => p,
+            .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, rev, [d]),
+        }
+        if prop.base_revision != rev {
+            return fail_cli(json_mode, "preview", EXIT_CONFLICT, rev.clone(), [bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "REVISION_CONFLICT",
+                rule_id: "",
+                field: "baseRevision",
+                message: bglyph.i18n.fmt(lang, "diag.conflict", [prop.base_revision, rev]),
+                suggestion: bglyph.i18n.tr(lang, "diag.conflict.fix"),
+            }])
+        }
+        match bglyph.collab.apply_ops_in_memory(proj, prop.operations, only_ids, lang) {
+            .Ok(pair) => pair.0,
+            .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, rev, [d]),
+        }
+    } else {
+        proj
+    }
+
+    let compiled = match bglyph.compiler.compile_project_fonts(dir, effective_proj, lang) {
+        .Ok(c) => c,
+        .Err(diags) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, diags),
+    }
+
+    let bg_rgb: u32 = if dark_bg { 0x181A1F } else { 0xFFFFFF }
+    let fg_rgb: u32 = if dark_bg { 0xF4F6FA } else { 0x000000 }
+
+    let bmp = bglyph.platform.render_coretext_rgba(
+        compiled.ttf_bytes,
+        sample_text.clone(),
+        size_px,
+        liga_on,
+        bg_rgb,
+        fg_rgb,
+    ) catch {
+        err => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("RENDER_FAILED", "--text", "Core Text rendering failed: $err")),
+    }
+
+    let shaped_gids = (try bglyph.platform.shape_coretext_gids(compiled.ttf_bytes, sample_text, liga_on)).ok() ?? []
+    let img_obj = image.Image { w: bmp.width, h: bmp.height, pixels: bmp.rgba }
+    let .Some(png_bytes) = (try image.png_encode(img_obj)).ok() else {
+        return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("PNG_ENCODE_FAILED", "--out", "PNG encoding failed"))
+    }
+
+    let parent = (try std.path.parent(out_png.clone())).ok() ?? ""
+    if !parent.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    if (try std.sys.Fs.write_atomic(out_png.clone(), png_bytes)).is_err() {
+        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, rev, single_error("PREVIEW_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [out_png, "write failed"])))
+    }
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_u64("width", bmp.width.to_u64())
+            dw.field_u64("height", bmp.height.to_u64())
+            dw.field_u64("sizePx", size_px.to_u64())
+            dw.field_bool("liga", liga_on)
+            dw.key("shapedGids")
+            dw.array { mut dw =>
+                for g in shaped_gids { dw.u64(g.to_u64()) }
+            }
+        }
+        emit_json_envelope(true, "preview", EXIT_OK, rev, compiled.diagnostics, [out_png], .Some(dw.finish()))
+    } else {
+        write_stdout("Wrote rendered font preview (${bmp.width}x${bmp.height} px, ${shaped_gids.len()} glyphs) to '$out_png'.\n")
+    }
+    EXIT_OK
+}
+
+priv fn cmd_apply(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = ""
+    let prop_path = ""
+    let only_ids: Option<Vec<str>> = .None
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--proposal" || sub[i].starts_with("--proposal=") {
+            match parse_flag_value(sub, mut i, "--proposal", lang) {
+                .Ok(v) => prop_path = v,
+                .Err(d) => return fail_cli(json_mode, "apply", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--only" || sub[i].starts_with("--only=") {
+            match parse_flag_value(sub, mut i, "--only", lang) {
+                .Ok(v) => only_ids = .Some(parse_csv_list(v)),
+                .Err(d) => return fail_cli(json_mode, "apply", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--dry-run" {
+            dry_run = true
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "apply", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+    if prop_path.is_empty() {
+        return fail_cli(json_mode, "apply", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--proposal", bglyph.i18n.fmt(lang, "err.missing_arg", ["--proposal"])))
+    }
+
+    let .Some(ptxt) = (try std.sys.Fs.read_text(prop_path)).ok() else {
+        return fail_cli(json_mode, "apply", EXIT_INPUT_ERROR, "", single_error("PROPOSAL_NOT_FOUND", "--proposal", bglyph.i18n.fmt(lang, "err.file_not_found", [prop_path.clone()])))
+    }
+    let prop = match bglyph.collab.parse_proposal(ptxt, prop_path, lang) {
+        .Ok(p) => p,
+        .Err(d) => return fail_cli(json_mode, "apply", EXIT_INPUT_ERROR, "", [d]),
+    }
+
+    match bglyph.collab.apply_proposal_locked(proj_path.clone(), prop, only_ids, dry_run, lang) {
+        .Ok(outcome) => {
+            let artifacts: Vec<str> = if dry_run { [] } else { [proj_path.clone()] }
+            if json_mode {
+                let dw = std.json.Writer.new()
+                dw.object { mut dw =>
+                    dw.field_bool("dryRun", outcome.dry_run)
+                    dw.field_str("previousRevision", outcome.previous_revision)
+                    dw.field_str("newRevision", outcome.new_revision)
+                    dw.key("appliedRuleIds")
+                    dw.array { mut dw =>
+                        for rid in outcome.applied_rule_ids { dw.str(rid) }
+                    }
+                }
+                emit_json_envelope(true, "apply", EXIT_OK, outcome.new_revision, outcome.diagnostics, artifacts, .Some(dw.finish()))
+            } else {
+                let mode_lbl = if dry_run { "Dry-run validated" } else { "Applied" }
+                write_stdout("$mode_lbl ${outcome.applied_rule_ids.len()} rule operation(s) on '$proj_path' (${outcome.previous_revision} -> ${outcome.new_revision}).\n")
+                print_human_diagnostics(outcome.diagnostics, false)
+            }
+            EXIT_OK
+        },
+        .Err(err_pair) => fail_cli(json_mode, "apply", err_pair.0, "", err_pair.1),
+    }
+}
+
+priv fn cmd_undo(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = ""
+    let dry_run = false
+    for tok in sub {
+        if tok == "--dry-run" {
+            dry_run = true
+        } else if tok.starts_with("-") {
+            return fail_cli(json_mode, "undo", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", tok.clone(), "Unknown option '$tok'"))
+        } else if proj_path.is_empty() {
+            proj_path = tok.clone()
+        }
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+
+    match bglyph.collab.undo_last_apply(proj_path.clone(), dry_run, lang) {
+        .Ok(revs) => {
+            if json_mode {
+                let dw = std.json.Writer.new()
+                dw.object { mut dw =>
+                    dw.field_bool("dryRun", dry_run)
+                    dw.field_str("revertedFromRevision", revs.0)
+                    dw.field_str("restoredRevision", revs.1.clone())
+                }
+                let arts: Vec<str> = if dry_run { [] } else { [proj_path] }
+                emit_json_envelope(true, "undo", EXIT_OK, revs.1, [], arts, .Some(dw.finish()))
+            } else {
+                write_stdout("Reverted '$proj_path' (${revs.0} -> ${revs.1}).\n")
+            }
+            EXIT_OK
+        },
+        .Err(err_pair) => fail_cli(json_mode, "undo", err_pair.0, "", err_pair.1),
+    }
+}
+
+priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let proj_path = ""
+    let out_dir = "dist"
+    let formats_raw = "ttf,woff2"
+
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--out" || sub[i].starts_with("--out=") {
+            match parse_flag_value(sub, mut i, "--out", lang) {
+                .Ok(v) => out_dir = v,
+                .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--format" || sub[i].starts_with("--format=") {
+            match parse_flag_value(sub, mut i, "--format", lang) {
+                .Ok(v) => formats_raw = v,
+                .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+
+    let want_ttf = false
+    let want_woff2 = false
+    for fmt_item in parse_csv_list(formats_raw) {
+        match std.text.ascii_lower_str(fmt_item) {
+            "ttf" => want_ttf = true,
+            "woff2" => want_woff2 = true,
+            other => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", single_error("UNSUPPORTED_FORMAT", "--format", "Unsupported build format '$other'; expected ttf and/or woff2")),
+        }
+    }
+    if !want_ttf && !want_woff2 {
+        return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", single_error("UNSUPPORTED_FORMAT", "--format", "At least one format (ttf or woff2) must be selected"))
+    }
+
+    let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
+    }
+
+    let compiled = match bglyph.compiler.compile_project_fonts(dir.clone(), proj, lang) {
+        .Ok(c) => c,
+        .Err(diags) => {
+            let code = if bglyph.model.has_errors(diags) { EXIT_INPUT_ERROR } else { EXIT_BUILD_FAILED }
+            return fail_cli(json_mode, "build", code, rev, diags)
+        },
+    }
+
+    if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
+        return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("DIST_DIR_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [out_dir, "mkdir failed"])))
+    }
+
+    let stem = bglyph.compiler.output_font_stem(proj.font.family)
+    let artifacts: Vec<str> = []
+
+    if want_ttf {
+        let p = std.path.join(out_dir.clone(), "$stem.ttf")
+        if (try std.sys.Fs.write_atomic(p.clone(), compiled.ttf_bytes)).is_err() {
+            return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
+        }
+        artifacts.push(p)
+    }
+    if want_woff2 {
+        let p = std.path.join(out_dir.clone(), "$stem.woff2")
+        if (try std.sys.Fs.write_atomic(p.clone(), compiled.woff2_bytes)).is_err() {
+            return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
+        }
+        artifacts.push(p)
+    }
+
+    let lic_files = bglyph.compiler.collect_distribution_license_files(dir, proj, compiled.base_metadata)
+    for lf in lic_files {
+        let lp = std.path.join(out_dir.clone(), lf.filename)
+        if (try std.sys.Fs.write_atomic(lp.clone(), lf.contents)).is_ok() {
+            artifacts.push(lp)
+        }
+    }
+
+    let base_lic_summary = if compiled.base_metadata.license_description.is_empty() {
+        bglyph.i18n.tr(lang, "cli.license.unknown")
+    } else {
+        compiled.base_metadata.license_description.clone()
+    }
+    let lic_banner = bglyph.i18n.fmt(lang, "cli.license.notice", [base_lic_summary.clone()])
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_str("family", proj.font.family)
+            dw.field_u64("activeRules", compiled.active_rule_count)
+            dw.field_u64("appendedGlyphs", compiled.appended_glyph_count)
+            dw.field_u64("ttfBytes", compiled.ttf_bytes.len())
+            dw.field_u64("woff2Bytes", compiled.woff2_bytes.len())
+            dw.field_str("baseFontCopyright", compiled.base_metadata.copyright)
+            dw.field_str("baseFontLicense", base_lic_summary)
+            dw.field_str("licenseNotice", lic_banner)
+        }
+        emit_json_envelope(true, "build", EXIT_OK, rev, compiled.diagnostics, artifacts, .Some(dw.finish()))
+    } else {
+        write_stdout("Built '${proj.font.family}' (${compiled.active_rule_count} active rules, +${compiled.appended_glyph_count} glyphs) -> '$out_dir':\n")
+        for a in artifacts {
+            write_stdout("  - $a\n")
+        }
+        write_stdout("\n$lic_banner\n")
+        print_human_diagnostics(compiled.diagnostics, false)
+    }
+    EXIT_OK
+}
+
+priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    bglyph.platform.PlatformSys,
+} {
+    let proj_path = ""
+    let out_dir = "dist"
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--out" || sub[i].starts_with("--out=") {
+            match parse_flag_value(sub, mut i, "--out", lang) {
+                .Ok(v) => out_dir = v,
+                .Err(d) => return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if proj_path.is_empty() {
+            proj_path = sub[i].clone()
+        }
+        i += 1
+    }
+    if proj_path.is_empty() { proj_path = "project.json" }
+
+    let (dir, proj, rev) = match load_project_from_disk(proj_path, lang) {
+        .Ok(t) => t,
+        .Err(d) => return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, "", [d]),
+    }
+
+    let rep = bglyph.verify_font.verify_built_fonts(dir, proj, out_dir, lang)
+    let code = if rep.ok { EXIT_OK } else { EXIT_BUILD_FAILED }
+
+    if json_mode {
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_bool("licensePreserved", rep.license_preserved)
+            dw.field_bool("ttfWoff2ShapingEqual", rep.ttf_woff2_shaping_equal)
+            dw.field_bool("harfbuzzChecked", rep.harfbuzz_checked)
+            dw.field_bool("otsChecked", rep.ots_checked)
+            dw.key("qrChecks")
+            dw.array { mut dw =>
+                for qc in rep.qr_checks {
+                    dw.object { mut dw =>
+                        dw.field_str("ruleId", qc.rule_id)
+                        dw.field_str("expected", qc.expected)
+                        dw.field_bool("px64", qc.px_64)
+                        dw.field_bool("px128", qc.px_128)
+                        dw.field_bool("px256", qc.px_256)
+                        dw.field_bool("px512", qc.px_512)
+                        dw.field_u64("recommendedMinPx", qc.recommended_min_px.to_u64())
+                    }
+                }
+            }
+        }
+        let arts = [rep.ttf_path, rep.woff2_path]
+        emit_json_envelope(rep.ok, "verify", code, rev, rep.diagnostics, arts, .Some(dw.finish()))
+    } else {
+        write_stdout("Verify '${proj.font.family}' (TTF: ${rep.ttf_path}, WOFF2: ${rep.woff2_path}):\n")
+        write_stdout("  License metadata preserved: ${rep.license_preserved}\n")
+        write_stdout("  TTF vs WOFF2 shaping equal: ${rep.ttf_woff2_shaping_equal}\n")
+        write_stdout("  HarfBuzz hb-shape checked:  ${rep.harfbuzz_checked}\n")
+        for qc in rep.qr_checks {
+            write_stdout("  QR [${qc.rule_id}] 64px=${qc.px_64} 128px=${qc.px_128} 256px=${qc.px_256} 512px=${qc.px_512} -> recommended >= ${qc.recommended_min_px}px\n")
+        }
+        print_human_diagnostics(rep.diagnostics, !rep.ok)
+    }
+    code
+}

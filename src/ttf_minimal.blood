@@ -1,0 +1,758 @@
+namespace bglyph.ttf_minimal
+
+@derive(Eq, Show)
+pub struct LigRule {
+    pub trigger_gids: Vec<u16>
+    pub target_gid: u16
+}
+
+@derive(Eq, Show)
+pub struct ExpandRule {
+    pub src_gid: u16
+    pub dst_gids: Vec<u16>
+}
+
+@derive(Eq, Show)
+pub struct SyntheticChar {
+    pub codepoint: u32
+    pub outline: bglyph.contour.GlyphOutline
+}
+
+@derive(Copy, Eq, Show)
+pub enum MinimalTtfError {
+    TooManyGlyphs
+    OffsetOverflow
+    InvalidTrigger
+    ContourFailure { err: bglyph.contour.ContourError }
+}
+
+/// Computes standard OpenType 32-bit big-endian padded table checksum.
+@overflow(wrap)
+pub fn sfnt_checksum(data: [u8]) -> u32 {
+    let sum: u32 = 0
+    let n = data.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = (data[i].to_u32() << 24)
+            | (data[i + 1].to_u32() << 16)
+            | (data[i + 2].to_u32() << 8)
+            | data[i + 3].to_u32()
+        sum += w
+        i += 4
+    }
+    if i < n {
+        let tail: u32 = 0
+        for k in 0..4u64 {
+            let b: u32 = if i + k < n { data[i + k].to_u32() } else { 0 }
+            tail = (tail << 8) | b
+        }
+        sum += tail
+    }
+    sum
+}
+
+pub struct RawTable {
+    pub tag: [u8; 4]
+    pub data: Vec<u8>
+}
+
+priv fn tag_u32(t: [u8; 4]) -> u32 {
+    (t[0].to_u32() << 24) | (t[1].to_u32() << 16) | (t[2].to_u32() << 8) | t[3].to_u32()
+}
+
+/// Assembles a complete TrueType (`0x00010000`) `sfnt` binary with sorted table directory,
+/// 4-byte padded tables, exact per-table checksums, and `head.checkSumAdjustment`.
+@overflow(wrap)
+pub fn assemble_sfnt(move tables: Vec<RawTable>) -> Vec<u8> {
+    let sorted = move tables
+    sorted.sort_by { a, b => tag_u32(a.tag).cmp(tag_u32(b.tag)) }
+
+    let num_tables = sorted.len().to_u16()
+    let pow2: u16 = 1
+    let entry_selector: u16 = 0
+    while pow2 * 2 <= num_tables {
+        pow2 *= 2
+        entry_selector += 1
+    }
+    let search_range: u16 = pow2 * 16
+    let range_shift: u16 = num_tables * 16 - search_range
+
+    let dir_size: u64 = 12 + sorted.len() * 16
+    let offsets: Vec<u32> = Vec.with_capacity(sorted.len())
+    let lengths: Vec<u32> = Vec.with_capacity(sorted.len())
+    let checksums: Vec<u32> = Vec.with_capacity(sorted.len())
+
+    let cursor = dir_size
+    let head_offset: Option<u64> = .None
+
+    for i in 0..sorted.len() {
+        let len = sorted[i].data.len()
+        if sorted[i].tag == b"head" && len >= 12 {
+            // Zero head.checkSumAdjustment (bytes 8..12) before computing checksums
+            sorted[i].data[8] = 0
+            sorted[i].data[9] = 0
+            sorted[i].data[10] = 0
+            sorted[i].data[11] = 0
+            head_offset = .Some(cursor)
+        }
+        offsets.push(cursor.to_u32())
+        lengths.push(len.to_u32())
+        checksums.push(sfnt_checksum(sorted[i].data))
+        let padded = (len + 3) & ~3u64
+        cursor += padded
+    }
+
+    let out = std.bytes.Bytes.with_capacity(cursor)
+    out.push_u32_be(0x00010000)
+    out.push_u16_be(num_tables)
+    out.push_u16_be(search_range)
+    out.push_u16_be(entry_selector)
+    out.push_u16_be(range_shift)
+
+    for i in 0..sorted.len() {
+        out.push_bytes(sorted[i].tag)
+        out.push_u32_be(checksums[i])
+        out.push_u32_be(offsets[i])
+        out.push_u32_be(lengths[i])
+    }
+
+    for i in 0..sorted.len() {
+        out.push_bytes(sorted[i].data)
+        let rem = sorted[i].data.len() & 3
+        if rem != 0 {
+            for _ in 0..(4 - rem) {
+                out.push_byte(0)
+            }
+        }
+    }
+
+    let vec = std.bytes.Bytes.into_vec(move out)
+    if head_offset is .Some(hoff) {
+        let whole_sum = sfnt_checksum(vec)
+        let adj: u32 = 0xB1B0AFBAu32 - whole_sum
+        vec[hoff + 8] = ((adj >> 24) & 0xFF).to_u8()
+        vec[hoff + 9] = ((adj >> 16) & 0xFF).to_u8()
+        vec[hoff + 10] = ((adj >> 8) & 0xFF).to_u8()
+        vec[hoff + 11] = (adj & 0xFF).to_u8()
+    }
+    vec
+}
+
+/// Builds a Coverage Format 1 table (`uint16` sorted unique GIDs).
+pub fn build_coverage_fmt1(gids: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + gids.len() * 2)
+    b.push_u16_be(1)
+    b.push_u16_be(gids.len().to_u16())
+    for g in gids {
+        b.push_u16_be(g)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a GSUB Lookup Type 4 (`LigatureSubstFormat1`) table, grouping by first GID and
+/// sorting candidates with the same first GID strictly by descending component length.
+pub fn build_lookup_type4(rules: [LigRule]) -> Vec<u8> fails { MinimalTtfError } {
+    // Collect rules with trigger_gids.len() >= 2
+    let multi: Vec<LigRule> = []
+    for r in rules {
+        if r.trigger_gids.len() >= 2 {
+            multi.push(r.clone())
+        }
+    }
+    // Sort by (first_gid ASC, trigger_len DESC, component_gids ASC)
+    multi.sort_by { a, b =>
+        let c0 = a.trigger_gids[0].cmp(b.trigger_gids[0])
+        if c0 != .Equal { return c0 }
+        let clen = b.trigger_gids.len().cmp(a.trigger_gids.len())
+        if clen != .Equal { return clen }
+        for k in 1..a.trigger_gids.len() {
+            let ck = a.trigger_gids[k].cmp(b.trigger_gids[k])
+            if ck != .Equal { return ck }
+        }
+        .Equal
+    }
+
+    let first_gids: Vec<u16> = []
+    let sets: Vec<Vec<LigRule>> = []
+    for r in move multi {
+        let fg = r.trigger_gids[0]
+        if first_gids.len() > 0 && first_gids[first_gids.len() - 1] == fg {
+            let last_idx = sets.len() - 1
+            sets[last_idx].push(move r)
+        } else {
+            first_gids.push(fg)
+            sets.push([move r])
+        }
+    }
+
+    // Build each LigatureSet table
+    let set_blobs: Vec<Vec<u8>> = Vec.with_capacity(sets.len())
+    for s in sets {
+        let lig_blobs: Vec<Vec<u8>> = Vec.with_capacity(s.len())
+        for lig in s {
+            let lb = std.bytes.Bytes.with_capacity(4 + (lig.trigger_gids.len() - 1) * 2)
+            lb.push_u16_be(lig.target_gid)
+            lb.push_u16_be(lig.trigger_gids.len().to_u16())
+            for k in 1..lig.trigger_gids.len() {
+                lb.push_u16_be(lig.trigger_gids[k])
+            }
+            lig_blobs.push(std.bytes.Bytes.into_vec(move lb))
+        }
+        let sb = std.bytes.Bytes.new()
+        sb.push_u16_be(lig_blobs.len().to_u16())
+        let off: u64 = 2 + lig_blobs.len() * 2
+        for lb in lig_blobs {
+            if off > 65535 { fail MinimalTtfError.OffsetOverflow }
+            sb.push_u16_be(off.to_u16())
+            off += lb.len()
+        }
+        for lb in lig_blobs {
+            sb.push_bytes(lb)
+        }
+        set_blobs.push(std.bytes.Bytes.into_vec(move sb))
+    }
+
+    let cov = build_coverage_fmt1(first_gids)
+    let sub_hdr_len: u64 = 6 + set_blobs.len() * 2
+    let cov_off = sub_hdr_len
+    let set_base = cov_off + cov.len()
+    if set_base > 65535 { fail MinimalTtfError.OffsetOverflow }
+
+    let sub = std.bytes.Bytes.new()
+    sub.push_u16_be(1) // substFormat = 1
+    sub.push_u16_be(cov_off.to_u16())
+    sub.push_u16_be(set_blobs.len().to_u16())
+    let cur = set_base
+    for sb in set_blobs {
+        if cur > 65535 { fail MinimalTtfError.OffsetOverflow }
+        sub.push_u16_be(cur.to_u16())
+        cur += sb.len()
+    }
+    sub.push_bytes(cov)
+    for sb in set_blobs {
+        sub.push_bytes(sb)
+    }
+
+    let sub_bytes = std.bytes.Bytes.into_vec(move sub)
+    // Wrap in Lookup Header (lookupType = 4, lookupFlag = 0, subTableCount = 1, subtableOffset = 8)
+    let lkp = std.bytes.Bytes.with_capacity(8 + sub_bytes.len())
+    lkp.push_u16_be(4)
+    lkp.push_u16_be(0)
+    lkp.push_u16_be(1)
+    lkp.push_u16_be(8)
+    lkp.push_bytes(sub_bytes)
+    std.bytes.Bytes.into_vec(move lkp)
+}
+
+/// Builds a GSUB Lookup Type 1 (`SingleSubstFormat2`) table mapping sorted source GIDs to target GIDs.
+pub fn build_lookup_type1(pairs: [(u16, u16)]) -> Vec<u8> fails { MinimalTtfError } {
+    let sorted = pairs.to_vec()
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+
+    let src_gids: Vec<u16> = Vec.with_capacity(sorted.len())
+    let dst_gids: Vec<u16> = Vec.with_capacity(sorted.len())
+    for p in sorted {
+        if src_gids.len() > 0 && src_gids[src_gids.len() - 1] == p.0 {
+            continue
+        }
+        src_gids.push(p.0)
+        dst_gids.push(p.1)
+    }
+
+    let cov = build_coverage_fmt1(src_gids)
+    let cov_off: u64 = 6 + dst_gids.len() * 2
+    if cov_off > 65535 { fail MinimalTtfError.OffsetOverflow }
+
+    let sub = std.bytes.Bytes.with_capacity(cov_off + cov.len())
+    sub.push_u16_be(2) // substFormat = 2
+    sub.push_u16_be(cov_off.to_u16())
+    sub.push_u16_be(dst_gids.len().to_u16())
+    for g in dst_gids {
+        sub.push_u16_be(g)
+    }
+    sub.push_bytes(cov)
+    let sub_bytes = std.bytes.Bytes.into_vec(move sub)
+
+    let lkp = std.bytes.Bytes.with_capacity(8 + sub_bytes.len())
+    lkp.push_u16_be(1)
+    lkp.push_u16_be(0)
+    lkp.push_u16_be(1)
+    lkp.push_u16_be(8)
+    lkp.push_bytes(sub_bytes)
+    std.bytes.Bytes.into_vec(move lkp)
+}
+
+/// Builds a GSUB Lookup Type 2 (`MultipleSubstFormat1`) table expanding intermediate GIDs into sequences.
+pub fn build_lookup_type2(expansions: [ExpandRule]) -> Vec<u8> fails { MinimalTtfError } {
+    let sorted: Vec<ExpandRule> = []
+    for e in expansions {
+        if e.dst_gids.len() >= 1 {
+            sorted.push(e.clone())
+        }
+    }
+    sorted.sort_by { a, b => a.src_gid.cmp(b.src_gid) }
+
+    let src_gids: Vec<u16> = Vec.with_capacity(sorted.len())
+    let seq_blobs: Vec<Vec<u8>> = Vec.with_capacity(sorted.len())
+    for e in sorted {
+        src_gids.push(e.src_gid)
+        let sq = std.bytes.Bytes.with_capacity(2 + e.dst_gids.len() * 2)
+        sq.push_u16_be(e.dst_gids.len().to_u16())
+        for g in e.dst_gids {
+            sq.push_u16_be(g)
+        }
+        seq_blobs.push(std.bytes.Bytes.into_vec(move sq))
+    }
+
+    let cov = build_coverage_fmt1(src_gids)
+    let cov_off: u64 = 6 + seq_blobs.len() * 2
+    let seq_base = cov_off + cov.len()
+    if seq_base > 65535 { fail MinimalTtfError.OffsetOverflow }
+
+    let sub = std.bytes.Bytes.new()
+    sub.push_u16_be(1) // substFormat = 1
+    sub.push_u16_be(cov_off.to_u16())
+    sub.push_u16_be(seq_blobs.len().to_u16())
+    let cur = seq_base
+    for sq in seq_blobs {
+        if cur > 65535 { fail MinimalTtfError.OffsetOverflow }
+        sub.push_u16_be(cur.to_u16())
+        cur += sq.len()
+    }
+    sub.push_bytes(cov)
+    for sq in seq_blobs {
+        sub.push_bytes(sq)
+    }
+    let sub_bytes = std.bytes.Bytes.into_vec(move sub)
+
+    let lkp = std.bytes.Bytes.with_capacity(8 + sub_bytes.len())
+    lkp.push_u16_be(2)
+    lkp.push_u16_be(0)
+    lkp.push_u16_be(1)
+    lkp.push_u16_be(8)
+    lkp.push_bytes(sub_bytes)
+    std.bytes.Bytes.into_vec(move lkp)
+}
+
+/// Builds a standalone GSUB v1.0 table attaching all given lookup blobs in order to `liga`
+/// across `DFLT`, `hani`, `kana`, and `latn`.
+pub fn build_standalone_gsub(lookups: [Vec<u8>]) -> Vec<u8> fails { MinimalTtfError } {
+    // ScriptList: 4 scripts (DFLT, hani, kana, latn), each with DefaultLangSys referencing Feature[0]
+    let scripts: [[u8; 4]; 4] = [b"DFLT", b"hani", b"kana", b"latn"]
+    let sl = std.bytes.Bytes.new()
+    sl.push_u16_be(4)
+    // ScriptList header is 2 + 4*6 = 26 bytes; each Script + DefaultLangSys is 4 + 8 = 12 bytes
+    for i in 0..4u64 {
+        sl.push_bytes(scripts[i])
+        sl.push_u16_be((26 + i * 12).to_u16())
+    }
+    for _ in 0..4u64 {
+        // Script table: defaultLangSysOffset = 4, langSysCount = 0
+        sl.push_u16_be(4)
+        sl.push_u16_be(0)
+        // LangSys table: lookupOrderOffset = 0, requiredFeatureIndex = 0xFFFF, featureIndexCount = 1, featureIndices[0] = 0
+        sl.push_u16_be(0)
+        sl.push_u16_be(0xFFFF)
+        sl.push_u16_be(1)
+        sl.push_u16_be(0)
+    }
+    let sl_bytes = std.bytes.Bytes.into_vec(move sl)
+
+    // FeatureList: 1 feature `liga` referencing lookups 0..lookups.len()
+    let fl = std.bytes.Bytes.new()
+    fl.push_u16_be(1)
+    fl.push_bytes(b"liga")
+    fl.push_u16_be(8) // Feature table starts immediately after FeatureList header (2 + 6 = 8)
+    fl.push_u16_be(0) // featureParamsOffset = 0
+    fl.push_u16_be(lookups.len().to_u16())
+    for i in 0..lookups.len() {
+        fl.push_u16_be(i.to_u16())
+    }
+    let fl_bytes = std.bytes.Bytes.into_vec(move fl)
+
+    // LookupList
+    let ll = std.bytes.Bytes.new()
+    ll.push_u16_be(lookups.len().to_u16())
+    let lcur: u64 = 2 + lookups.len() * 2
+    for lk in lookups {
+        if lcur > 65535 { fail MinimalTtfError.OffsetOverflow }
+        ll.push_u16_be(lcur.to_u16())
+        lcur += lk.len()
+    }
+    for lk in lookups {
+        ll.push_bytes(lk)
+    }
+    let ll_bytes = std.bytes.Bytes.into_vec(move ll)
+
+    let s_off: u64 = 10
+    let f_off: u64 = s_off + sl_bytes.len()
+    let l_off: u64 = f_off + fl_bytes.len()
+    if l_off > 65535 { fail MinimalTtfError.OffsetOverflow }
+
+    let gsub = std.bytes.Bytes.with_capacity(l_off + ll_bytes.len())
+    gsub.push_u16_be(1) // majorVersion
+    gsub.push_u16_be(0) // minorVersion
+    gsub.push_u16_be(s_off.to_u16())
+    gsub.push_u16_be(f_off.to_u16())
+    gsub.push_u16_be(l_off.to_u16())
+    gsub.push_bytes(sl_bytes)
+    gsub.push_bytes(fl_bytes)
+    gsub.push_bytes(ll_bytes)
+    std.bytes.Bytes.into_vec(move gsub)
+}
+
+/// Builds a `cmap` table with both Format 4 (BMP Unicode + Windows BMP) and Format 12 (UCS-4) subtables.
+pub fn build_cmap(char_to_gid: [(u32, u16)]) -> Vec<u8> {
+    let sorted = char_to_gid.to_vec()
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+
+    // Deduplicate
+    let entries: Vec<(u32, u16)> = Vec.with_capacity(sorted.len())
+    for pair in sorted {
+        if entries.len() > 0 && entries[entries.len() - 1].0 == pair.0 {
+            continue
+        }
+        entries.push(pair)
+    }
+
+    // Build contiguous groups (start_cp, end_cp, start_gid)
+    let groups12: Vec<(u32, u32, u32)> = []
+    for pair in entries {
+        let cp = pair.0
+        let gid = pair.1.to_u32()
+        if groups12.len() > 0 {
+            let last_idx = groups12.len() - 1
+            let prev = groups12[last_idx]
+            if cp == prev.1 + 1 && gid == prev.2 + (cp - prev.0) {
+                groups12[last_idx] = (prev.0, cp, prev.2)
+                continue
+            }
+        }
+        groups12.push((cp, cp, gid))
+    }
+
+    // Format 4 segments for BMP (cp <= 0xFFFE)
+    let segs4: Vec<(u16, u16, i16)> = []
+    for grp in groups12 {
+        if grp.0 > 0xFFFE { continue }
+        let s = grp.0.to_u16()
+        let e = if grp.1 > 0xFFFE { 0xFFFEu16 } else { grp.1.to_u16() }
+        let delta = (grp.2.to_i32() - grp.0.to_i32()).to_i16()
+        segs4.push((s, e, delta))
+    }
+    segs4.push((0xFFFF, 0xFFFF, 1))
+
+    let seg_count = segs4.len().to_u16()
+    let seg_count_x2 = seg_count * 2
+    let pow2: u16 = 1
+    let entry_sel: u16 = 0
+    while pow2 * 2 <= seg_count {
+        pow2 *= 2
+        entry_sel += 1
+    }
+    let search_range = pow2 * 2
+    let range_shift = seg_count_x2 - search_range
+
+    let fmt4 = std.bytes.Bytes.new()
+    let fmt4_len: u16 = 16 + seg_count * 8
+    fmt4.push_u16_be(4)
+    fmt4.push_u16_be(fmt4_len)
+    fmt4.push_u16_be(0)
+    fmt4.push_u16_be(seg_count_x2)
+    fmt4.push_u16_be(search_range)
+    fmt4.push_u16_be(entry_sel)
+    fmt4.push_u16_be(range_shift)
+    for sg in segs4 { fmt4.push_u16_be(sg.1) }
+    fmt4.push_u16_be(0) // reservedPad
+    for sg in segs4 { fmt4.push_u16_be(sg.0) }
+    for sg in segs4 { fmt4.push_u16_be(sg.2.to_u16()) }
+    for _ in segs4 { fmt4.push_u16_be(0) } // idRangeOffset = 0
+    let fmt4_bytes = std.bytes.Bytes.into_vec(move fmt4)
+
+    // Format 12 subtable
+    let fmt12 = std.bytes.Bytes.new()
+    let fmt12_len: u32 = 16 + groups12.len().to_u32() * 12
+    fmt12.push_u16_be(12)
+    fmt12.push_u16_be(0)
+    fmt12.push_u32_be(fmt12_len)
+    fmt12.push_u32_be(0)
+    fmt12.push_u32_be(groups12.len().to_u32())
+    for grp in groups12 {
+        fmt12.push_u32_be(grp.0)
+        fmt12.push_u32_be(grp.1)
+        fmt12.push_u32_be(grp.2)
+    }
+    let fmt12_bytes = std.bytes.Bytes.into_vec(move fmt12)
+
+    // 4 encoding records: (0,3)->fmt4, (0,4)->fmt12, (3,1)->fmt4, (3,10)->fmt12
+    let hdr_len: u32 = 4 + 4 * 8
+    let off4 = hdr_len
+    let off12 = off4 + fmt4_bytes.len().to_u32()
+    let cmap = std.bytes.Bytes.with_capacity(off12.to_u64() + fmt12_bytes.len())
+    cmap.push_u16_be(0)
+    cmap.push_u16_be(4)
+    cmap.push_u16_be(0); cmap.push_u16_be(3); cmap.push_u32_be(off4)
+    cmap.push_u16_be(0); cmap.push_u16_be(4); cmap.push_u32_be(off12)
+    cmap.push_u16_be(3); cmap.push_u16_be(1); cmap.push_u32_be(off4)
+    cmap.push_u16_be(3); cmap.push_u16_be(10); cmap.push_u32_be(off12)
+    cmap.push_bytes(fmt4_bytes)
+    cmap.push_bytes(fmt12_bytes)
+    std.bytes.Bytes.into_vec(move cmap)
+}
+
+priv fn utf16be_ascii(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    for c in s.chars() {
+        let u: u32 = c
+        if u <= 0xFFFF {
+            out.push_u16_be(u.to_u16())
+        } else {
+            let v = u - 0x10000
+            out.push_u16_be((0xD800 + (v >> 10)).to_u16())
+            out.push_u16_be((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_minimal_name(family: str, ps_name: str) -> Vec<u8> {
+    let entries: [(u16, str); 6] = [
+        (1, family.clone()),
+        (2, "Regular"),
+        (3, "$family 1.0 Regular"),
+        (4, "$family Regular"),
+        (5, "Version 1.00"),
+        (6, ps_name.clone()),
+    ]
+    let str_pool = std.bytes.Bytes.new()
+    let recs: Vec<(u16, u16, u16)> = []
+    for e in entries {
+        let off = str_pool.len().to_u16()
+        let enc = utf16be_ascii(e.1)
+        let len = enc.len().to_u16()
+        str_pool.push_bytes(enc)
+        recs.push((e.0, len, off))
+    }
+    let count = recs.len().to_u16()
+    let str_off: u16 = 6 + count * 12
+    let tbl = std.bytes.Bytes.with_capacity(str_off.to_u64() + str_pool.len())
+    tbl.push_u16_be(0)
+    tbl.push_u16_be(count)
+    tbl.push_u16_be(str_off)
+    for r in recs {
+        tbl.push_u16_be(3) // platformID = Windows
+        tbl.push_u16_be(1) // encodingID = Unicode BMP
+        tbl.push_u16_be(0x0409) // languageID = en-US
+        tbl.push_u16_be(r.0)
+        tbl.push_u16_be(r.1)
+        tbl.push_u16_be(r.2)
+    }
+    tbl.push_bytes(str_pool)
+    std.bytes.Bytes.into_vec(move tbl)
+}
+
+/// Builds a complete, standards-compliant synthetic static TrueType font from scratch in Blood.
+/// Glyph 0 is `.notdef`, followed by `chars` (`1..=chars.len()`), followed by `extra_glyphs`.
+pub fn build_synthetic_ttf(
+    family: str,
+    ps_name: str,
+    upem: u16,
+    ascent: i16,
+    descent: i16,
+    chars: [SyntheticChar],
+    extra_glyphs: [bglyph.contour.GlyphOutline],
+    multi_ligs: [LigRule],
+    single_substs: [(u16, u16)],
+    expansions: [ExpandRule],
+) -> Vec<u8> fails { MinimalTtfError } {
+    let total_glyphs = 1 + chars.len() + extra_glyphs.len()
+    if total_glyphs > 65535 {
+        fail MinimalTtfError.TooManyGlyphs
+    }
+
+    let all_outlines: Vec<bglyph.contour.GlyphOutline> = Vec.with_capacity(total_glyphs)
+    // GID 0: .notdef rectangle
+    all_outlines.push(bglyph.contour.rect_outline(50, 0, 450, (ascent - 50), upem))
+    let char_map: Vec<(u32, u16)> = Vec.with_capacity(chars.len())
+    for i in 0..chars.len() {
+        let gid = (1 + i).to_u16()
+        char_map.push((chars[i].codepoint, gid))
+        all_outlines.push(chars[i].outline.clone())
+    }
+    for eg in extra_glyphs {
+        all_outlines.push(eg.clone())
+    }
+
+    // Build glyf, loca (long format 1), hmtx, and track global bounds/maxima
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.with_capacity((total_glyphs + 1) * 4)
+    let hmtx = std.bytes.Bytes.with_capacity(total_glyphs * 4)
+
+    let font_xmin: i16 = 0
+    let font_ymin: i16 = 0
+    let font_xmax: i16 = 0
+    let font_ymax: i16 = 0
+    let have_bbox = false
+    let adv_max: u16 = 0
+    let min_lsb: i16 = 0
+    let min_rsb: i16 = 0
+    let xmax_extent: i16 = 0
+    let max_points: u16 = 0
+    let max_contours: u16 = 0
+
+    for g in all_outlines {
+        loca.push_u32_be(glyf.len().to_u32())
+        let encoded = bglyph.contour.encode_simple_glyf(g) catch {
+            e => fail MinimalTtfError.ContourFailure { err: e },
+        }
+        glyf.push_bytes(encoded)
+        hmtx.push_u16_be(g.advance_width)
+        hmtx.push_u16_be(g.lsb.to_u16())
+
+        if g.advance_width > adv_max { adv_max = g.advance_width }
+        let pts = g.point_count().to_u16()
+        let cnts = g.contour_count().to_u16()
+        if pts > max_points { max_points = pts }
+        if cnts > max_contours { max_contours = cnts }
+        if cnts > 0 {
+            if !have_bbox {
+                font_xmin = g.x_min
+                font_ymin = g.y_min
+                font_xmax = g.x_max
+                font_ymax = g.y_max
+                min_lsb = g.lsb
+                min_rsb = (g.advance_width.to_i32() - g.lsb.to_i32() - (g.x_max.to_i32() - g.x_min.to_i32())).to_i16()
+                xmax_extent = (g.lsb.to_i32() + (g.x_max.to_i32() - g.x_min.to_i32())).to_i16()
+                have_bbox = true
+            } else {
+                if g.x_min < font_xmin { font_xmin = g.x_min }
+                if g.y_min < font_ymin { font_ymin = g.y_min }
+                if g.x_max > font_xmax { font_xmax = g.x_max }
+                if g.y_max > font_ymax { font_ymax = g.y_max }
+                if g.lsb < min_lsb { min_lsb = g.lsb }
+                let rsb = (g.advance_width.to_i32() - g.lsb.to_i32() - (g.x_max.to_i32() - g.x_min.to_i32())).to_i16()
+                if rsb < min_rsb { min_rsb = rsb }
+                let ext = (g.lsb.to_i32() + (g.x_max.to_i32() - g.x_min.to_i32())).to_i16()
+                if ext > xmax_extent { xmax_extent = ext }
+            }
+        }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+
+    // head (54 bytes, deterministic fixed timestamp 0)
+    let head = std.bytes.Bytes.with_capacity(54)
+    head.push_u16_be(1); head.push_u16_be(0) // 1.0
+    head.push_u32_be(0x00010000) // fontRevision 1.0
+    head.push_u32_be(0) // checkSumAdjustment (filled by assemble_sfnt)
+    head.push_u32_be(0x5F0F3CF5) // magicNumber
+    head.push_u16_be(0x000B) // flags
+    head.push_u16_be(upem)
+    head.push_u64_be(0) // created
+    head.push_u64_be(0) // modified
+    head.push_u16_be(font_xmin.to_u16())
+    head.push_u16_be(font_ymin.to_u16())
+    head.push_u16_be(font_xmax.to_u16())
+    head.push_u16_be(font_ymax.to_u16())
+    head.push_u16_be(0) // macStyle
+    head.push_u16_be(8) // lowestRecPPEM
+    head.push_u16_be(2) // fontDirectionHint
+    head.push_u16_be(1) // indexToLocFormat = 1 (long offsets)
+    head.push_u16_be(0) // glyphDataFormat
+
+    // hhea (36 bytes)
+    let hhea = std.bytes.Bytes.with_capacity(36)
+    hhea.push_u16_be(1); hhea.push_u16_be(0)
+    hhea.push_u16_be(ascent.to_u16())
+    hhea.push_u16_be(descent.to_u16())
+    hhea.push_u16_be(0) // lineGap
+    hhea.push_u16_be(adv_max)
+    hhea.push_u16_be(min_lsb.to_u16())
+    hhea.push_u16_be(min_rsb.to_u16())
+    hhea.push_u16_be(xmax_extent.to_u16())
+    hhea.push_u16_be(1) // caretSlopeRise
+    hhea.push_u16_be(0) // caretSlopeRun
+    hhea.push_u16_be(0) // caretOffset
+    hhea.push_u16_be(0); hhea.push_u16_be(0); hhea.push_u16_be(0); hhea.push_u16_be(0)
+    hhea.push_u16_be(0) // metricDataFormat
+    hhea.push_u16_be(total_glyphs.to_u16())
+
+    // maxp v1.0 (32 bytes)
+    let maxp = std.bytes.Bytes.with_capacity(32)
+    maxp.push_u32_be(0x00010000)
+    maxp.push_u16_be(total_glyphs.to_u16())
+    maxp.push_u16_be(max_points)
+    maxp.push_u16_be(max_contours)
+    for _ in 0..11u32 { maxp.push_u16_be(0) }
+
+    // OS/2 v4 (96 bytes)
+    let os2 = std.bytes.Bytes.with_capacity(96)
+    os2.push_u16_be(4) // version 4
+    os2.push_u16_be(upem / 2) // xAvgCharWidth
+    os2.push_u16_be(400) // usWeightClass = Regular
+    os2.push_u16_be(5) // usWidthClass = Medium
+    os2.push_u16_be(0) // fsType = Installable
+    os2.push_u16_be(upem / 2); os2.push_u16_be(upem / 2); os2.push_u16_be(0); os2.push_u16_be((upem / 8))
+    os2.push_u16_be(upem / 2); os2.push_u16_be(upem / 2); os2.push_u16_be(0); os2.push_u16_be((upem / 3))
+    os2.push_u16_be(upem / 10); os2.push_u16_be(upem / 4)
+    os2.push_u16_be(0) // sFamilyClass
+    for _ in 0..10u32 { os2.push_byte(0) } // panose[10]
+    os2.push_u32_be(0x00000003); os2.push_u32_be(0x10000000); os2.push_u32_be(0); os2.push_u32_be(0) // ulUnicodeRange
+    os2.push_bytes(b"BGLY") // achVendID
+    os2.push_u16_be(0x0040) // fsSelection = REGULAR
+    let first_chr: u16 = if char_map.len() > 0 && char_map[0].0 <= 0xFFFF { char_map[0].0.to_u16() } else { 0x0020 }
+    let last_chr: u16 = if char_map.len() > 0 {
+        let last_cp = char_map[char_map.len() - 1].0
+        if last_cp > 0xFFFF { 0xFFFF } else { last_cp.to_u16() }
+    } else { 0x0020 }
+    os2.push_u16_be(first_chr)
+    os2.push_u16_be(last_chr)
+    os2.push_u16_be(ascent.to_u16()) // sTypoAscender
+    os2.push_u16_be(descent.to_u16()) // sTypoDescender
+    os2.push_u16_be(0) // sTypoLineGap
+    os2.push_u16_be(ascent.to_u16()) // usWinAscent
+    os2.push_u16_be((if descent < 0 { -descent } else { 0 }).to_u16()) // usWinDescent
+    os2.push_u32_be(0x00020001); os2.push_u32_be(0) // ulCodePageRange
+    os2.push_u16_be((ascent / 2).to_u16()) // sxHeight
+    os2.push_u16_be(((ascent * 7) / 10).to_u16()) // sCapHeight
+    os2.push_u16_be(0) // usDefaultChar
+    os2.push_u16_be(0x0020) // usBreakChar
+    os2.push_u16_be(16) // usMaxContext
+
+    // post v3.0 (32 bytes)
+    let post = std.bytes.Bytes.with_capacity(32)
+    post.push_u32_be(0x00030000)
+    post.push_u32_be(0) // italicAngle
+    post.push_u16_be((-100i16).to_u16()) // underlinePosition
+    post.push_u16_be(50) // underlineThickness
+    post.push_u32_be(0) // isFixedPitch
+    post.push_u32_be(0); post.push_u32_be(0); post.push_u32_be(0); post.push_u32_be(0)
+
+    let tables: Vec<RawTable> = [
+        RawTable { tag: b"OS/2", data: std.bytes.Bytes.into_vec(move os2) },
+        RawTable { tag: b"cmap", data: build_cmap(char_map) },
+        RawTable { tag: b"glyf", data: std.bytes.Bytes.into_vec(move glyf) },
+        RawTable { tag: b"head", data: std.bytes.Bytes.into_vec(move head) },
+        RawTable { tag: b"hhea", data: std.bytes.Bytes.into_vec(move hhea) },
+        RawTable { tag: b"hmtx", data: std.bytes.Bytes.into_vec(move hmtx) },
+        RawTable { tag: b"loca", data: std.bytes.Bytes.into_vec(move loca) },
+        RawTable { tag: b"maxp", data: std.bytes.Bytes.into_vec(move maxp) },
+        RawTable { tag: b"name", data: build_minimal_name(family, ps_name) },
+        RawTable { tag: b"post", data: std.bytes.Bytes.into_vec(move post) },
+    ]
+
+    let lookups: Vec<Vec<u8>> = []
+    if !multi_ligs.is_empty() {
+        lookups.push(build_lookup_type4(multi_ligs)?)
+    }
+    if !single_substs.is_empty() {
+        lookups.push(build_lookup_type1(single_substs)?)
+    }
+    if !expansions.is_empty() {
+        lookups.push(build_lookup_type2(expansions)?)
+    }
+    if !lookups.is_empty() {
+        tables.push(RawTable { tag: b"GSUB", data: build_standalone_gsub(lookups)? })
+    }
+
+    assemble_sfnt(move tables)
+}

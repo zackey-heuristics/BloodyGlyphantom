@@ -1,0 +1,203 @@
+namespace bglyph.image_glyph
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Png
+    Jpeg
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageGlyphError {
+    EmptyData
+    UnsupportedFormat
+    DecodeFailed
+    ContourFailed { err: bglyph.contour.ContourError }
+}
+
+@derive(Eq, Show)
+pub struct ImageGlyphResult {
+    pub format: ImageFormat
+    pub orig_width: u32
+    pub orig_height: u32
+    pub grid_width: u32
+    pub grid_height: u32
+    pub dark_pixels: u64
+    pub outline: bglyph.contour.GlyphOutline
+    pub empty_after_threshold: bool
+    pub high_complexity: bool
+}
+
+pub const DEFAULT_MAX_GRID_DIM: u32 = 96
+pub const HIGH_POINT_THRESHOLD: u64 = 8000
+pub const HIGH_CONTOUR_THRESHOLD: u64 = 2000
+
+/// Detects PNG or JPEG magic bytes; rejects other formats with `UnsupportedFormat`.
+pub fn detect_png_or_jpeg(bytes: [u8]) -> ImageFormat fails { ImageGlyphError } {
+    if bytes.len() == 0 {
+        fail ImageGlyphError.EmptyData
+    }
+    if bytes.len() >= 8
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4E
+        && bytes[3] == 0x47
+        && bytes[4] == 0x0D
+        && bytes[5] == 0x0A
+        && bytes[6] == 0x1A
+        && bytes[7] == 0x0A
+    {
+        return .Png
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return .Jpeg
+    }
+    fail ImageGlyphError.UnsupportedFormat
+}
+
+/// Decodes a PNG or JPEG image, composites transparency onto white, resizes while preserving
+/// aspect ratio, thresholds luminance, and builds merged TrueType contours.
+pub fn compile_image_to_glyph(
+    bytes: [u8],
+    threshold: u8,
+    max_grid_dim: u32,
+    upem: u16,
+    ascent: i16,
+    descent: i16,
+) -> ImageGlyphResult fails { ImageGlyphError } {
+    let fmt = detect_png_or_jpeg(bytes)?
+    let decoded = image.decode(bytes, image.Caps.default()) catch {
+        _ => fail ImageGlyphError.DecodeFailed,
+    }
+    let orig_w = decoded.w
+    let orig_h = decoded.h
+    if orig_w == 0 || orig_h == 0 {
+        fail ImageGlyphError.DecodeFailed
+    }
+
+    // Composite alpha onto opaque white (0x00FFFFFF)
+    let flattened = image.flatten_rgba(decoded, 0x00FF_FFFF) catch {
+        _ => fail ImageGlyphError.DecodeFailed,
+    }
+
+    let cap_dim = if max_grid_dim < 8 { 8u32 } else { max_grid_dim }
+    let target_w: u32 = orig_w
+    let target_h: u32 = orig_h
+    if orig_w > cap_dim || orig_h > cap_dim {
+        if orig_w >= orig_h {
+            target_w = cap_dim
+            let scaled_h = (orig_h.to_u64() * cap_dim.to_u64() * 2 + orig_w.to_u64()) / (orig_w.to_u64() * 2)
+            target_h = if scaled_h < 1 { 1u32 } else { scaled_h.to_u32() }
+        } else {
+            target_h = cap_dim
+            let scaled_w = (orig_w.to_u64() * cap_dim.to_u64() * 2 + orig_h.to_u64()) / (orig_h.to_u64() * 2)
+            target_w = if scaled_w < 1 { 1u32 } else { scaled_w.to_u32() }
+        }
+    }
+
+    let resized = if target_w == orig_w && target_h == orig_h {
+        move flattened
+    } else {
+        image.resize(flattened, target_w, target_h) catch {
+            _ => fail ImageGlyphError.DecodeFailed,
+        }
+    }
+
+    let total_px = target_w.to_u64() * target_h.to_u64()
+    let dark: Vec<bool> = Vec.with_capacity(total_px)
+    let dark_count: u64 = 0
+    let thresh_u32 = threshold.to_u32()
+
+    for i in 0..total_px {
+        let base = i * 4
+        let r = resized.pixels[base].to_u32()
+        let g = resized.pixels[base + 1].to_u32()
+        let b = resized.pixels[base + 2].to_u32()
+        let lum = (r * 77 + g * 150 + b * 29) >> 8
+        let is_dark = lum < thresh_u32
+        if is_dark {
+            dark_count += 1
+        }
+        dark.push(is_dark)
+    }
+
+    let outline = bglyph.contour.bitmap_to_outline(
+        dark,
+        target_w,
+        target_h,
+        2,
+        upem,
+        ascent,
+        descent,
+    ) catch {
+        e => fail ImageGlyphError.ContourFailed { err: e },
+    }
+
+    let pts = outline.point_count()
+    let cnts = outline.contour_count()
+    ImageGlyphResult {
+        format: fmt,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        grid_width: target_w,
+        grid_height: target_h,
+        dark_pixels: dark_count,
+        empty_after_threshold: dark_count == 0,
+        high_complexity: pts > HIGH_POINT_THRESHOLD || cnts > HIGH_CONTOUR_THRESHOLD,
+        outline: move outline,
+    }
+}
+
+priv fn fill_rect_rgba(mut px: [u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32, r: u8, g: u8, b: u8, a: u8) {
+    let xe = if x1 > w { w } else { x1 }
+    let ye = if y1 > h { h } else { y1 }
+    if x0 >= xe || y0 >= ye { return }
+    for y in y0..ye {
+        for x in x0..xe {
+            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            px[at] = r
+            px[at + 1] = g
+            px[at + 2] = b
+            px[at + 3] = a
+        }
+    }
+}
+
+/// Generates an original architectural floor-plan PNG (`96x64`) depicting Basement B2 and Door #7
+/// for `bglyph init` sample projects and regression tests.
+pub fn generate_sample_plan_png() -> Vec<u8> fails { ImageGlyphError } {
+    let w: u32 = 96
+    let h: u32 = 64
+    let pixels: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 255)
+    let buf = pixels.slice_mut(0, (w * h * 4).to_u64())
+
+    // Outer architectural walls (with doorway opening on bottom left)
+    fill_rect_rgba(mut buf, w, h, 4, 4, 92, 8, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 4, 56, 36, 60, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 48, 56, 92, 60, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 4, 4, 8, 60, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 88, 4, 92, 60, 20, 20, 20, 255)
+
+    // Central corridor dividers
+    fill_rect_rgba(mut buf, w, h, 8, 26, 56, 29, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 66, 26, 88, 29, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 34, 8, 37, 26, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 64, 8, 67, 26, 20, 20, 20, 255)
+    fill_rect_rgba(mut buf, w, h, 56, 36, 59, 56, 20, 20, 20, 255)
+
+    // Stairwell treads on left room
+    for step in 0..5u32 {
+        let sx = 12 + step * 4
+        fill_rect_rgba(mut buf, w, h, sx, 11, sx + 2, 22, 20, 20, 20, 255)
+    }
+
+    // Highlighted target marker "7" in bottom-right vault room
+    fill_rect_rgba(mut buf, w, h, 68, 36, 82, 39, 10, 10, 10, 255)
+    fill_rect_rgba(mut buf, w, h, 78, 39, 82, 44, 10, 10, 10, 255)
+    fill_rect_rgba(mut buf, w, h, 75, 43, 79, 48, 10, 10, 10, 255)
+    fill_rect_rgba(mut buf, w, h, 73, 47, 77, 52, 10, 10, 10, 255)
+
+    let img = image.Image { w, h, pixels: move pixels }
+    image.png_encode(img) catch {
+        _ => fail ImageGlyphError.DecodeFailed,
+    }
+}
