@@ -222,84 +222,98 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'rc=$?; echo "::error title=Unix Blood Install Failed::Failed at line $LINENO (exit $rc)"; exit $rc' ERR
           BLOOD_URL="https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/${{ matrix.blood_archive }}"
+          SUMS_URL="https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/SHA256SUMS.txt"
           ARCHIVE_FILE="$RUNNER_TEMP/${{ matrix.blood_archive }}"
+          SUMS_FILE="$RUNNER_TEMP/SHA256SUMS.txt"
+          INSTALL_SH="$RUNNER_TEMP/blood-install.sh"
+
           curl -fL --retry 3 "$BLOOD_URL" -o "$ARCHIVE_FILE"
+          curl -fL --retry 3 "$SUMS_URL" -o "$SUMS_FILE"
+          curl -fL --retry 3 "https://blood-lang.org/install.sh" -o "$INSTALL_SH"
 
           ACTUAL_SHA=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$ARCHIVE_FILE")
           echo "Expected SHA-256: ${{ matrix.blood_sha256 }}"
           echo "Actual   SHA-256: $ACTUAL_SHA"
           if [ "$ACTUAL_SHA" != "${{ matrix.blood_sha256 }}" ]; then
-            echo "ERROR: Blood archive SHA-256 mismatch!" >&2
+            echo "::error title=SHA256 Mismatch::Expected ${{ matrix.blood_sha256 }}, got $ACTUAL_SHA"
             exit 1
           fi
 
-          BLOOD_HOME_DIR="$RUNNER_TEMP/blood-home"
-          UNPACK_TMP="$RUNNER_TEMP/blood-unpack"
-          TC_DIR="$BLOOD_HOME_DIR/toolchains/v${{ matrix.blood_version }}"
-          mkdir -p "$UNPACK_TMP" "$TC_DIR" "$RUNNER_TEMP/blood-pkg-cache" "$RUNNER_TEMP/blood-db"
-          tar -xzf "$ARCHIVE_FILE" -C "$UNPACK_TMP"
+          BLOOD_HOME_DIR="$HOME/.blood"
+          mkdir -p "$RUNNER_TEMP/blood-pkg-cache" "$RUNNER_TEMP/blood-db"
+          TMPDIR=/tmp sh "$INSTALL_SH" \
+            --version "${{ matrix.blood_version }}" \
+            --archive "$ARCHIVE_FILE" \
+            --checksums "$SUMS_FILE" \
+            --root "$BLOOD_HOME_DIR"
 
-          FOUND_BIN=$(find "$UNPACK_TMP" -maxdepth 3 -type f -name "blood" | head -n 1)
-          if [ -z "$FOUND_BIN" ]; then
-            echo "ERROR: blood binary not found in unpacked archive" >&2
-            exit 1
-          fi
-          SRC_ROOT=$(dirname "$FOUND_BIN")
-          cp -R "$SRC_ROOT"/. "$TC_DIR"/
-          chmod +x "$TC_DIR/blood"
-          if [ -f "$TC_DIR/blood-dev" ]; then chmod +x "$TC_DIR/blood-dev"; fi
-          printf '%s\n' "${{ matrix.blood_sha256 }}" > "$TC_DIR/.archive-sha256"
-          ln -sfn "toolchains/v${{ matrix.blood_version }}" "$BLOOD_HOME_DIR/default"
-          mkdir -p "$BLOOD_HOME_DIR/bin"
-          ln -sfn "../default/blood" "$BLOOD_HOME_DIR/bin/blood"
-
-          echo "$TC_DIR" >> "$GITHUB_PATH"
+          echo "$BLOOD_HOME_DIR/bin" >> "$GITHUB_PATH"
           echo "BLOOD_HOME=$BLOOD_HOME_DIR" >> "$GITHUB_ENV"
           echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-pkg-cache" >> "$GITHUB_ENV"
           echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
 
-          "$TC_DIR/blood" --version
+          "$BLOOD_HOME_DIR/bin/blood" --version
 
       - name: Install pinned Blood ${{ matrix.blood_version }} with SHA-256 verification (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $BloodUrl = "https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/${{ matrix.blood_archive }}"
-          $ArchiveFile = Join-Path $env:RUNNER_TEMP "${{ matrix.blood_archive }}"
-          Invoke-WebRequest -Uri $BloodUrl -OutFile $ArchiveFile
+          try {
+            $BloodUrl  = "https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/${{ matrix.blood_archive }}"
+            $SumsUrl   = "https://github.com/anomalyco/blood/releases/download/v${{ matrix.blood_version }}/SHA256SUMS.txt"
+            $InstUrl   = "https://raw.githubusercontent.com/anomalyco/blood/v${{ matrix.blood_version }}/tools/install/install.ps1"
+            $ArchiveFile = Join-Path $env:RUNNER_TEMP "${{ matrix.blood_archive }}"
+            $SumsFile    = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
+            $InstallPs1  = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
 
-          $ActualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchiveFile).Hash.ToLowerInvariant()
-          $ExpectedSha = "${{ matrix.blood_sha256 }}".ToLowerInvariant()
-          Write-Host "Expected SHA-256: $ExpectedSha"
-          Write-Host "Actual   SHA-256: $ActualSha"
-          if ($ActualSha -ne $ExpectedSha) {
-            throw "Blood archive SHA-256 mismatch!"
+            Invoke-WebRequest -Uri $BloodUrl -OutFile $ArchiveFile
+            Invoke-WebRequest -Uri $SumsUrl  -OutFile $SumsFile
+            Invoke-WebRequest -Uri $InstUrl  -OutFile $InstallPs1
+
+            $ActualSha   = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchiveFile).Hash.ToLowerInvariant()
+            $ExpectedSha = "${{ matrix.blood_sha256 }}".ToLowerInvariant()
+            Write-Host "Expected SHA-256: $ExpectedSha"
+            Write-Host "Actual   SHA-256: $ActualSha"
+            if ($ActualSha -ne $ExpectedSha) {
+              throw "Blood archive SHA-256 mismatch! Expected $ExpectedSha, got $ActualSha"
+            }
+
+            $BloodRoot   = Join-Path $env:LOCALAPPDATA "Programs\Blood"
+            $PkgCacheDir = Join-Path $env:RUNNER_TEMP "blood-pkg-cache"
+            $DbDir       = Join-Path $env:RUNNER_TEMP "blood-db"
+            New-Item -ItemType Directory -Force -Path $PkgCacheDir, $DbDir | Out-Null
+
+            & pwsh -NoProfile -File $InstallPs1 `
+              -Version "${{ matrix.blood_version }}" `
+              -ArchivePath $ArchiveFile `
+              -ChecksumsPath $SumsFile `
+              -ExpectedSha256 $ExpectedSha `
+              -InstallRoot $BloodRoot `
+              -NoPathUpdate
+            if ($LASTEXITCODE -ne 0) {
+              throw "install.ps1 exited with code $LASTEXITCODE"
+            }
+
+            $LiveBinDir = Join-Path $BloodRoot "bin"
+            $BloodExe   = Join-Path $LiveBinDir "blood.exe"
+            if (-not (Test-Path -LiteralPath $BloodExe)) {
+              throw "blood.exe not found at $BloodExe after install.ps1"
+            }
+
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $LiveBinDir
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_PKG_CACHE=$PkgCacheDir"
+            Add-Content -LiteralPath $env:GITHUB_ENV  -Value "BLOOD_DB=$DbDir"
+
+            & $BloodExe --version
+            if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed" }
+          } catch {
+            $Msg = ($_.Exception.Message) -replace "\r?\n", "%0A"
+            Write-Host "::error title=Windows Blood Install Failed::$Msg"
+            throw
           }
-
-          $BloodHomeDir = Join-Path $env:RUNNER_TEMP "blood-home"
-          $UnpackTmp    = Join-Path $env:RUNNER_TEMP "blood-unpack"
-          $TcDir        = Join-Path $BloodHomeDir "toolchains\v${{ matrix.blood_version }}"
-          $PkgCacheDir  = Join-Path $env:RUNNER_TEMP "blood-pkg-cache"
-          $DbDir        = Join-Path $env:RUNNER_TEMP "blood-db"
-          New-Item -ItemType Directory -Force -Path $UnpackTmp, $TcDir, $PkgCacheDir, $DbDir | Out-Null
-          Expand-Archive -LiteralPath $ArchiveFile -DestinationPath $UnpackTmp -Force
-
-          $FoundExe = Get-ChildItem -Path $UnpackTmp -Recurse -Filter "blood.exe" | Select-Object -First 1
-          if (-not $FoundExe) {
-            throw "blood.exe not found inside unpacked Windows archive"
-          }
-          Copy-Item -Path (Join-Path $FoundExe.DirectoryName "*") -Destination $TcDir -Recurse -Force
-          Set-Content -LiteralPath (Join-Path $TcDir ".archive-sha256") -Value $ExpectedSha -NoNewline -Encoding ascii
-
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value $TcDir
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_HOME=$BloodHomeDir"
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_PKG_CACHE=$PkgCacheDir"
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_DB=$DbDir"
-
-          & (Join-Path $TcDir "blood.exe") --version
-          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed" }
 
       - name: Run build, tests, E2E verification, and package artifact (Unix)
         if: runner.os != 'Windows'

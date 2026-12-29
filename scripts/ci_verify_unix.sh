@@ -39,36 +39,56 @@ ARTIFACT_OUT_DIR="$ROOT_DIR/artifacts"
 mkdir -p "$ARTIFACT_OUT_DIR"
 
 WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/bglyph-ci.XXXXXX")
+STAGE_LOG="$WORK_TMP/current_stage.log"
+: > "$STAGE_LOG"
 CURRENT_STAGE="init"
 cleanup() {
     rc=$?
     if [ "$rc" -ne 0 ]; then
-        echo "::error title=$ARTIFACT_ID Failure::Failed during stage '$CURRENT_STAGE' (exit code $rc)"
+        DETAIL=""
+        if [ -f "$STAGE_LOG" ]; then
+            DETAIL=$(tail -n 30 "$STAGE_LOG" | tr '\n' '|' | sed 's/|/%0A/g')
+        fi
+        echo "::error title=$ARTIFACT_ID Failure::Failed during stage '$CURRENT_STAGE' (exit code $rc)%0A$DETAIL"
     fi
     rm -rf "$WORK_TMP"
 }
 trap cleanup EXIT
 
+run_logged() {
+    "$@" > "$STAGE_LOG" 2>&1 || {
+        rc=$?
+        cat "$STAGE_LOG" >&2
+        return "$rc"
+    }
+    cat "$STAGE_LOG"
+}
+
 # 1. Static checks, lint, and full workspace unit/property/fuzz/async-GUI tests
-CURRENT_STAGE="1/6 blood check/lint/test"
+CURRENT_STAGE="1/6 blood check"
 echo "=== [1/6] Running blood check, blood lint, and blood test ==="
-"$BLOOD_CMD" check
-"$BLOOD_CMD" lint
-"$BLOOD_CMD" test | tee "$ARTIFACT_OUT_DIR/test-$ARTIFACT_ID.log"
+run_logged "$BLOOD_CMD" check
+CURRENT_STAGE="1/6 blood lint"
+run_logged "$BLOOD_CMD" lint
+CURRENT_STAGE="1/6 blood test"
+run_logged "$BLOOD_CMD" test
+cp "$STAGE_LOG" "$ARTIFACT_OUT_DIR/test-$ARTIFACT_ID.log"
 
 # 2. Build native binary (and macOS .app bundle on Darwin)
+CURRENT_STAGE="2/6 blood build"
 echo "=== [2/6] Building native binary ==="
 STAGE_BUILD="$WORK_TMP/build"
 mkdir -p "$STAGE_BUILD"
 if [ "$OS_NAME" = "Darwin" ]; then
-    BLOOD_BIN="$BLOOD_CMD" ./scripts/bundle_macos_app.sh "$STAGE_BUILD"
+    BLOOD_BIN="$BLOOD_CMD" run_logged ./scripts/bundle_macos_app.sh "$STAGE_BUILD"
 else
-    "$BLOOD_CMD" build bglyph.main -o "$STAGE_BUILD/bglyph"
+    run_logged "$BLOOD_CMD" build bglyph.main -o "$STAGE_BUILD/bglyph"
 fi
 BGLYPH_BIN="$STAGE_BUILD/bglyph"
 test -x "$BGLYPH_BIN"
 
 # 3. Isolated CLI E2E verification (using directory path with spaces & Japanese characters)
+CURRENT_STAGE="3/6 CLI E2E"
 echo "=== [3/6] Running isolated CLI E2E & JSON contract verification ==="
 SPACE_JA_ROOT="$WORK_TMP/検証 空白"
 PROJ_DIR="$SPACE_JA_ROOT/archive"
