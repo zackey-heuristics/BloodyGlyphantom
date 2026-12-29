@@ -17,6 +17,7 @@ function Invoke-Native {
     )
     $Psi = [System.Diagnostics.ProcessStartInfo]::new()
     $Psi.FileName = $Exe
+    $Psi.WorkingDirectory = (Get-Location).ProviderPath
     foreach ($a in $ArgList) {
         $Psi.ArgumentList.Add($a)
     }
@@ -244,12 +245,16 @@ try {
         Push-Location $ExtRun
         try {
             $ExtExe = Join-Path $ExtRun "$ArtifactId\bglyph.exe"
+            $ExtSampleDir = Join-Path $ExtRun "ext_sample"
+            $ExtDistDir   = Join-Path $ExtSampleDir "dist"
+            $ExtProjJson  = Join-Path $ExtSampleDir "project.json"
             $null = Invoke-Native -Exe $ExtExe -ArgList @("init", ".\ext_sample")
             $null = Invoke-Native -Exe $ExtExe -ArgList @("build", ".\ext_sample\project.json", "--format", "ttf,woff2", "--out", ".\ext_sample\dist")
-            $null = Invoke-Native -Exe $ExtExe -ArgList @("verify", ".\ext_sample\project.json", "--out", ".\ext_sample\dist", "--json")
-            if (-not (Test-Path -LiteralPath ".\ext_sample\dist\ArchiveSeven.ttf")) { throw "Missing extracted ArchiveSeven.ttf" }
-            if (-not (Test-Path -LiteralPath ".\ext_sample\dist\ArchiveSeven.woff2")) { throw "Missing extracted ArchiveSeven.woff2" }
-            if (-not (Test-Path -LiteralPath ".\ext_sample\dist\FONT_LICENSE_NOTICE.txt")) { throw "Missing extracted FONT_LICENSE_NOTICE.txt" }
+            $ExtVer = (Invoke-Native -Exe $ExtExe -ArgList @("verify", $ExtProjJson, "--out", $ExtDistDir, "--json")).StdOut | ConvertFrom-Json
+            if (-not $ExtVer.ok) { throw "Extracted standalone verify failed" }
+            if (-not (Test-Path -LiteralPath (Join-Path $ExtDistDir "ArchiveSeven.ttf"))) { throw "Missing extracted ArchiveSeven.ttf" }
+            if (-not (Test-Path -LiteralPath (Join-Path $ExtDistDir "ArchiveSeven.woff2"))) { throw "Missing extracted ArchiveSeven.woff2" }
+            if (-not (Test-Path -LiteralPath (Join-Path $ExtDistDir "FONT_LICENSE_NOTICE.txt"))) { throw "Missing extracted FONT_LICENSE_NOTICE.txt" }
         } finally {
             Pop-Location
         }
