@@ -24,8 +24,6 @@ test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache,
         std.sys.Host,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -195,8 +193,6 @@ test "responsive 720/1020/1280pt transitions, virtualized rule scrolling, hidden
         std.sys.Host,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-virt")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -278,8 +274,6 @@ test "deliberate out-of-order worker completions, stale result discard after pro
         std.sys.Host,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-order")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -352,8 +346,6 @@ test "multi-threaded PoolTasks worker coalesces burst edits while running concur
         std.tasks.PoolTasks,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-async")?
         defer std.r#test.TempDir.close_quiet(move tmp)

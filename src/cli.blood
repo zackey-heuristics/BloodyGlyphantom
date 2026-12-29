@@ -177,8 +177,6 @@ pub fn run_cli(args: [str]) -> u8 needs {
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
-    ui.desktop.Host,
-    ui.desktop.DesktopSys,
 } {
     // First scan global flags (--lang, --json, -h/--help, -V/--version) anywhere in args
     let json_mode = false
@@ -370,8 +368,6 @@ priv fn cmd_gui(sub: [str], explicit_lang: Option<bglyph.i18n.Lang>) -> u8 needs
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
-    ui.desktop.Host,
-    ui.desktop.DesktopSys,
 } {
     let proj_opt: Option<str> = .None
     let smoke_first_frame = (std.sys.Env.var("BGLYPH_GUI_SMOKE") == .Some("1"))

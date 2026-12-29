@@ -250,9 +250,6 @@ test "bilingual diagnostic parity, GUI<->CLI round-trip byte equality, IME preed
         std.tasks.PoolTasks,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
-        ui.desktop.DesktopSys,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-reg-collab")?
         defer std.r#test.TempDir.close_quiet(move tmp)

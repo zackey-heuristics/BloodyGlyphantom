@@ -186,7 +186,6 @@ priv fn step_async_turn_and_settle(
     std.sys.Env,
     std.sys.Fs,
     bglyph.platform.PlatformSys,
-    ui.desktop.Host,
 } {
     let t0 = std.perf.now_ns()
     let cmds = ui.Cmds.new<bglyph.gui.Msg>()
@@ -222,7 +221,6 @@ priv fn run_suite_for_dataset(proj_path: str, label: str) needs {
     std.sys.Stdio,
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
-    ui.desktop.Host,
 } {
     write_out_str("\n=== POST-OPTIMIZATION DATASET: $label ($proj_path) ===\n")
 
@@ -521,8 +519,6 @@ pub fn main() -> u8 {
         std.tasks.PoolTasks,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
     } {
         let bench_root = bench_temp_root()
         let _ = try std.sys.Fs.remove_tree(bench_root.clone())

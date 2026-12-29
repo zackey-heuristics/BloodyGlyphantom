@@ -4,6 +4,20 @@ pub shareable extern service PlatformSys {
     fn has_coretext() -> i32 = "bglyph_has_coretext"
     fn native_renderer_kind() -> i32 = "bglyph_native_renderer_kind"
     fn detect_os_locale(mut out_buf: [u8]) -> i32 = "bglyph_detect_os_locale"
+    fn dialog_open_path(
+        title: [u8],
+        dir: [u8],
+        exts_csv: [u8],
+        choose_dirs: i32,
+        mut out_buf: [u8],
+    ) -> i32 = "bglyph_dialog_open_path"
+    fn dialog_save_path(
+        title: [u8],
+        dir: [u8],
+        default_name: [u8],
+        exts_csv: [u8],
+        mut out_buf: [u8],
+    ) -> i32 = "bglyph_dialog_save_path"
     fn post_ui_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
     fn ct_shape(
         font: [u8],
@@ -192,4 +206,63 @@ pub fn decode_qr_from_rgba(bmp: view RenderedBitmap) -> Option<str> needs { Plat
         fail PlatformError.InvalidUtf8
     }
     .Some(text)
+}
+
+priv fn join_exts_csv(exts: [str]) -> str {
+    let out = ""
+    for i in 0..exts.len() {
+        if i > 0 { out.push(",") }
+        out.push(exts[i])
+    }
+    out
+}
+
+pub fn pick_open_path(
+    title: str,
+    dir: Option<str>,
+    allowed_extensions: [str],
+    choose_directory: bool,
+) -> Option<str> needs { PlatformSys } {
+    let dir_s = match dir {
+        .Some(d) => d,
+        .None => "",
+    }
+    let exts_csv = join_exts_csv(allowed_extensions)
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let bslice = buf.slice_mut(0, 4096)
+    let n = PlatformSys.dialog_open_path(
+        std.bytes.of_str(title),
+        std.bytes.of_str(dir_s),
+        std.bytes.of_str(exts_csv),
+        if choose_directory { 1 } else { 0 },
+        mut bslice,
+    )
+    if n <= 0 { return .None }
+    let used = n.to_u64()
+    (try std.text.from_utf8_slice(buf.view_of()[0..used])).ok()
+}
+
+pub fn pick_save_path(
+    title: str,
+    dir: Option<str>,
+    default_name: str,
+    allowed_extensions: [str],
+) -> Option<str> needs { PlatformSys } {
+    let dir_s = match dir {
+        .Some(d) => d,
+        .None => "",
+    }
+    let exts_csv = join_exts_csv(allowed_extensions)
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let bslice = buf.slice_mut(0, 4096)
+    let n = PlatformSys.dialog_save_path(
+        std.bytes.of_str(title),
+        std.bytes.of_str(dir_s),
+        std.bytes.of_str(default_name),
+        std.bytes.of_str(exts_csv),
+        mut bslice,
+    )
+    if n <= 0 { return .None }
+    let used = n.to_u64()
+    (try std.text.from_utf8_slice(buf.view_of()[0..used])).ok()
 }

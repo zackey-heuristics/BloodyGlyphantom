@@ -6,9 +6,6 @@ test "end-to-end collaborative workflow, bilingual CLI diagnostics, deterministi
         std.tasks.PoolTasks,
         bglyph.platform.PlatformSys,
         ui.WindowHost,
-        ui.desktop.Host = ui.desktop.Host.Memory,
-        ui.desktop.MemoryDesktopCtrl = ui.desktop.Host.Memory,
-        ui.desktop.DesktopSys,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-e2e")?
         defer std.r#test.TempDir.close_quiet(move tmp)

@@ -1165,7 +1165,6 @@ pub fn gui_update(
     std.sys.Env,
     std.sys.Fs,
     bglyph.platform.PlatformSys,
-    ui.desktop.Host,
 } {
     match move msg {
         .NoOp => {},
@@ -1205,37 +1204,20 @@ pub fn gui_update(
             s.show_all_diagnostics = !s.show_all_diagnostics
         },
         .NewSampleProject => {
-            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Choose Folder for New Sample Project"),
-                can_choose_files: false,
-                can_choose_directories: true,
-                allows_multiple: false,
-            })).ok() ?? .None
-            if picked is .Some(paths) {
-                if paths.len() > 0 {
-                    let target_dir = std.path.join(paths[0].clone(), "archive")
-                    match bglyph.verify_font.init_sample_project(target_dir, s.lang) {
-                        .Ok(pp) => load_project_into_state(mut s, pp),
-                        .Err(d) => {
-                            s.status_banner = "[${d.code}] ${d.message}"
-                            s.status_is_error = true
-                        },
-                    }
+            if bglyph.platform.pick_open_path("Choose Folder for New Sample Project", .None, [], true) is .Some(folder) {
+                let target_dir = std.path.join(folder, "archive")
+                match bglyph.verify_font.init_sample_project(target_dir, s.lang) {
+                    .Ok(pp) => load_project_into_state(mut s, pp),
+                    .Err(d) => {
+                        s.status_banner = "[${d.code}] ${d.message}"
+                        s.status_is_error = true
+                    },
                 }
             }
         },
         .OpenProjectDialog => {
-            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Open project.json"),
-                can_choose_files: true,
-                can_choose_directories: false,
-                allows_multiple: false,
-                allowed_extensions: ["json"],
-            })).ok() ?? .None
-            if picked is .Some(paths) {
-                if paths.len() > 0 {
-                    load_project_into_state(mut s, paths[0].clone())
-                }
+            if bglyph.platform.pick_open_path("Open project.json", .None, ["json"], false) is .Some(chosen_path) {
+                load_project_into_state(mut s, chosen_path)
             }
         },
         .SaveProject => {
@@ -1275,11 +1257,12 @@ pub fn gui_update(
             }
         },
         .SaveProjectAsDialog => {
-            let picked = (try ui.desktop.save_file(ui.desktop.SaveFileOptions {
-                title: .Some("Save project.json As"),
-                default_name: .Some("project.json"),
-                allowed_extensions: ["json"],
-            })).ok() ?? .None
+            let picked = bglyph.platform.pick_save_path(
+                "Save project.json As",
+                .Some(s.project_dir.clone()),
+                "project.json",
+                ["json"],
+            )
             if picked is .Some(dest_path) {
                 let dest_dir = bglyph.model.project_dir_of(dest_path.clone())
                 let cur_base_full = bglyph.model.resolve_asset_path(s.project_dir, s.project.font.base)
@@ -1394,16 +1377,14 @@ pub fn gui_update(
             s.status_is_error = err_cnt > 0
         },
         .ExportFontsDialog => {
-            let default_dist = std.path.join(s.project_dir.clone(), "dist")
-            let picked_dir_opt = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Choose Export Folder for TTF + WOFF2"),
-                directory: .Some(s.project_dir.clone()),
-                can_choose_files: false,
-                can_choose_directories: true,
-                allows_multiple: false,
-            })).ok() ?? .None
-            let out_dir = if picked_dir_opt is .Some(dirs) {
-                if dirs.len() > 0 { dirs[0].clone() } else { default_dist }
+            let picked_dir_opt = bglyph.platform.pick_open_path(
+                "Choose Export Folder for TTF + WOFF2",
+                .Some(s.project_dir.clone()),
+                [],
+                true,
+            )
+            let out_dir = if picked_dir_opt is .Some(chosen_dir) {
+                chosen_dir
             } else {
                 return
             }
@@ -1429,32 +1410,27 @@ pub fn gui_update(
             }
         },
         .PickBaseFontDialog => {
-            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Select Static TrueType Base Font (.ttf)"),
-                directory: .Some(s.project_dir.clone()),
-                can_choose_files: true,
-                can_choose_directories: false,
-                allows_multiple: false,
-                allowed_extensions: ["ttf"],
-            })).ok() ?? .None
-            if picked is .Some(paths) {
-                if paths.len() > 0 {
-                    let chosen = paths[0].clone()
-                    let rel = normalize_portable_rel_path(std.path.relative(s.project_dir.clone(), chosen.clone()))
-                    push_undo_snapshot(mut s)
-                    if bglyph.model.is_safe_relative_path(rel.clone()) {
-                        s.project.font.base = rel
-                    } else {
-                        let assets_dir = std.path.join(s.project_dir.clone(), "assets")
-                        let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
-                        let dst = std.path.join(assets_dir, "base.ttf")
-                        let _ = try std.sys.Fs.copy_file(chosen, dst)
-                        s.project.font.base = "assets/base.ttf"
-                    }
-                    s.light_base_path_key = ""
-                    ensure_light_base_loaded(mut s)
-                    mark_project_edited_fast(mut s, false)
+            let picked = bglyph.platform.pick_open_path(
+                "Select Static TrueType Base Font (.ttf)",
+                .Some(s.project_dir.clone()),
+                ["ttf"],
+                false,
+            )
+            if picked is .Some(chosen) {
+                let rel = normalize_portable_rel_path(std.path.relative(s.project_dir.clone(), chosen.clone()))
+                push_undo_snapshot(mut s)
+                if bglyph.model.is_safe_relative_path(rel.clone()) {
+                    s.project.font.base = rel
+                } else {
+                    let assets_dir = std.path.join(s.project_dir.clone(), "assets")
+                    let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
+                    let dst = std.path.join(assets_dir, "base.ttf")
+                    let _ = try std.sys.Fs.copy_file(chosen, dst)
+                    s.project.font.base = "assets/base.ttf"
                 }
+                s.light_base_path_key = ""
+                ensure_light_base_loaded(mut s)
+                mark_project_edited_fast(mut s, false)
             }
         },
         .SetSearchQuery { text } => {
@@ -1646,30 +1622,25 @@ pub fn gui_update(
         },
         .PickRuleImageDialog => {
             if s.selected_rule_idx < s.project.rules.len() {
-                let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                    title: .Some("Select PNG or JPEG Image"),
-                    directory: .Some(s.project_dir.clone()),
-                    can_choose_files: true,
-                    can_choose_directories: false,
-                    allows_multiple: false,
-                    allowed_extensions: ["png", "jpg", "jpeg"],
-                })).ok() ?? .None
-                if picked is .Some(paths) {
-                    if paths.len() > 0 {
-                        let chosen = paths[0].clone()
-                        let rel = normalize_portable_rel_path(std.path.relative(s.project_dir.clone(), chosen.clone()))
-                        let final_rel = if bglyph.model.is_safe_relative_path(rel.clone()) {
-                            rel
-                        } else {
-                            let assets_dir = std.path.join(s.project_dir.clone(), "assets")
-                            let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
-                            let fname = file_basename_any_sep(chosen.clone())
-                            let dst = std.path.join(assets_dir, fname.clone())
-                            let _ = try std.sys.Fs.copy_file(chosen, dst)
-                            "assets/$fname"
-                        }
-                        cmds.send(.SetRuleImagePath { text: final_rel })
+                let picked = bglyph.platform.pick_open_path(
+                    "Select PNG or JPEG Image",
+                    .Some(s.project_dir.clone()),
+                    ["png", "jpg", "jpeg"],
+                    false,
+                )
+                if picked is .Some(chosen) {
+                    let rel = normalize_portable_rel_path(std.path.relative(s.project_dir.clone(), chosen.clone()))
+                    let final_rel = if bglyph.model.is_safe_relative_path(rel.clone()) {
+                        rel
+                    } else {
+                        let assets_dir = std.path.join(s.project_dir.clone(), "assets")
+                        let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
+                        let fname = file_basename_any_sep(chosen.clone())
+                        let dst = std.path.join(assets_dir, fname.clone())
+                        let _ = try std.sys.Fs.copy_file(chosen, dst)
+                        "assets/$fname"
                     }
+                    cmds.send(.SetRuleImagePath { text: final_rel })
                 }
             }
         },
@@ -1757,18 +1728,14 @@ pub fn gui_update(
 
         // Proposal workflow
         .LoadProposalDialog => {
-            let picked = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Open *.proposal.json"),
-                directory: .Some(s.project_dir.clone()),
-                can_choose_files: true,
-                can_choose_directories: false,
-                allows_multiple: false,
-                allowed_extensions: ["json"],
-            })).ok() ?? .None
-            if picked is .Some(paths) {
-                if paths.len() > 0 {
-                    load_proposal_file_into_state(mut s, paths[0].clone())
-                }
+            let picked = bglyph.platform.pick_open_path(
+                "Open *.proposal.json",
+                .Some(s.project_dir.clone()),
+                ["json"],
+                false,
+            )
+            if picked is .Some(chosen_prop) {
+                load_proposal_file_into_state(mut s, chosen_prop)
             }
         },
         .ScanProjectProposals => {
@@ -2747,8 +2714,6 @@ priv fn run_desktop_gui_with_tasks(
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
-    ui.desktop.Host,
-    ui.desktop.DesktopSys,
 } {
     let state = init_gui_state(initial_project_path, explicit_lang)
     state.async_worker_active = true
@@ -2846,8 +2811,6 @@ pub fn run_desktop_gui_opts(
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
-    ui.desktop.Host,
-    ui.desktop.DesktopSys,
 } {
     run_desktop_gui_with_tasks(initial_project_path, explicit_lang, smoke_first_frame)
 }
@@ -2860,8 +2823,6 @@ pub fn run_desktop_gui(
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
     ui.WindowHost,
-    ui.desktop.Host,
-    ui.desktop.DesktopSys,
 } {
     run_desktop_gui_opts(initial_project_path, explicit_lang, false)
 }

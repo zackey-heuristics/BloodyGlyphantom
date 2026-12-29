@@ -1,5 +1,9 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -29,7 +33,12 @@ __asm__(".section .deplibs,\"MS\",@progbits,1\n"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
 #include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
 #define BGLYPH_TLS __declspec(thread)
 #else
 #define BGLYPH_TLS _Thread_local
@@ -886,3 +895,378 @@ int32_t bglyph_qr_decode_rgba(
     quirc_destroy(qr);
     return -2;
 }
+
+#ifndef __APPLE__
+
+#ifdef _WIN32
+static wchar_t *bglyph_win_utf8_to_wide(const uint8_t *ptr, size_t len) {
+    if (!ptr || len == 0) {
+        return NULL;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)ptr, (int)len, NULL, 0);
+    if (wlen <= 0) {
+        return NULL;
+    }
+    wchar_t *out = (wchar_t *)malloc(((size_t)wlen + 1u) * sizeof(wchar_t));
+    if (!out) {
+        return NULL;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)ptr, (int)len, out, wlen);
+    out[wlen] = L'\0';
+    return out;
+}
+
+static wchar_t *bglyph_win_build_filter_spec(const uint8_t *exts_ptr, size_t exts_len, wchar_t **out_first_ext) {
+    if (out_first_ext) {
+        *out_first_ext = NULL;
+    }
+    if (!exts_ptr || exts_len == 0) {
+        return NULL;
+    }
+    /* Convert "json" or "png,jpg,jpeg" into "*.json" or "*.png;*.jpg;*.jpeg" */
+    size_t max_chars = exts_len * 4u + 16u;
+    char *spec_utf8 = (char *)malloc(max_chars);
+    if (!spec_utf8) {
+        return NULL;
+    }
+    size_t pos = 0;
+    size_t seg_start = 0;
+    int seg_count = 0;
+    for (size_t i = 0; i <= exts_len; i++) {
+        if (i == exts_len || exts_ptr[i] == ',') {
+            size_t s = seg_start;
+            size_t e = i;
+            while (s < e && (exts_ptr[s] == ' ' || exts_ptr[s] == '.')) s++;
+            while (e > s && exts_ptr[e - 1] == ' ') e--;
+            if (e > s) {
+                if (seg_count == 0 && out_first_ext) {
+                    *out_first_ext = bglyph_win_utf8_to_wide(exts_ptr + s, e - s);
+                }
+                if (seg_count > 0) {
+                    spec_utf8[pos++] = ';';
+                }
+                spec_utf8[pos++] = '*';
+                spec_utf8[pos++] = '.';
+                memcpy(spec_utf8 + pos, exts_ptr + s, e - s);
+                pos += (e - s);
+                seg_count++;
+            }
+            seg_start = i + 1u;
+        }
+    }
+    if (seg_count == 0) {
+        free(spec_utf8);
+        return NULL;
+    }
+    wchar_t *wspec = bglyph_win_utf8_to_wide((const uint8_t *)spec_utf8, pos);
+    free(spec_utf8);
+    return wspec;
+}
+
+static void bglyph_win_set_dialog_folder(IFileDialog *dlg, const wchar_t *wdir) {
+    if (!dlg || !wdir || wdir[0] == L'\0') {
+        return;
+    }
+    wchar_t full_buf[4096];
+    DWORD flen = GetFullPathNameW(wdir, 4096, full_buf, NULL);
+    const wchar_t *target = (flen > 0 && flen < 4096) ? full_buf : wdir;
+    IShellItem *folder = NULL;
+    if (SUCCEEDED(SHCreateItemFromParsingName(target, NULL, &IID_IShellItem, (void **)&folder)) && folder != NULL) {
+        (void)IFileDialog_SetFolder(dlg, folder);
+        IShellItem_Release(folder);
+    }
+}
+
+static int32_t bglyph_win_copy_shell_item_utf8(IShellItem *item, uint8_t *out_buf, size_t out_cap) {
+    if (!item || !out_buf || out_cap == 0) {
+        return -1;
+    }
+    PWSTR wpath = NULL;
+    HRESULT hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &wpath);
+    if (FAILED(hr) || !wpath) {
+        if (wpath) CoTaskMemFree(wpath);
+        return 0;
+    }
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, NULL, 0, NULL, NULL);
+    if (ulen <= 1) {
+        CoTaskMemFree(wpath);
+        return 0;
+    }
+    size_t n = (size_t)(ulen - 1);
+    if (n > out_cap) {
+        CoTaskMemFree(wpath);
+        return -3;
+    }
+    char *tmp = (char *)malloc((size_t)ulen);
+    if (!tmp) {
+        CoTaskMemFree(wpath);
+        return -4;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, wpath, -1, tmp, ulen, NULL, NULL);
+    memcpy(out_buf, tmp, n);
+    free(tmp);
+    CoTaskMemFree(wpath);
+    return (int32_t)n;
+}
+#endif
+
+#ifdef __linux__
+static int bglyph_linux_append_sh_quoted(char *dst, size_t cap, size_t *io_len, const uint8_t *src, size_t src_len) {
+    size_t p = *io_len;
+    if (p + 2u >= cap) return 0;
+    dst[p++] = '\'';
+    for (size_t i = 0; i < src_len; i++) {
+        uint8_t c = src[i];
+        if (c == 0) break;
+        if (c == '\'') {
+            if (p + 4u >= cap) return 0;
+            dst[p++] = '\'';
+            dst[p++] = '\\';
+            dst[p++] = '\'';
+            dst[p++] = '\'';
+        } else {
+            if (p + 2u >= cap) return 0;
+            dst[p++] = (char)c;
+        }
+    }
+    dst[p++] = '\'';
+    dst[p] = '\0';
+    *io_len = p;
+    return 1;
+}
+
+static int bglyph_linux_append_lit(char *dst, size_t cap, size_t *io_len, const char *lit) {
+    size_t n = strlen(lit);
+    if (*io_len + n + 1u >= cap) return 0;
+    memcpy(dst + *io_len, lit, n + 1u);
+    *io_len += n;
+    return 1;
+}
+
+static int32_t bglyph_linux_run_zenity(const char *cmd, uint8_t *out_buf, size_t out_cap) {
+    if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) {
+        return 0;
+    }
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        return 0;
+    }
+    char line[4096];
+    size_t total = 0;
+    if (fgets(line, (int)sizeof(line), fp) != NULL) {
+        total = strlen(line);
+        while (total > 0 && (line[total - 1] == '\n' || line[total - 1] == '\r')) {
+            total--;
+        }
+    }
+    int status = pclose(fp);
+    if (status != 0 || total == 0) {
+        return 0;
+    }
+    if (total > out_cap) {
+        return -3;
+    }
+    memcpy(out_buf, line, total);
+    return (int32_t)total;
+}
+#endif
+
+int32_t bglyph_dialog_open_path(
+    const uint8_t *title_ptr,
+    size_t title_len,
+    const uint8_t *dir_ptr,
+    size_t dir_len,
+    const uint8_t *exts_ptr,
+    size_t exts_len,
+    int32_t choose_dirs,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (!out_buf || out_cap == 0) {
+        return -1;
+    }
+#ifdef _WIN32
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    int need_uninit = SUCCEEDED(co_hr);
+    if (!need_uninit && co_hr != RPC_E_CHANGED_MODE) {
+        return 0;
+    }
+
+    wchar_t *wtitle = bglyph_win_utf8_to_wide(title_ptr, title_len);
+    wchar_t *wdir = bglyph_win_utf8_to_wide(dir_ptr, dir_len);
+    wchar_t *wspec = choose_dirs ? NULL : bglyph_win_build_filter_spec(exts_ptr, exts_len, NULL);
+
+    IFileOpenDialog *dlg = NULL;
+    int32_t result = 0;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dlg);
+    if (SUCCEEDED(hr) && dlg != NULL) {
+        DWORD opts = 0;
+        if (SUCCEEDED(IFileOpenDialog_GetOptions(dlg, &opts))) {
+            opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+            opts |= choose_dirs ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
+            (void)IFileOpenDialog_SetOptions(dlg, opts);
+        }
+        if (wtitle) {
+            (void)IFileOpenDialog_SetTitle(dlg, wtitle);
+        }
+        bglyph_win_set_dialog_folder((IFileDialog *)dlg, wdir);
+        if (wspec) {
+            COMDLG_FILTERSPEC fs;
+            fs.pszName = wspec;
+            fs.pszSpec = wspec;
+            (void)IFileOpenDialog_SetFileTypes(dlg, 1, &fs);
+        }
+        if (SUCCEEDED(IFileOpenDialog_Show(dlg, NULL))) {
+            IShellItem *item = NULL;
+            if (SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item)) && item != NULL) {
+                result = bglyph_win_copy_shell_item_utf8(item, out_buf, out_cap);
+                IShellItem_Release(item);
+            }
+        }
+        IFileOpenDialog_Release(dlg);
+    }
+
+    free(wspec);
+    free(wdir);
+    free(wtitle);
+    if (need_uninit) {
+        CoUninitialize();
+    }
+    return result;
+#elif defined(__linux__)
+    (void)exts_ptr;
+    (void)exts_len;
+    char cmd[8192];
+    size_t len = 0;
+    cmd[0] = '\0';
+    if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, "zenity --file-selection")) return 0;
+    if (choose_dirs) {
+        if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " --directory")) return 0;
+    }
+    if (title_ptr && title_len > 0) {
+        if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " --title=")) return 0;
+        if (!bglyph_linux_append_sh_quoted(cmd, sizeof(cmd), &len, title_ptr, title_len)) return 0;
+    }
+    if (dir_ptr && dir_len > 0) {
+        if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " --filename=")) return 0;
+        if (!bglyph_linux_append_sh_quoted(cmd, sizeof(cmd), &len, dir_ptr, dir_len)) return 0;
+    }
+    if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " 2>/dev/null")) return 0;
+    return bglyph_linux_run_zenity(cmd, out_buf, out_cap);
+#else
+    (void)title_ptr;
+    (void)title_len;
+    (void)dir_ptr;
+    (void)dir_len;
+    (void)exts_ptr;
+    (void)exts_len;
+    (void)choose_dirs;
+    return 0;
+#endif
+}
+
+int32_t bglyph_dialog_save_path(
+    const uint8_t *title_ptr,
+    size_t title_len,
+    const uint8_t *dir_ptr,
+    size_t dir_len,
+    const uint8_t *default_name_ptr,
+    size_t default_name_len,
+    const uint8_t *exts_ptr,
+    size_t exts_len,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (!out_buf || out_cap == 0) {
+        return -1;
+    }
+#ifdef _WIN32
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    int need_uninit = SUCCEEDED(co_hr);
+    if (!need_uninit && co_hr != RPC_E_CHANGED_MODE) {
+        return 0;
+    }
+
+    wchar_t *wtitle = bglyph_win_utf8_to_wide(title_ptr, title_len);
+    wchar_t *wdir = bglyph_win_utf8_to_wide(dir_ptr, dir_len);
+    wchar_t *wname = bglyph_win_utf8_to_wide(default_name_ptr, default_name_len);
+    wchar_t *wfirst_ext = NULL;
+    wchar_t *wspec = bglyph_win_build_filter_spec(exts_ptr, exts_len, &wfirst_ext);
+
+    IFileSaveDialog *dlg = NULL;
+    int32_t result = 0;
+    HRESULT hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileSaveDialog, (void **)&dlg);
+    if (SUCCEEDED(hr) && dlg != NULL) {
+        DWORD opts = 0;
+        if (SUCCEEDED(IFileSaveDialog_GetOptions(dlg, &opts))) {
+            opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT;
+            (void)IFileSaveDialog_SetOptions(dlg, opts);
+        }
+        if (wtitle) {
+            (void)IFileSaveDialog_SetTitle(dlg, wtitle);
+        }
+        bglyph_win_set_dialog_folder((IFileDialog *)dlg, wdir);
+        if (wname) {
+            (void)IFileSaveDialog_SetFileName(dlg, wname);
+        }
+        if (wspec) {
+            COMDLG_FILTERSPEC fs;
+            fs.pszName = wspec;
+            fs.pszSpec = wspec;
+            (void)IFileSaveDialog_SetFileTypes(dlg, 1, &fs);
+        }
+        if (wfirst_ext) {
+            (void)IFileSaveDialog_SetDefaultExtension(dlg, wfirst_ext);
+        }
+        if (SUCCEEDED(IFileSaveDialog_Show(dlg, NULL))) {
+            IShellItem *item = NULL;
+            if (SUCCEEDED(IFileSaveDialog_GetResult(dlg, &item)) && item != NULL) {
+                result = bglyph_win_copy_shell_item_utf8(item, out_buf, out_cap);
+                IShellItem_Release(item);
+            }
+        }
+        IFileSaveDialog_Release(dlg);
+    }
+
+    free(wfirst_ext);
+    free(wspec);
+    free(wname);
+    free(wdir);
+    free(wtitle);
+    if (need_uninit) {
+        CoUninitialize();
+    }
+    return result;
+#elif defined(__linux__)
+    (void)dir_ptr;
+    (void)dir_len;
+    (void)exts_ptr;
+    (void)exts_len;
+    char cmd[8192];
+    size_t len = 0;
+    cmd[0] = '\0';
+    if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, "zenity --file-selection --save --confirm-overwrite")) return 0;
+    if (title_ptr && title_len > 0) {
+        if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " --title=")) return 0;
+        if (!bglyph_linux_append_sh_quoted(cmd, sizeof(cmd), &len, title_ptr, title_len)) return 0;
+    }
+    if (default_name_ptr && default_name_len > 0) {
+        if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " --filename=")) return 0;
+        if (!bglyph_linux_append_sh_quoted(cmd, sizeof(cmd), &len, default_name_ptr, default_name_len)) return 0;
+    }
+    if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &len, " 2>/dev/null")) return 0;
+    return bglyph_linux_run_zenity(cmd, out_buf, out_cap);
+#else
+    (void)title_ptr;
+    (void)title_len;
+    (void)dir_ptr;
+    (void)dir_len;
+    (void)default_name_ptr;
+    (void)default_name_len;
+    (void)exts_ptr;
+    (void)exts_len;
+    return 0;
+#endif
+}
+
+#endif /* !__APPLE__ */
