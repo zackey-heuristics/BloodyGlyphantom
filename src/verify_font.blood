@@ -31,6 +31,9 @@ pub struct VerifyReport {
     pub rules_verified_count: u64
     pub license_preserved: bool
     pub ttf_woff2_shaping_equal: bool
+    pub attachments_verified: bool
+    pub attachments_count: u64
+    pub attachments_total_bytes: u64
     pub harfbuzz_checked: bool
     pub harfbuzz_checked_count: u64
     pub ots_checked: bool
@@ -120,12 +123,14 @@ pub fn has_any_renderer() -> bool needs { std.sys.Env, std.sys.Fs, bglyph.platfo
 pub struct ShaperEnvConfig {
     pub hb_bin: Option<str>
     pub temp_dir: str
+    pub att_limits: bglyph.attachments.AttachmentLimits
 }
 
 pub fn resolve_shaper_env_config() -> ShaperEnvConfig needs { std.sys.Env, std.sys.Fs } {
     ShaperEnvConfig {
         hb_bin: find_executable_on_path("hb-shape"),
         temp_dir: os_temp_dir(),
+        att_limits: bglyph.attachments.resolve_attachment_limits(),
     }
 }
 
@@ -585,6 +590,7 @@ pub fn init_sample_project(
                 extra_json: [],
             },
         ],
+        attachments: [],
         extra_json: [],
     }
 
@@ -1030,6 +1036,54 @@ pub fn verify_built_fonts(
         }
     }
 
+    // Verify embedded BGAT attachments in built TTF (and WOFF2 when present) against project.json
+    let limits = bglyph.attachments.resolve_attachment_limits()
+    let att_diags_before = diags.len()
+    let expected_atts = bglyph.compiler.load_and_validate_project_attachments(
+        project_dir.clone(),
+        proj,
+        limits,
+        lang,
+        mut diags,
+    )
+    let attachments_count = expected_atts.len()
+    let attachments_total_bytes: u64 = 0
+    for ea in expected_atts {
+        attachments_total_bytes += ea.data.len()
+    }
+    let att_load_had_err = false
+    for di in att_diags_before..diags.len() {
+        if diags[di].severity == .Error {
+            att_load_had_err = true
+            break
+        }
+    }
+    let ttf_att_ok = if ttf_exists && !att_load_had_err {
+        match bglyph.attachments.verify_written_font_attachments_on_disk(ttf_path.clone(), expected_atts, limits, lang) {
+            .Ok(_) => true,
+            .Err(errs) => {
+                for ed in move errs { diags.push(move ed) }
+                false
+            },
+        }
+    } else {
+        false
+    }
+    let woff2_att_ok = if !woff2_exists {
+        true
+    } else if !att_load_had_err {
+        match bglyph.attachments.verify_written_font_attachments_on_disk(woff2_path.clone(), expected_atts, limits, lang) {
+            .Ok(_) => true,
+            .Err(errs) => {
+                for ed in move errs { diags.push(move ed) }
+                false
+            },
+        }
+    } else {
+        false
+    }
+    let attachments_verified = !att_load_had_err && ttf_att_ok && woff2_att_ok
+
     let any_verifiable_rule = false
     for r in proj.rules {
         if r.enabled && !r.input.is_empty() && !r.input.contains("\n") {
@@ -1051,6 +1105,7 @@ pub fn verify_built_fonts(
         && ttf_exists
         && license_preserved
         && shaping_equal
+        && attachments_verified
         && non_vacuous_rules_ok
         && non_vacuous_hb_ok
     VerifyReport {
@@ -1062,6 +1117,9 @@ pub fn verify_built_fonts(
         rules_verified_count,
         license_preserved,
         ttf_woff2_shaping_equal: shaping_equal,
+        attachments_verified,
+        attachments_count,
+        attachments_total_bytes,
         harfbuzz_checked: hb_checked,
         harfbuzz_checked_count: hb_checked_count,
         ots_checked,

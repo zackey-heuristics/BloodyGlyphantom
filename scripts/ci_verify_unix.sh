@@ -117,7 +117,64 @@ if [ "$STALE_RC" -ne 4 ]; then
     exit 1
 fi
 
-# Bilingual build determinism: --lang en and --lang ja must emit byte-identical TTF & WOFF2
+# Attachment proposal + in-place asset conflict (exit 4) + project attachment apply
+python3 - "$PROJ_DIR" "$WORK_TMP" << 'PYATT_SETUP'
+import json, os, struct, sys
+
+proj_dir = sys.argv[1]
+work = sys.argv[2]
+att_dir = os.path.join(proj_dir, "assets", "attachments")
+os.makedirs(att_dir, exist_ok=True)
+
+samples = b"".join(struct.pack("<h", ((i * 7919) % 30000) - 15000) for i in range(1200))
+with open(os.path.join(att_dir, "call.wav"), "wb") as f:
+    f.write(b"RIFF" + struct.pack("<I", 36 + len(samples)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16) + b"data" + struct.pack("<I", len(samples)) + samples)
+
+with open(os.path.join(att_dir, "report.pdf"), "wb") as f:
+    f.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n")
+
+with open(os.path.join(att_dir, "notes.bin"), "wb") as f:
+    f.write(bytes(range(256)) + b"\x00CI_ATTACHMENT_NOTES\xff")
+
+with open(os.path.join(work, "revised.wav"), "wb") as f:
+    f.write(b"RIFF" + struct.pack("<I", 40) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16) + b"data" + struct.pack("<I", 4) + b"\x10\x20\x30\x40")
+PYATT_SETUP
+
+"$BGLYPH_BIN" inspect "$PROJ_JSON" --json > "$WORK_TMP/inspect_pre_att.json"
+python3 - "$WORK_TMP/inspect_pre_att.json" "$PROJ_DIR/att_changes.json" << 'PYATT_CHG'
+import json, sys
+rev = json.load(open(sys.argv[1], "r", encoding="utf-8"))["revision"]
+chg = {
+    "schemaVersion": 1,
+    "baseRevision": rev,
+    "operations": [
+        {"op": "add_attachment", "attachment": {"id": "call", "path": "assets/attachments/call.wav", "name": "通報 記録.wav", "ruleIds": ["door"]}},
+        {"op": "add_attachment", "attachment": {"id": "report", "path": "assets/attachments/report.pdf", "name": "report.pdf", "ruleIds": ["door"]}},
+        {"op": "add_attachment", "attachment": {"id": "notes", "path": "assets/attachments/notes.bin", "name": "notes.bin"}}
+    ]
+}
+json.dump(chg, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PYATT_CHG
+
+ATT_PROP_JSON="$PROJ_DIR/ci_att.proposal.json"
+"$BGLYPH_BIN" propose "$PROJ_JSON" --changes "$PROJ_DIR/att_changes.json" --out "$ATT_PROP_JSON" --json > "$WORK_TMP/att_propose.json"
+"$BGLYPH_BIN" diff "$PROJ_JSON" --proposal "$ATT_PROP_JSON" --json > "$WORK_TMP/att_diff.json"
+
+# Modify newly proposed notes.bin in-place -> apply must reject with exit 4 (ATTACHMENT_ASSET_CONFLICT)
+cp "$PROJ_DIR/assets/attachments/notes.bin" "$WORK_TMP/notes.orig.bin"
+printf 'TAMPERED' >> "$PROJ_DIR/assets/attachments/notes.bin"
+ATT_CONFLICT_RC=0
+"$BGLYPH_BIN" apply "$PROJ_JSON" --proposal "$ATT_PROP_JSON" --json > "$WORK_TMP/att_conflict.json" 2>/dev/null || ATT_CONFLICT_RC=$?
+if [ "$ATT_CONFLICT_RC" -ne 4 ]; then
+    echo "ERROR: Expected exit code 4 on in-place modified attachment asset, got $ATT_CONFLICT_RC" >&2
+    exit 1
+fi
+cp "$WORK_TMP/notes.orig.bin" "$PROJ_DIR/assets/attachments/notes.bin"
+
+"$BGLYPH_BIN" apply "$PROJ_JSON" --proposal "$ATT_PROP_JSON" --dry-run --json > "$WORK_TMP/att_apply_dry.json"
+"$BGLYPH_BIN" apply "$PROJ_JSON" --proposal "$ATT_PROP_JSON" --json > "$WORK_TMP/att_apply.json"
+
+# Bilingual build determinism: --lang en and --lang ja must emit byte-identical TTF & WOFF2 (including BGAT v1!)
 DIST_EN="$WORK_TMP/dist_en"
 DIST_JA="$WORK_TMP/dist_ja"
 "$BGLYPH_BIN" --lang en build "$PROJ_JSON" --format ttf,woff2 --out "$DIST_EN" --json > "$WORK_TMP/build_en.json"
@@ -134,11 +191,34 @@ test -s "$PREVIEW_PNG"
 
 "$BGLYPH_BIN" verify "$PROJ_JSON" --out "$DIST_JA" --json > "$WORK_TMP/verify.json"
 
-VERIFY_INFO=$(python3 - "$OS_NAME" "$WORK_TMP" << 'PYEOF'
-import json, os, sys
+# Isolated font-only recipient extraction + standalone TTF/WOFF2 edit lifecycle
+for EXT in ttf woff2; do
+    REC_DIR="$WORK_TMP/recipient_only_$EXT"
+    mkdir -p "$REC_DIR"
+    cp "$DIST_JA/ArchiveSeven.$EXT" "$REC_DIR/lone.$EXT"
+    "$BGLYPH_BIN" attachments list "$REC_DIR/lone.$EXT" --json > "$WORK_TMP/att_list_$EXT.json"
+    "$BGLYPH_BIN" attachments verify "$REC_DIR/lone.$EXT" --json > "$WORK_TMP/att_verify_$EXT.json"
+    "$BGLYPH_BIN" attachments extract "$REC_DIR/lone.$EXT" --id call --out-dir "$REC_DIR/sel" --json > "$WORK_TMP/att_ext_sel_$EXT.json"
+    "$BGLYPH_BIN" attachments extract "$REC_DIR/lone.$EXT" --all --out-dir "$REC_DIR/all" --json > "$WORK_TMP/att_ext_all_$EXT.json"
+
+    # Standalone replace + remove on lone font without recompiling rules
+    "$BGLYPH_BIN" attachments replace "$REC_DIR/lone.$EXT" --id call --file "$WORK_TMP/revised.wav" --out "$REC_DIR/revised.$EXT" --json > "$WORK_TMP/att_rep_$EXT.json"
+    "$BGLYPH_BIN" attachments remove "$REC_DIR/revised.$EXT" --id report --out "$REC_DIR/rem1.$EXT" --json > "$WORK_TMP/att_rem1_$EXT.json"
+    "$BGLYPH_BIN" attachments remove "$REC_DIR/rem1.$EXT" --id notes --out "$REC_DIR/rem2.$EXT" --json > "$WORK_TMP/att_rem2_$EXT.json"
+    "$BGLYPH_BIN" attachments remove "$REC_DIR/rem2.$EXT" --id call --out "$REC_DIR/stripped.$EXT" --json > "$WORK_TMP/att_strip_$EXT.json"
+    "$BGLYPH_BIN" attachments verify "$REC_DIR/stripped.$EXT" --json > "$WORK_TMP/att_ver_strip_$EXT.json"
+done
+
+VERIFY_INFO=$(python3 - "$OS_NAME" "$WORK_TMP" "$PROJ_DIR" "$DIST_JA" << 'PYEOF'
+import hashlib, json, os, sys
 
 os_name = sys.argv[1]
 work = sys.argv[2]
+proj_dir = sys.argv[3]
+dist_ja = sys.argv[4]
+
+def sha256_path(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
 
 def load_ok(name, expected_code=0):
     with open(os.path.join(work, name), "r", encoding="utf-8") as f:
@@ -160,17 +240,48 @@ load_ok("diff.json")
 load_ok("apply_dry.json")
 load_ok("apply.json")
 load_ok("apply_stale.json", expected_code=4)
+load_ok("att_propose.json")
+load_ok("att_diff.json")
+att_conf = load_ok("att_conflict.json", expected_code=4)
+assert any(d["code"] == "ATTACHMENT_ASSET_CONFLICT" for d in att_conf["diagnostics"])
+load_ok("att_apply_dry.json")
+load_ok("att_apply.json")
+
 b_en = load_ok("build_en.json")
 b_ja = load_ok("build_ja.json")
 assert b_en["data"]["ttfBytes"] > 10000 and b_en["data"]["woff2Bytes"] > 5000
+assert b_ja["data"]["attachmentCount"] == 3
 assert "MIT License" not in b_en["data"]["baseFontLicense"]
+for raw_leak in ("call.wav", "通報 記録.wav", "report.pdf", "notes.bin", "project.json"):
+    assert not os.path.exists(os.path.join(dist_ja, raw_leak)), f"dist leaked {raw_leak}"
 load_ok("preview.json")
 
 ver = load_ok("verify.json")
 vd = ver["data"]
 assert vd["licensePreserved"] is True, "licensePreserved failed"
 assert vd["ttfWoff2ShapingEqual"] is True, "ttfWoff2ShapingEqual failed"
+assert vd["attachmentsVerified"] is True and vd["attachmentCount"] == 3, f"attachmentsVerified failed: {vd}"
 assert vd["rulesVerifiedCount"] >= 5, f"vacuous rulesVerifiedCount: {vd['rulesVerifiedCount']}"
+
+sha_call = sha256_path(os.path.join(proj_dir, "assets", "attachments", "call.wav"))
+sha_pdf = sha256_path(os.path.join(proj_dir, "assets", "attachments", "report.pdf"))
+sha_notes = sha256_path(os.path.join(proj_dir, "assets", "attachments", "notes.bin"))
+
+for ext in ("ttf", "woff2"):
+    lst = load_ok(f"att_list_{ext}.json")
+    assert lst["data"]["attachmentCount"] == 3 and lst["data"]["verified"] is False
+    v_att = load_ok(f"att_verify_{ext}.json")
+    assert v_att["data"]["attachmentCount"] == 3 and v_att["data"]["verified"] is True
+    load_ok(f"att_ext_sel_{ext}.json")
+    load_ok(f"att_ext_all_{ext}.json")
+    rec_dir = os.path.join(work, f"recipient_only_{ext}")
+    assert sha256_path(os.path.join(rec_dir, "sel", "通報 記録.wav")) == sha_call
+    assert not os.path.exists(os.path.join(rec_dir, "sel", "report.pdf"))
+    assert sha256_path(os.path.join(rec_dir, "all", "通報 記録.wav")) == sha_call
+    assert sha256_path(os.path.join(rec_dir, "all", "report.pdf")) == sha_pdf
+    assert sha256_path(os.path.join(rec_dir, "all", "notes.bin")) == sha_notes
+    v_strip = load_ok(f"att_ver_strip_{ext}.json")
+    assert v_strip["data"]["attachmentCount"] == 0 and v_strip["data"]["hasBgatTable"] is False
 
 backend = vd["rendererBackend"]
 in_proc = vd["inProcessPreview"]
@@ -294,6 +405,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 | Blood Toolchain | \`$BLOOD_VER\` |
 | Static Check / Lint / Unit & Fuzz Tests | Pass (\`blood check\`, \`blood lint\`, \`blood test\`) |
 | CLI E2E + Proposal Conflict + Bilingual Parity | Pass (including spaces & Japanese path \`検証 空白/archive\`) |
+| BGAT v1 Embedded Attachments (TTF & WOFF2) | Pass (collab propose/conflict/apply, font-only list/verify/extract, Japanese+space names, last-remove BGAT omission) |
 | GUI State / Async Coalescing / Zero-WOFF2 Counter Tests | Pass (\`0\` TTF rebuilds on preview-only edits, \`0\` WOFF2 in live preview) |
 | Font Shaping & Raster Backend | \`$RENDER_BACKEND\` (in-process preview: \`$IN_PROC_PREVIEW\`, rules verified: \`$RULES_VERIFIED\`, \`hb-shape\`: \`$HB_CHECKED\`) |
 | Native Window First-Frame Smoke | $GUI_SMOKE_STATUS |

@@ -1,0 +1,2417 @@
+namespace bglyph.attachments
+
+pub const BGAT_TAG: [u8; 4] = b"BGAT"
+pub const BGAT_VERSION_V1: u16 = 1
+
+pub const DEFAULT_MAX_FONT_TABLES: u64 = 256
+pub const DEFAULT_MAX_ATTACHMENTS: u64 = 256
+pub const DEFAULT_MAX_INDEX_BYTES: u64 = 1_048_576
+pub const DEFAULT_MAX_SINGLE_BYTES: u64 = 67_108_864
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 134_217_728
+pub const DEFAULT_MAX_FONT_BYTES: u64 = 268_435_456
+pub const DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES: u64 = 268_435_456
+
+@derive(Copy, Eq, Show)
+pub struct AttachmentLimits {
+    pub max_font_tables: u64
+    pub max_attachments: u64
+    pub max_index_bytes: u64
+    pub max_single_bytes: u64
+    pub max_total_bytes: u64
+    pub max_font_bytes: u64
+    pub max_woff2_decompressed_bytes: u64
+}
+
+pub fn AttachmentLimits.defaults() -> AttachmentLimits {
+    AttachmentLimits {
+        max_font_tables: DEFAULT_MAX_FONT_TABLES,
+        max_attachments: DEFAULT_MAX_ATTACHMENTS,
+        max_index_bytes: DEFAULT_MAX_INDEX_BYTES,
+        max_single_bytes: DEFAULT_MAX_SINGLE_BYTES,
+        max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+        max_font_bytes: DEFAULT_MAX_FONT_BYTES,
+        max_woff2_decompressed_bytes: DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES,
+    }
+}
+
+priv fn env_limit_or(key: str, default_val: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if (try std.num.parse_u64(trimmed)).ok() is .Some(v) {
+                if v > 0 {
+                    return v
+                }
+            }
+        }
+    }
+    default_val
+}
+
+pub fn resolve_attachment_limits() -> AttachmentLimits needs { std.sys.Env } {
+    AttachmentLimits {
+        max_font_tables: env_limit_or("BGLYPH_MAX_FONT_TABLES", DEFAULT_MAX_FONT_TABLES),
+        max_attachments: env_limit_or("BGLYPH_MAX_ATTACHMENTS", DEFAULT_MAX_ATTACHMENTS),
+        max_index_bytes: env_limit_or("BGLYPH_MAX_ATTACHMENT_INDEX_BYTES", DEFAULT_MAX_INDEX_BYTES),
+        max_single_bytes: env_limit_or("BGLYPH_MAX_ATTACHMENT_BYTES", DEFAULT_MAX_SINGLE_BYTES),
+        max_total_bytes: env_limit_or("BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES", DEFAULT_MAX_TOTAL_BYTES),
+        max_font_bytes: env_limit_or("BGLYPH_MAX_FONT_BYTES", DEFAULT_MAX_FONT_BYTES),
+        max_woff2_decompressed_bytes: env_limit_or("BGLYPH_MAX_WOFF2_DECOMPRESSED_BYTES", DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontContainerFormat {
+    Ttf
+    Woff2
+}
+
+pub fn FontContainerFormat.as_str(fmt: FontContainerFormat) -> str {
+    match fmt {
+        .Ttf => "ttf",
+        .Woff2 => "woff2",
+    }
+}
+
+@derive(Eq, Show)
+pub struct AttachmentInput {
+    pub id: str
+    pub name: str
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct AttachmentIndexEntry {
+    pub id: str
+    pub name: str
+    pub offset: u64
+    pub length: u64
+    pub sha256: str
+}
+
+@derive(Eq, Show)
+pub struct AttachmentListReport {
+    pub format: FontContainerFormat
+    pub has_bgat_table: bool
+    pub has_dsig_table: bool
+    pub total_bytes: u64
+    pub entries: Vec<AttachmentIndexEntry>
+}
+
+@derive(Eq, Show)
+pub struct AttachmentVerifyItem {
+    pub id: str
+    pub name: str
+    pub offset: u64
+    pub length: u64
+    pub expected_sha256: str
+    pub actual_sha256: str
+    pub verified: bool
+}
+
+@derive(Eq, Show)
+pub struct AttachmentVerifyReport {
+    pub ok: bool
+    pub format: FontContainerFormat
+    pub has_bgat_table: bool
+    pub has_dsig_table: bool
+    pub total_bytes: u64
+    pub items: Vec<AttachmentVerifyItem>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+@derive(Eq, Show)
+pub struct PlannedExtractionItem {
+    pub id: str
+    pub name: str
+    pub length: u64
+    pub sha256: str
+    pub dest_path: str
+    pub collision: bool
+    pub error_detail: str
+}
+
+@derive(Eq, Show)
+pub struct ExtractionPlan {
+    pub ok: bool
+    pub out_dir: str
+    pub total_bytes: u64
+    pub items: Vec<PlannedExtractionItem>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+@derive(Eq, Show)
+pub struct ExtractedAttachmentItem {
+    pub id: str
+    pub name: str
+    pub length: u64
+    pub sha256: str
+    pub saved_path: str
+}
+
+@derive(Eq, Show)
+pub struct ExtractionReport {
+    pub ok: bool
+    pub partial: bool
+    pub cancelled: bool
+    pub out_dir: str
+    pub total_bytes: u64
+    pub extracted: Vec<ExtractedAttachmentItem>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+pub struct ParsedSfntContainer {
+    pub format: FontContainerFormat
+    pub sfnt_flavor: u32
+    pub has_dsig: bool
+    pub tables: Vec<bglyph.ttf_minimal.RawTable>
+}
+
+/// Computes lowercase 64-character SHA-256 hexadecimal digest via Blood's `std.crypto.sha256`.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+pub fn is_valid_sha256_lower_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn att_diag(
+    sev: bglyph.model.Severity,
+    code: str,
+    att_id: str,
+    field: str,
+    message: str,
+    suggestion: str,
+) -> bglyph.model.Diagnostic {
+    bglyph.model.Diagnostic {
+        severity: sev,
+        code: code.clone(),
+        rule_id: att_id.clone(),
+        field: field.clone(),
+        message: message.clone(),
+        suggestion: suggestion.clone(),
+    }
+}
+
+priv fn u16_be(data: [u8], at: u64) -> Option<u16> {
+    if at + 2 > data.len() { return .None }
+    .Some((data[at].to_u16() << 8) | data[at + 1].to_u16())
+}
+
+priv fn u32_be(data: [u8], at: u64) -> Option<u32> {
+    if at + 4 > data.len() { return .None }
+    .Some(
+        (data[at].to_u32() << 24)
+            | (data[at + 1].to_u32() << 16)
+            | (data[at + 2].to_u32() << 8)
+            | data[at + 3].to_u32(),
+    )
+}
+
+priv fn push_utf8_cp(mut out: str, cp: u32) {
+    let b = std.bytes.Bytes.with_capacity(4)
+    if cp <= 0x7F {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+    if (try b.to_str()).ok() is .Some(s) {
+        out.push(s)
+    }
+}
+
+/// Decomposes common precomposed Unicode characters (Japanese Kana Dakuten/Handakuten,
+/// Latin-1/Extended-A accented letters, and Hangul syllables) and case-folds Latin characters
+/// so NFC/NFD and case-insensitive filename collisions are detected deterministically across OSes.
+pub fn canonical_filename_collision_key(name: str) -> str {
+    let out = ""
+    for ch in name.chars() {
+        let u: u32 = ch
+        // ASCII uppercase -> lowercase
+        if u >= 0x41 && u <= 0x5A {
+            push_utf8_cp(mut out, u + 32)
+            continue
+        }
+        // Fullwidth ASCII uppercase/lowercase -> fold case? No, keep fullwidth distinct from ASCII,
+        // except fullwidth Latin uppercase U+FF21..U+FF3A -> U+FF41..U+FF5A (Windows NTFS folds case!)
+        if u >= 0xFF21 && u <= 0xFF3A {
+            push_utf8_cp(mut out, u + 32)
+            continue
+        }
+        // Hangul Syllables U+AC00..U+D7A3 -> NFD Jamo L + V (+ T)
+        if u >= 0xAC00 && u <= 0xD7A3 {
+            let s_idx = u - 0xAC00
+            let l = 0x1100 + (s_idx / 588)
+            let v = 0x1161 + ((s_idx % 588) / 28)
+            let t = s_idx % 28
+            push_utf8_cp(mut out, l)
+            push_utf8_cp(mut out, v)
+            if t > 0 {
+                push_utf8_cp(mut out, 0x11A7 + t)
+            }
+            continue
+        }
+        // Hiragana & Katakana voiced (dakuten U+3099) and semi-voiced (handakuten U+309A) pairs
+        let kana_decomp: Option<(u32, u32)> = if (u >= 0x304C && u <= 0x3062 && (u & 1) == 0)
+            || (u >= 0x30AC && u <= 0x30C2 && (u & 1) == 0)
+        {
+            // か..ぢ / カ..ヂ (even codepoints are voiced)
+            .Some((u - 1, 0x3099))
+        } else if u == 0x3065 || u == 0x3067 || u == 0x3069 || u == 0x30C5 || u == 0x30C7 || u == 0x30C9 {
+            // づでど / ヅデド
+            .Some((u - 1, 0x3099))
+        } else if (u >= 0x3070 && u <= 0x307D) || (u >= 0x30D0 && u <= 0x30DD) {
+            // ばぱ..ぼぽ / バパ..ボポ (mod 3: 0=base, 1=dakuten, 2=handakuten)
+            let rem = u % 3
+            if rem == 1 {
+                .Some((u - 1, 0x3099))
+            } else if rem == 2 {
+                .Some((u - 2, 0x309A))
+            } else {
+                .None
+            }
+        } else if u == 0x3094 {
+            .Some((0x3046, 0x3099)) // ゔ
+        } else if u == 0x30F4 {
+            .Some((0x30A6, 0x3099)) // ヴ
+        } else if u == 0x309E || u == 0x30FE {
+            .Some((u - 1, 0x3099)) // ゞ / ヾ
+        } else if u == 0x30F7 {
+            .Some((0x30EF, 0x3099))
+        } else if u == 0x30F8 {
+            .Some((0x30F0, 0x3099))
+        } else if u == 0x30F9 {
+            .Some((0x30F1, 0x3099))
+        } else if u == 0x30FA {
+            .Some((0x30F2, 0x3099))
+        } else {
+            .None
+        }
+        if kana_decomp is .Some(kp) {
+            push_utf8_cp(mut out, kp.0)
+            push_utf8_cp(mut out, kp.1)
+            continue
+        }
+
+        // Latin-1 uppercase U+00C0..U+00DE (excluding U+00D7) -> fold to lowercase U+00E0..U+00FE first
+        let lu: u32 = if (u >= 0x00C0 && u <= 0x00D6) || (u >= 0x00D8 && u <= 0x00DE) {
+            u + 32
+        } else {
+            u
+        }
+        // Common Latin-1 lowercase precomposed accents -> base ASCII + combining mark
+        let latin_decomp: Option<(u32, u32)> = match lu {
+            0x00E0 => .Some((0x61, 0x0300)), // à
+            0x00E1 => .Some((0x61, 0x0301)), // á
+            0x00E2 => .Some((0x61, 0x0302)), // â
+            0x00E3 => .Some((0x61, 0x0303)), // ã
+            0x00E4 => .Some((0x61, 0x0308)), // ä
+            0x00E5 => .Some((0x61, 0x030A)), // å
+            0x00E7 => .Some((0x63, 0x0327)), // ç
+            0x00E8 => .Some((0x65, 0x0300)), // è
+            0x00E9 => .Some((0x65, 0x0301)), // é
+            0x00EA => .Some((0x65, 0x0302)), // ê
+            0x00EB => .Some((0x65, 0x0308)), // ë
+            0x00EC => .Some((0x69, 0x0300)), // ì
+            0x00ED => .Some((0x69, 0x0301)), // í
+            0x00EE => .Some((0x69, 0x0302)), // î
+            0x00EF => .Some((0x69, 0x0308)), // ï
+            0x00F1 => .Some((0x6E, 0x0303)), // ñ
+            0x00F2 => .Some((0x6F, 0x0300)), // ò
+            0x00F3 => .Some((0x6F, 0x0301)), // ó
+            0x00F4 => .Some((0x6F, 0x0302)), // ô
+            0x00F5 => .Some((0x6F, 0x0303)), // õ
+            0x00F6 => .Some((0x6F, 0x0308)), // ö
+            0x00F9 => .Some((0x75, 0x0300)), // ù
+            0x00FA => .Some((0x75, 0x0301)), // ú
+            0x00FB => .Some((0x75, 0x0302)), // û
+            0x00FC => .Some((0x75, 0x0308)), // ü
+            0x00FD => .Some((0x79, 0x0301)), // ý
+            0x00FF => .Some((0x79, 0x0308)), // ÿ
+            _ => .None,
+        }
+        if latin_decomp is .Some(lp) {
+            push_utf8_cp(mut out, lp.0)
+            push_utf8_cp(mut out, lp.1)
+            continue
+        }
+        // Standalone voiced/semi-voiced marks U+309B/U+309C remain distinct from combining U+3099/U+309A
+        push_utf8_cp(mut out, lu)
+    }
+    out
+}
+
+/// Extracts the final path component from either POSIX `/` or Windows `\` paths.
+pub fn default_stored_name_from_path(file_path: str) -> str {
+    let norm = file_path.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.len() > 0 {
+        return parts[parts.len() - 1].clone()
+    }
+    file_path.clone()
+}
+
+pub fn validate_attachment_id(
+    id: str,
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> {
+    if id.is_empty() || id.trim() != id || id.len() > 128 {
+        return .Err(att_diag(
+            .Error,
+            "INVALID_ATTACHMENT_ID",
+            id.clone(),
+            field,
+            bglyph.i18n.fmt(lang, "diag.att_invalid_id", [id.clone()]),
+            bglyph.i18n.tr(lang, "diag.att_invalid_id.fix"),
+        ))
+    }
+    for ch in id.chars() {
+        let u: u32 = ch
+        if u <= 0x1F
+            || (u >= 0x7F && u <= 0x9F)
+            || u == 0x2F // '/'
+            || u == 0x5C // '\\'
+            || u == 0x2C // ','
+            || u == 0x3A // ':'
+        {
+            return .Err(att_diag(
+                .Error,
+                "INVALID_ATTACHMENT_ID",
+                id.clone(),
+                field,
+                bglyph.i18n.fmt(lang, "diag.att_invalid_id", [id.clone()]),
+                bglyph.i18n.tr(lang, "diag.att_invalid_id.fix"),
+            ))
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_windows_reserved_device_stem(stem_lower: str) -> bool {
+    if stem_lower == "con" || stem_lower == "prn" || stem_lower == "aux" || stem_lower == "nul" {
+        return true
+    }
+    if stem_lower.starts_with("com") || stem_lower.starts_with("lpt") {
+        let rest: view str = stem_lower[3..]
+        if rest.len() == 1 {
+            let b = rest.byte(0)
+            if b >= '0' && b <= '9' {
+                return true
+            }
+        }
+        // Windows also reserves superscript digits ¹ (U+00B9), ² (U+00B2), ³ (U+00B3)
+        if rest == "\u{00B9}" || rest == "\u{00B2}" || rest == "\u{00B3}" {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a stored attachment filename strictly as a single portable filename:
+/// rejects empty names, `.` / `..`, path separators, drive/ADS colons, control chars,
+/// Windows forbidden punctuation, trailing spaces or periods, and Windows reserved device names.
+pub fn validate_stored_filename(
+    name: str,
+    att_id: str,
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." {
+        return .Err(att_diag(
+            .Error,
+            "INVALID_ATTACHMENT_NAME",
+            att_id,
+            field,
+            bglyph.i18n.fmt(lang, "diag.att_invalid_name", [name.clone()]),
+            bglyph.i18n.tr(lang, "diag.att_invalid_name.fix"),
+        ))
+    }
+    if name.ends_with(" ") || name.ends_with(".") {
+        return .Err(att_diag(
+            .Error,
+            "INVALID_ATTACHMENT_NAME",
+            att_id,
+            field,
+            bglyph.i18n.fmt(lang, "diag.att_invalid_name", [name.clone()]),
+            bglyph.i18n.tr(lang, "diag.att_invalid_name.fix"),
+        ))
+    }
+    for ch in name.chars() {
+        let u: u32 = ch
+        if u <= 0x1F
+            || (u >= 0x7F && u <= 0x9F)
+            || u == 0x2F // '/'
+            || u == 0x5C // '\\'
+            || u == 0x3A // ':' (drive prefix or NTFS alternate data stream)
+            || u == 0x3C // '<'
+            || u == 0x3E // '>'
+            || u == 0x22 // '"'
+            || u == 0x7C // '|'
+            || u == 0x3F // '?'
+            || u == 0x2A // '*'
+        {
+            return .Err(att_diag(
+                .Error,
+                "INVALID_ATTACHMENT_NAME",
+                att_id,
+                field,
+                bglyph.i18n.fmt(lang, "diag.att_invalid_name", [name.clone()]),
+                bglyph.i18n.tr(lang, "diag.att_invalid_name.fix"),
+            ))
+        }
+    }
+
+    let dot_parts = name.split(".")
+    let raw_stem = if dot_parts.len() > 0 { dot_parts[0].trim() } else { name.trim() }
+    let stem_lower = std.text.ascii_lower_str(raw_stem)
+    if is_windows_reserved_device_stem(stem_lower) {
+        return .Err(att_diag(
+            .Error,
+            "INVALID_ATTACHMENT_NAME",
+            att_id,
+            field,
+            bglyph.i18n.fmt(lang, "diag.att_invalid_name", [name.clone()]),
+            bglyph.i18n.tr(lang, "diag.att_invalid_name.fix"),
+        ))
+    }
+
+    .Ok(())
+}
+
+/// Encodes attachments deterministically into a `BGAT` v1 OpenType table payload.
+pub fn encode_bgat_v1(
+    inputs: [AttachmentInput],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<u8>, Vec<bglyph.model.Diagnostic>> {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if inputs.len() > limits.max_attachments {
+        diags.push(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "attachments",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["attachment count", "${inputs.len()}", "${limits.max_attachments}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+        return .Err(diags)
+    }
+
+    let seen_ids: Set<str> = Set.new()
+    let seen_names: Map<str, (str, str)> = Map.new()
+    let total_bytes: u64 = 0
+
+    for i in 0..inputs.len() {
+        let it = inputs[i].clone()
+        let fbase = "attachments[$i]"
+
+        if validate_attachment_id(it.id, "$fbase.id", lang) is .Err(d) {
+            diags.push(d)
+        } else if !seen_ids.insert(it.id.clone()) {
+            diags.push(att_diag(
+                .Error,
+                "DUPLICATE_ATTACHMENT_ID",
+                it.id.clone(),
+                "$fbase.id",
+                bglyph.i18n.fmt(lang, "diag.att_dup_id", [it.id.clone()]),
+                "",
+            ))
+        }
+
+        if validate_stored_filename(it.name, it.id.clone(), "$fbase.name", lang) is .Err(d) {
+            diags.push(d)
+        } else {
+            let nkey = canonical_filename_collision_key(it.name)
+            if seen_names.get_view(nkey.clone()) is .Some(prev) {
+                diags.push(att_diag(
+                    .Error,
+                    "DUPLICATE_ATTACHMENT_NAME",
+                    it.id.clone(),
+                    "$fbase.name",
+                    bglyph.i18n.fmt(lang, "diag.att_dup_name", [it.name.clone(), prev.1.clone(), prev.0.clone()]),
+                    bglyph.i18n.tr(lang, "diag.att_invalid_name.fix"),
+                ))
+            } else {
+                seen_names.insert(nkey, (it.id.clone(), it.name.clone()))
+            }
+        }
+
+        let len = it.data.len()
+        if len > limits.max_single_bytes {
+            diags.push(att_diag(
+                .Error,
+                "ATTACHMENT_LIMIT_EXCEEDED",
+                it.id.clone(),
+                "$fbase.length",
+                bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes (${it.id})", "$len", "${limits.max_single_bytes}"]),
+                bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            ))
+        }
+        if len > limits.max_total_bytes || total_bytes > limits.max_total_bytes - len {
+            let actual_tot = if total_bytes > std.u64.MAX - len { std.u64.MAX } else { total_bytes + len }
+            diags.push(att_diag(
+                .Error,
+                "ATTACHMENT_LIMIT_EXCEEDED",
+                it.id.clone(),
+                "attachments",
+                bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total attachment bytes", "$actual_tot", "${limits.max_total_bytes}"]),
+                bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            ))
+        } else {
+            total_bytes += len
+        }
+    }
+
+    if !diags.is_empty() {
+        return .Err(diags)
+    }
+
+    // Sort deterministically by ID ascending
+    let order: Vec<u64> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => inputs[a].id.cmp(inputs[b].id) }
+
+    let jw = std.json.Writer.new()
+    let cur_off: u64 = 0
+    jw.object { mut jw =>
+        jw.key("entries")
+        jw.array { mut jw =>
+            for idx in order {
+                let ent = inputs[idx].clone()
+                let len = ent.data.len()
+                let digest = sha256_hex(ent.data)
+                jw.object { mut jw =>
+                    jw.field_str("id", ent.id)
+                    jw.field_str("name", ent.name)
+                    jw.field_u64("offset", cur_off)
+                    jw.field_u64("length", len)
+                    jw.field_str("sha256", digest)
+                }
+                cur_off += len
+            }
+        }
+    }
+    let index_json = jw.finish()
+    let index_bytes = std.bytes.of_str(index_json)
+    if index_bytes.len() > limits.max_index_bytes {
+        diags.push(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "BGAT.index",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["BGAT index bytes", "${index_bytes.len()}", "${limits.max_index_bytes}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+        return .Err(diags)
+    }
+
+    let table_total = 12 + index_bytes.len() + total_bytes
+    if table_total > std.u32.MAX.to_u64() {
+        diags.push(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "BGAT",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["BGAT table bytes", "$table_total", "${std.u32.MAX}"]),
+            "",
+        ))
+        return .Err(diags)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(table_total)
+    out.push_bytes(BGAT_TAG)
+    out.push_u16_be(BGAT_VERSION_V1)
+    out.push_u16_be(0)
+    out.push_u32_be(index_bytes.len().to_u32())
+    out.push_bytes(index_bytes)
+    for idx in order {
+        out.push_bytes(inputs[idx].data)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn parse_strict_json_u64(v: view std.json.Value) -> Option<u64> {
+    let raw = v.encode()
+    if raw.is_empty() || raw.starts_with("-") || raw.contains(".") || raw.contains("e") || raw.contains("E") {
+        return .None
+    }
+    (try std.num.parse_u64(raw)).ok()
+}
+
+/// Strictly validates and parses an untrusted `BGAT` v1 table's header, index JSON, limits,
+/// duplicate keys, duplicate IDs/names, integer bounds, and contiguous data region size.
+/// Returns `(entries, data_region_start_offset)`.
+pub fn parse_bgat_index_untrusted(
+    bgat: [u8],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(Vec<AttachmentIndexEntry>, u64), bglyph.model.Diagnostic> {
+    if bgat.len() < 12 {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["header shorter than 12 bytes"]),
+            "",
+        ))
+    }
+    if bgat[0] != 'B' || bgat[1] != 'G' || bgat[2] != 'A' || bgat[3] != 'T' {
+        return .Err(att_diag(
+            .Error,
+            "UNKNOWN_BGAT_FORMAT",
+            "",
+            "BGAT",
+            bglyph.i18n.tr(lang, "diag.bgat_unknown_magic"),
+            "",
+        ))
+    }
+    let ver = u16_be(bgat, 4) ?? 0
+    if ver != BGAT_VERSION_V1 {
+        return .Err(att_diag(
+            .Error,
+            "UNSUPPORTED_BGAT_VERSION",
+            "",
+            "BGAT.version",
+            bglyph.i18n.fmt(lang, "diag.bgat_version", ["$ver"]),
+            "",
+        ))
+    }
+    let reserved = u16_be(bgat, 6) ?? 0
+    if reserved != 0 {
+        return .Err(att_diag(
+            .Error,
+            "UNSUPPORTED_BGAT_FLAGS",
+            "",
+            "BGAT.reserved",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["non-zero reserved header flags ($reserved)"]),
+            "",
+        ))
+    }
+    let index_len = (u32_be(bgat, 8) ?? 0).to_u64()
+    if index_len > limits.max_index_bytes {
+        return .Err(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "BGAT.indexLength",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["BGAT index bytes", "$index_len", "${limits.max_index_bytes}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+    }
+    if 12 + index_len > bgat.len() {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT.index",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["index extends past end of BGAT table"]),
+            "",
+        ))
+    }
+
+    let .Some(index_str) = (try std.text.from_utf8_slice(bgat[12..(12 + index_len)])).ok() else {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT.index",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["index is not valid UTF-8"]),
+            "",
+        ))
+    }
+    let root = std.json.Value.parse(index_str) catch {
+        _ => return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT.index",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["malformed index JSON"]),
+            "",
+        )),
+    }
+
+    match root {
+        .Object { keys, .. } => {
+            if keys.len() != 1 || keys.get(0) != "entries" {
+                return .Err(att_diag(
+                    .Error,
+                    "CORRUPT_BGAT_TABLE",
+                    "",
+                    "BGAT.index",
+                    bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["root object must contain strictly {\"entries\": [...]}"]),
+                    "",
+                ))
+            }
+        },
+        _ => return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT.index",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["index root must be a JSON object"]),
+            "",
+        )),
+    }
+
+    let .Some(entries_v) = root.get_view("entries") else {
+        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", "BGAT.entries", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing entries"]), ""))
+    }
+    if !entries_v.is_array() {
+        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", "BGAT.entries", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entries must be an array"]), ""))
+    }
+    if entries_v.len() > limits.max_attachments {
+        return .Err(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "BGAT.entries",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["attachment count", "${entries_v.len()}", "${limits.max_attachments}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+    }
+
+    let out: Vec<AttachmentIndexEntry> = Vec.with_capacity(entries_v.len())
+    let seen_ids: Set<str> = Set.new()
+    let seen_names: Map<str, (str, str)> = Map.new()
+    let expected_offset: u64 = 0
+
+    for i in 0..entries_v.len() {
+        let .Some(ev) = entries_v.at_view(i) else { continue }
+        let fbase = "BGAT.entries[$i]"
+        match ev {
+            .Object { keys, .. } => {
+                if keys.len() != 5 {
+                    return .Err(att_diag(
+                        .Error,
+                        "CORRUPT_BGAT_TABLE",
+                        "",
+                        fbase,
+                        bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entry must have exactly 5 keys (id, name, offset, length, sha256)"]),
+                        "",
+                    ))
+                }
+                let key_set: Set<str> = Set.new()
+                for ki in 0..keys.len() {
+                    let k = keys.get(ki).clone()
+                    if (k != "id" && k != "name" && k != "offset" && k != "length" && k != "sha256")
+                        || !key_set.insert(k)
+                    {
+                        return .Err(att_diag(
+                            .Error,
+                            "CORRUPT_BGAT_TABLE",
+                            "",
+                            fbase,
+                            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["duplicate or unknown key in BGAT entry"]),
+                            "",
+                        ))
+                    }
+                }
+            },
+            _ => return .Err(att_diag(
+                .Error,
+                "CORRUPT_BGAT_TABLE",
+                "",
+                fbase,
+                bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entry must be an object"]),
+                "",
+            )),
+        }
+
+        let id = if ev.get_view("id") is .Some(iv) {
+            if iv.as_str() is .Some(s) { s } else {
+                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", "$fbase.id", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["id must be string"]), ""))
+            }
+        } else {
+            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", "$fbase.id", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing id"]), ""))
+        }
+
+        match validate_attachment_id(id.clone(), "$fbase.id", lang) {
+            .Ok(_) => {},
+            .Err(d) => return .Err(d),
+        }
+        if !seen_ids.insert(id.clone()) {
+            return .Err(att_diag(
+                .Error,
+                "DUPLICATE_ATTACHMENT_ID",
+                id.clone(),
+                "$fbase.id",
+                bglyph.i18n.fmt(lang, "diag.att_dup_id", [id]),
+                "",
+            ))
+        }
+
+        let name = if ev.get_view("name") is .Some(nv) {
+            if nv.as_str() is .Some(s) { s } else {
+                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.name", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["name must be string"]), ""))
+            }
+        } else {
+            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.name", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing name"]), ""))
+        }
+
+        match validate_stored_filename(name.clone(), id.clone(), "$fbase.name", lang) {
+            .Ok(_) => {},
+            .Err(d) => return .Err(d),
+        }
+        let nkey = canonical_filename_collision_key(name)
+        if seen_names.get_view(nkey.clone()) is .Some(prev) {
+            return .Err(att_diag(
+                .Error,
+                "DUPLICATE_ATTACHMENT_NAME",
+                id,
+                "$fbase.name",
+                bglyph.i18n.fmt(lang, "diag.att_dup_name", [name, prev.1.clone(), prev.0.clone()]),
+                "",
+            ))
+        }
+        seen_names.insert(nkey, (id.clone(), name.clone()))
+
+        let offset = if ev.get_view("offset") is .Some(ov) {
+            if parse_strict_json_u64(ov) is .Some(n) { n } else {
+                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.offset", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["invalid integer offset"]), ""))
+            }
+        } else {
+            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.offset", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing offset"]), ""))
+        }
+
+        let length = if ev.get_view("length") is .Some(lv) {
+            if parse_strict_json_u64(lv) is .Some(n) { n } else {
+                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.length", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["invalid integer length"]), ""))
+            }
+        } else {
+            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.length", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing length"]), ""))
+        }
+
+        if length > limits.max_single_bytes {
+            return .Err(att_diag(
+                .Error,
+                "ATTACHMENT_LIMIT_EXCEEDED",
+                id.clone(),
+                "$fbase.length",
+                bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes ($id)", "$length", "${limits.max_single_bytes}"]),
+                bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            ))
+        }
+
+        if offset != expected_offset {
+            return .Err(att_diag(
+                .Error,
+                "BGAT_LAYOUT_INVALID",
+                id,
+                "$fbase.offset",
+                bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["non-contiguous or overlapping entry offset ($offset != expected $expected_offset)"]),
+                "",
+            ))
+        }
+        if length > limits.max_total_bytes || expected_offset > limits.max_total_bytes - length {
+            let actual_tot = if expected_offset > std.u64.MAX - length { std.u64.MAX } else { expected_offset + length }
+            return .Err(att_diag(
+                .Error,
+                "ATTACHMENT_LIMIT_EXCEEDED",
+                id,
+                "BGAT.entries",
+                bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total attachment bytes", "$actual_tot", "${limits.max_total_bytes}"]),
+                bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            ))
+        }
+        expected_offset += length
+
+        let sha = if ev.get_view("sha256") is .Some(sv) {
+            if sv.as_str() is .Some(s) { s } else {
+                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.sha256", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["sha256 must be string"]), ""))
+            }
+        } else {
+            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.sha256", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing sha256"]), ""))
+        }
+
+        if !is_valid_sha256_lower_hex(sha) {
+            return .Err(att_diag(
+                .Error,
+                "INVALID_ATTACHMENT_DIGEST",
+                id,
+                "$fbase.sha256",
+                bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["sha256 must be 64 lowercase hexadecimal characters"]),
+                "",
+            ))
+        }
+
+        out.push(AttachmentIndexEntry { id, name, offset, length, sha256: sha })
+    }
+
+    let data_start = 12 + index_len
+    if expected_offset > bgat.len() - data_start {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT.data",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["truncated attachment payload region"]),
+            "",
+        ))
+    }
+    if data_start + expected_offset != bgat.len() {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_BGAT_TABLE",
+            "",
+            "BGAT.data",
+            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["trailing unindexed bytes at end of BGAT table"]),
+            "",
+        ))
+    }
+
+    .Ok((move out, data_start))
+}
+
+priv fn tag_to_u32(t: [u8; 4]) -> u32 {
+    (t[0].to_u32() << 24) | (t[1].to_u32() << 16) | (t[2].to_u32() << 8) | t[3].to_u32()
+}
+
+/// Parses a static TrueType `.ttf` or `.woff2` container into raw SFNT tables without
+/// recompiling glyphs or GSUB, enforcing all untrusted container & table ceilings.
+pub fn parse_font_container_untrusted(
+    font_bytes: [u8],
+    source_label: str,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<ParsedSfntContainer, bglyph.model.Diagnostic> {
+    if font_bytes.is_empty() {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_FONT_CONTAINER",
+            "",
+            source_label,
+            bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "empty file"]),
+            "",
+        ))
+    }
+    if font_bytes.len() > limits.max_font_bytes {
+        return .Err(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            source_label,
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["font file bytes", "${font_bytes.len()}", "${limits.max_font_bytes}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+    }
+    if font_bytes.len() < 12 {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_FONT_CONTAINER",
+            "",
+            source_label,
+            bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "header shorter than 12 bytes"]),
+            "",
+        ))
+    }
+
+    let magic = u32_be(font_bytes, 0) ?? 0
+    if magic == 0x74746366 {
+        return .Err(att_diag(.Error, "UNSUPPORTED_TTC", "", source_label, bglyph.i18n.fmt(lang, "diag.base_ttc", [source_label.clone()]), bglyph.i18n.tr(lang, "diag.base_format.fix")))
+    }
+    if magic == 0x4F54544F {
+        return .Err(att_diag(.Error, "UNSUPPORTED_CFF", "", source_label, bglyph.i18n.fmt(lang, "diag.base_cff", [source_label.clone()]), bglyph.i18n.tr(lang, "diag.base_format.fix")))
+    }
+    if magic == 0x774F4646 {
+        return .Err(att_diag(.Error, "UNSUPPORTED_WOFF1", "", source_label, bglyph.i18n.fmt(lang, "diag.att_unsupported_woff1", [source_label.clone()]), bglyph.i18n.tr(lang, "diag.base_format.fix")))
+    }
+
+    let format: FontContainerFormat = if magic == 0x774F4632 {
+        .Woff2
+    } else if magic == 0x00010000 || magic == 0x74727565 {
+        .Ttf
+    } else {
+        return .Err(att_diag(
+            .Error,
+            "CORRUPT_FONT_CONTAINER",
+            "",
+            source_label,
+            bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "unrecognized sfnt/WOFF2 signature"]),
+            bglyph.i18n.tr(lang, "diag.base_format.fix"),
+        ))
+    }
+
+    let decoded_woff2: Vec<u8> = if format == .Woff2 {
+        match try bglyph.woff2.decode_woff2_to_ttf_with_limits(
+            font_bytes,
+            limits.max_font_tables,
+            limits.max_woff2_decompressed_bytes,
+        ) {
+            .Ok(ttf) => ttf,
+            .Err(werr) => match werr {
+                .UnsupportedFlavor { flavor } => {
+                    if flavor == 0x4F54544F {
+                        return .Err(att_diag(.Error, "UNSUPPORTED_CFF", "", source_label, bglyph.i18n.fmt(lang, "diag.base_cff", [source_label.clone()]), bglyph.i18n.tr(lang, "diag.base_format.fix")))
+                    }
+                    return .Err(att_diag(.Error, "UNSUPPORTED_FONT_FORMAT", "", source_label, bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "unsupported WOFF2 flavor"]), ""))
+                },
+                .InvalidTransformVersion { tag, version } => {
+                    let tname = std.text.from_utf8_lossy(tag)
+                    return .Err(att_diag(
+                        .Error,
+                        "UNSUPPORTED_WOFF2_TRANSFORM",
+                        "",
+                        source_label,
+                        bglyph.i18n.fmt(lang, "diag.att_woff2_transform", [source_label.clone(), tname, "$version"]),
+                        bglyph.i18n.tr(lang, "diag.att_woff2_transform.fix"),
+                    ))
+                },
+                .LimitExceeded { actual, limit } => {
+                    return .Err(att_diag(
+                        .Error,
+                        "ATTACHMENT_LIMIT_EXCEEDED",
+                        "",
+                        source_label,
+                        bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["WOFF2 decompressed size or table count", "$actual", "$limit"]),
+                        bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+                    ))
+                },
+                _ => return .Err(att_diag(
+                    .Error,
+                    "CORRUPT_FONT_CONTAINER",
+                    "",
+                    source_label,
+                    bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "WOFF2 decode error ($werr)"]),
+                    "",
+                )),
+            },
+        }
+    } else {
+        []
+    }
+
+    let sfnt: [u8] = if format == .Woff2 { decoded_woff2.view_of() } else { font_bytes }
+    if sfnt.len() < 12 {
+        return .Err(att_diag(.Error, "CORRUPT_FONT_CONTAINER", "", source_label, bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "truncated sfnt"]), ""))
+    }
+    let sfnt_flavor = u32_be(sfnt, 0) ?? 0
+    let num_tables = (u16_be(sfnt, 4) ?? 0).to_u64()
+    if num_tables == 0 {
+        return .Err(att_diag(.Error, "CORRUPT_FONT_CONTAINER", "", source_label, bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "0 sfnt tables"]), ""))
+    }
+    if num_tables > limits.max_font_tables {
+        return .Err(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            source_label,
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["font table count", "$num_tables", "${limits.max_font_tables}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+    }
+    if 12 + num_tables * 16 > sfnt.len() {
+        return .Err(att_diag(.Error, "CORRUPT_FONT_CONTAINER", "", source_label, bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "table directory truncated"]), ""))
+    }
+
+    let seen_tags: Set<u32> = Set.new()
+    let tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(num_tables)
+    let has_dsig = false
+    let has_cff = false
+    let has_var = false
+
+    for i in 0..num_tables {
+        let base = 12 + i * 16
+        let tag: [u8; 4] = [sfnt[base], sfnt[base + 1], sfnt[base + 2], sfnt[base + 3]]
+        let tkey = tag_to_u32(tag)
+        if !seen_tags.insert(tkey) {
+            return .Err(att_diag(
+                .Error,
+                "CORRUPT_FONT_CONTAINER",
+                "",
+                source_label,
+                bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "duplicate sfnt table tag"]),
+                "",
+            ))
+        }
+        let off = (u32_be(sfnt, base + 8) ?? 0).to_u64()
+        let len = (u32_be(sfnt, base + 12) ?? 0).to_u64()
+        if off > sfnt.len() || len > sfnt.len() - off {
+            return .Err(att_diag(
+                .Error,
+                "CORRUPT_FONT_CONTAINER",
+                "",
+                source_label,
+                bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "table '${std.text.from_utf8_lossy(tag)}' extends past EOF"]),
+                "",
+            ))
+        }
+        if tag == b"DSIG" { has_dsig = true }
+        if tag == b"CFF " || tag == b"CFF2" { has_cff = true }
+        if tag == b"fvar" || tag == b"gvar" { has_var = true }
+        tables.push(bglyph.ttf_minimal.RawTable {
+            tag,
+            data: sfnt[off..(off + len)].to_vec(),
+        })
+    }
+
+    if has_cff {
+        return .Err(att_diag(.Error, "UNSUPPORTED_CFF", "", source_label, bglyph.i18n.fmt(lang, "diag.base_cff", [source_label.clone()]), bglyph.i18n.tr(lang, "diag.base_format.fix")))
+    }
+    if has_var {
+        return .Err(att_diag(.Error, "UNSUPPORTED_VARIABLE_FONT", "", source_label, bglyph.i18n.fmt(lang, "diag.base_variable", [source_label.clone()]), bglyph.i18n.tr(lang, "diag.base_format.fix")))
+    }
+
+    let required: [[u8; 4]; 9] = [
+        b"head", b"hhea", b"maxp", b"hmtx", b"cmap", b"name", b"post", b"loca", b"glyf",
+    ]
+    for req in required {
+        if !seen_tags.contains(tag_to_u32(req)) {
+            return .Err(att_diag(
+                .Error,
+                "CORRUPT_FONT_CONTAINER",
+                "",
+                source_label,
+                bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "missing required TrueType table '${std.text.from_utf8_lossy(req)}'"]),
+                bglyph.i18n.tr(lang, "diag.base_format.fix"),
+            ))
+        }
+    }
+
+    for tbl in tables {
+        if tbl.tag == b"head" && tbl.data.len() < 54 {
+            return .Err(att_diag(
+                .Error,
+                "CORRUPT_FONT_CONTAINER",
+                "",
+                source_label,
+                bglyph.i18n.fmt(lang, "diag.base_corrupt", [source_label.clone(), "head table shorter than 54 bytes"]),
+                "",
+            ))
+        }
+    }
+
+    .Ok(ParsedSfntContainer {
+        format,
+        sfnt_flavor,
+        has_dsig,
+        tables: move tables,
+    })
+}
+
+priv fn find_bgat_table_view(tables: view Vec<bglyph.ttf_minimal.RawTable>) -> Option<[u8]> {
+    for i in 0..tables.len() {
+        if tables[i].tag == BGAT_TAG {
+            if tables.get_view(i) is .Some(tv) {
+                return .Some(tv.data.view_of())
+            }
+        }
+    }
+    .None
+}
+
+/// Lists attachment index metadata from a `.ttf` or `.woff2` font binary WITHOUT running full payload SHA-256 checks
+/// (explicitly marked as unverified index metadata; structural `BGAT` bounds are still strictly validated).
+pub fn list_font_attachments_bytes(
+    font_bytes: [u8],
+    source_label: str,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<AttachmentListReport, bglyph.model.Diagnostic> {
+    let container = match parse_font_container_untrusted(font_bytes, source_label, limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => return .Err(d),
+    }
+    let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
+        return .Ok(AttachmentListReport {
+            format: container.format,
+            has_bgat_table: false,
+            has_dsig_table: container.has_dsig,
+            total_bytes: 0,
+            entries: [],
+        })
+    }
+    let (entries, _) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => return .Err(d),
+    }
+    let tot: u64 = 0
+    for e in entries {
+        tot += e.length
+    }
+    .Ok(AttachmentListReport {
+        format: container.format,
+        has_bgat_table: true,
+        has_dsig_table: container.has_dsig,
+        total_bytes: tot,
+        entries: move entries,
+    })
+}
+
+/// Verifies container integrity, `BGAT` v1 index invariants, and every embedded attachment's
+/// SHA-256 payload digest directly from the standalone `.ttf` or `.woff2` font binary.
+pub fn verify_font_attachments_bytes(
+    font_bytes: [u8],
+    source_label: str,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> AttachmentVerifyReport {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let container = match parse_font_container_untrusted(font_bytes, source_label, limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => {
+            diags.push(d)
+            return AttachmentVerifyReport {
+                ok: false,
+                format: .Ttf,
+                has_bgat_table: false,
+                has_dsig_table: false,
+                total_bytes: 0,
+                items: [],
+                diagnostics: move diags,
+            }
+        },
+    }
+
+    let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
+        return AttachmentVerifyReport {
+            ok: true,
+            format: container.format,
+            has_bgat_table: false,
+            has_dsig_table: container.has_dsig,
+            total_bytes: 0,
+            items: [],
+            diagnostics: move diags,
+        }
+    }
+
+    let (entries, data_start) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => {
+            diags.push(d)
+            return AttachmentVerifyReport {
+                ok: false,
+                format: container.format,
+                has_bgat_table: true,
+                has_dsig_table: container.has_dsig,
+                total_bytes: 0,
+                items: [],
+                diagnostics: move diags,
+            }
+        },
+    }
+
+    let items: Vec<AttachmentVerifyItem> = Vec.with_capacity(entries.len())
+    let total_bytes: u64 = 0
+    let all_ok = true
+
+    for e in move entries {
+        total_bytes += e.length
+        let start = data_start + e.offset
+        let end = start + e.length
+        let slice = bgat_raw[start..end]
+        let actual_sha = sha256_hex(slice)
+        let matched = actual_sha == e.sha256
+        if !matched {
+            all_ok = false
+            diags.push(att_diag(
+                .Error,
+                "ATTACHMENT_DIGEST_MISMATCH",
+                e.id.clone(),
+                "BGAT.entries",
+                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id.clone(), e.sha256.clone(), actual_sha.clone()]),
+                "",
+            ))
+        }
+        items.push(AttachmentVerifyItem {
+            id: e.id,
+            name: e.name,
+            offset: e.offset,
+            length: e.length,
+            expected_sha256: e.sha256,
+            actual_sha256: actual_sha,
+            verified: matched,
+        })
+    }
+
+    AttachmentVerifyReport {
+        ok: all_ok && !bglyph.model.has_errors(diags),
+        format: container.format,
+        has_bgat_table: true,
+        has_dsig_table: container.has_dsig,
+        total_bytes,
+        items: move items,
+        diagnostics: move diags,
+    }
+}
+
+/// Extracts all currently embedded verified `AttachmentInput` payloads from `container`
+/// (refusing to mutate if an existing `BGAT` table is corrupt, unknown-version, or fails SHA-256).
+pub fn read_verified_attachment_inputs_from_container(
+    container: view ParsedSfntContainer,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<AttachmentInput>, Vec<bglyph.model.Diagnostic>> {
+    let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
+        return .Ok([])
+    }
+    let (entries, data_start) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => return .Err([d]),
+    }
+    let out: Vec<AttachmentInput> = Vec.with_capacity(entries.len())
+    let errs: Vec<bglyph.model.Diagnostic> = []
+    for e in move entries {
+        let start = data_start + e.offset
+        let end = start + e.length
+        let payload = bgat_raw[start..end].to_vec()
+        let actual_sha = sha256_hex(payload)
+        if actual_sha != e.sha256 {
+            errs.push(att_diag(
+                .Error,
+                "ATTACHMENT_DIGEST_MISMATCH",
+                e.id.clone(),
+                "BGAT.entries",
+                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id, e.sha256, actual_sha]),
+                "",
+            ))
+        } else {
+            out.push(AttachmentInput {
+                id: e.id,
+                name: e.name,
+                data: move payload,
+            })
+        }
+    }
+    if !errs.is_empty() {
+        return .Err(errs)
+    }
+    .Ok(move out)
+}
+
+/// Rebuilds `container` with `new_attachments` WITHOUT recompiling glyphs or GSUB:
+/// - Preserves all unrelated SFNT tables verbatim (including `BGSA`/`BGSX` if present).
+/// - Strips any `DSIG` table (since modifying SFNT tables invalidates digital signatures) and records `DSIG_STRIPPED`.
+/// - When `new_attachments` is empty, omits `BGAT` completely so no empty custom table remains.
+/// - Recomputes sorted SFNT directory, 4-byte padding, table checksums, and `head.checkSumAdjustment`.
+/// - Outputs `.ttf` or `.woff2` matching `output_format`.
+pub fn rebuild_container_with_attachments(
+    container: view ParsedSfntContainer,
+    new_attachments: [AttachmentInput],
+    output_format: FontContainerFormat,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(Vec<u8>, Vec<bglyph.model.Diagnostic>), Vec<bglyph.model.Diagnostic>> {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let bgat_opt: Option<Vec<u8>> = if new_attachments.is_empty() {
+        .None
+    } else {
+        match encode_bgat_v1(new_attachments, limits, lang) {
+            .Ok(blob) => .Some(blob),
+            .Err(errs) => return .Err(errs),
+        }
+    }
+
+    let kept_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(container.tables.len() + 1)
+    let stripped_dsig = false
+    for i in 0..container.tables.len() {
+        let tag = container.tables[i].tag
+        if tag == BGAT_TAG {
+            continue
+        }
+        if tag == b"DSIG" {
+            stripped_dsig = true
+            continue
+        }
+        kept_tables.push(bglyph.ttf_minimal.RawTable {
+            tag,
+            data: container.tables[i].data.clone(),
+        })
+    }
+    if stripped_dsig {
+        diags.push(att_diag(
+            .Info,
+            "DSIG_STRIPPED",
+            "",
+            "DSIG",
+            bglyph.i18n.tr(lang, "diag.dsig_stripped"),
+            "",
+        ))
+    }
+    if move bgat_opt is .Some(bgat_bytes) {
+        kept_tables.push(bglyph.ttf_minimal.RawTable {
+            tag: BGAT_TAG,
+            data: move bgat_bytes,
+        })
+    }
+
+    let sfnt_bytes = bglyph.ttf_minimal.assemble_sfnt(move kept_tables)
+    let final_bytes: Vec<u8> = match output_format {
+        .Ttf => move sfnt_bytes,
+        .Woff2 => match try bglyph.woff2.encode_woff2(sfnt_bytes) {
+            .Ok(w2) => w2,
+            .Err(e) => {
+                diags.push(att_diag(
+                    .Error,
+                    "WOFF2_ENCODE_ERROR",
+                    "",
+                    "woff2",
+                    "Failed to encode WOFF2 container: $e",
+                    "",
+                ))
+                return .Err(diags)
+            },
+        },
+    }
+    .Ok((move final_bytes, move diags))
+}
+
+/// Embeds `attachments` into a compiled `.ttf` binary once (stripping `DSIG` if present).
+/// When `attachments` is empty, returns a clone of `ttf_bytes` untouched.
+pub fn embed_attachments_into_ttf_bytes(
+    ttf_bytes: [u8],
+    attachments: [AttachmentInput],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(Vec<u8>, Vec<bglyph.model.Diagnostic>), Vec<bglyph.model.Diagnostic>> {
+    if attachments.is_empty() {
+        return .Ok((ttf_bytes.to_vec(), []))
+    }
+    let container = match parse_font_container_untrusted(ttf_bytes, "compiled.ttf", limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => return .Err([d]),
+    }
+    rebuild_container_with_attachments(container, attachments, .Ttf, limits, lang)
+}
+
+/// Reloads a written `.ttf` or `.woff2` file from disk and strictly verifies that every expected
+/// attachment (`id`, `name`, `length`, and `sha256`) is intact inside `BGAT` (or that `BGAT` is absent when `expected` is empty).
+pub fn verify_written_font_attachments_on_disk(
+    font_path: str,
+    expected: [AttachmentInput],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let .Some(raw) = (try std.sys.Fs.read(font_path.clone())).ok() else {
+        return .Err([att_diag(
+            .Error,
+            "POST_WRITE_READ_FAILED",
+            "",
+            font_path.clone(),
+            bglyph.i18n.fmt(lang, "err.io_failed", [font_path.clone(), "reload after write failed"]),
+            "",
+        )])
+    }
+    let rep = verify_font_attachments_bytes(raw, font_path.clone(), limits, lang)
+    if !rep.ok {
+        return .Err(rep.diagnostics)
+    }
+    if expected.is_empty() {
+        if rep.has_bgat_table {
+            return .Err([att_diag(
+                .Error,
+                "BGAT_NOT_REMOVED",
+                "",
+                font_path,
+                "Expected BGAT table to be omitted when 0 attachments remain, but BGAT table is still present.",
+                "",
+            )])
+        }
+        return .Ok(())
+    }
+    if !rep.has_bgat_table || rep.items.len() != expected.len() {
+        return .Err([att_diag(
+            .Error,
+            "POST_WRITE_ATTACHMENT_MISMATCH",
+            "",
+            font_path,
+            "Reloaded font attachment count (${rep.items.len()}) did not match expected count (${expected.len()}).",
+            "",
+        )])
+    }
+    let sorted_exp: Vec<(str, str, u64, str)> = Vec.with_capacity(expected.len())
+    for e in expected {
+        sorted_exp.push((e.id.clone(), e.name.clone(), e.data.len(), sha256_hex(e.data)))
+    }
+    sorted_exp.sort_by { a, b => a.0.cmp(b.0) }
+
+    for i in 0..sorted_exp.len() {
+        let exp = sorted_exp[i].clone()
+        let got = rep.items[i].clone()
+        if got.id != exp.0 || got.name != exp.1 || got.length != exp.2 || got.actual_sha256 != exp.3 || !got.verified {
+            return .Err([att_diag(
+                .Error,
+                "POST_WRITE_ATTACHMENT_MISMATCH",
+                exp.0,
+                font_path,
+                "Reloaded font attachment '${got.id}' did not match expected name/size/SHA-256.",
+                "",
+            )])
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether any existing prefix or the leaf of `target_dir` is a symlink or Windows reparse/junction point.
+pub fn check_dir_no_symlink_or_reparse(
+    target_dir: str,
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    if target_dir.trim().is_empty() {
+        return .Err(att_diag(
+            .Error,
+            "INVALID_OUTPUT_DIR",
+            "",
+            field,
+            bglyph.i18n.fmt(lang, "err.missing_arg", [field.clone()]),
+            "",
+        ))
+    }
+    let flavor = std.path.host_flavor()
+    let norm = std.path.normalize_in(flavor, target_dir)
+
+    // Walk every ancestor prefix from `norm` upward and inspect lstat / reparse attribute.
+    // On macOS, top-level `/tmp`, `/var`, and `/etc` are Darwin system root symlinks to `/private/*`;
+    // stop at those system root prefixes while still checking every subdirectory beneath them.
+    let cur = norm.clone()
+    let guard: u64 = 0
+    while !cur.is_empty() && guard < 128 {
+        guard += 1
+        if (std.os.target() is .MacOs) && (cur == "/tmp" || cur == "/var" || cur == "/etc") {
+            break
+        }
+        if bglyph.platform.is_symlink_or_reparse(cur.clone()) {
+            return .Err(att_diag(
+                .Error,
+                "SYMLINK_TRAVERSAL_REFUSED",
+                "",
+                field,
+                bglyph.i18n.fmt(lang, "diag.att_symlink_refused", [cur]),
+                "",
+            ))
+        }
+        if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(cur.clone()))).ok() is .Some(st) {
+            if st.kind is std.sys.FileKind.Symlink {
+                return .Err(att_diag(
+                    .Error,
+                    "SYMLINK_TRAVERSAL_REFUSED",
+                    "",
+                    field,
+                    bglyph.i18n.fmt(lang, "diag.att_symlink_refused", [cur]),
+                    "",
+                ))
+            }
+        }
+        let parent = bglyph.model.host_parent_in(flavor, cur.clone())
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    .Ok(())
+}
+
+/// Writes `bytes` exclusively to a brand-new file `out_path` without overwriting any existing file
+/// or following a symlink/junction at `out_path` or its parent directories.
+pub fn write_new_file_no_overwrite(
+    out_path: str,
+    input_path_opt: Option<str>,
+    bytes: [u8],
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let flavor = std.path.host_flavor()
+    let norm_out = std.path.normalize_in(flavor, out_path.clone())
+    if input_path_opt is .Some(in_p) {
+        let norm_in = std.path.normalize_in(flavor, in_p)
+        if norm_out == norm_in || std.text.ascii_lower_str(norm_out.clone()) == std.text.ascii_lower_str(norm_in) {
+            return .Err(att_diag(
+                .Error,
+                "OUTPUT_EQUALS_INPUT",
+                "",
+                field,
+                bglyph.i18n.fmt(lang, "diag.att_out_equals_in", [out_path.clone()]),
+                "",
+            ))
+        }
+    }
+
+    let parent_raw = bglyph.model.host_parent_in(flavor, out_path.clone())
+    let parent_dir = if parent_raw.is_empty() { "." } else { parent_raw }
+    match check_dir_no_symlink_or_reparse(parent_dir.clone(), field.clone(), lang) {
+        .Ok(_) => {},
+        .Err(d) => return .Err(d),
+    }
+
+    if bglyph.platform.is_symlink_or_reparse(out_path.clone())
+        || (try std.sys.Fs.stat_os(std.path.OsPath.from_str(out_path.clone()))).is_ok()
+        || ((try std.sys.Fs.exists(out_path.clone())).ok() ?? false)
+    {
+        return .Err(att_diag(
+            .Error,
+            "OUTPUT_ALREADY_EXISTS",
+            "",
+            field,
+            bglyph.i18n.fmt(lang, "diag.att_out_exists", [out_path.clone()]),
+            "",
+        ))
+    }
+
+    if parent_dir != "." {
+        if (try std.sys.Fs.make_dir_all(parent_dir.clone())).is_err() {
+            return .Err(att_diag(
+                .Error,
+                "OUTPUT_WRITE_FAILED",
+                "",
+                field,
+                bglyph.i18n.fmt(lang, "err.io_failed", [parent_dir, "mkdir failed"]),
+                "",
+            ))
+        }
+    }
+    match check_dir_no_symlink_or_reparse(parent_dir.clone(), field.clone(), lang) {
+        .Ok(_) => {},
+        .Err(d) => return .Err(d),
+    }
+
+    let stamp = std.perf.now_ns()
+    let tmp_path = bglyph.model.host_join(parent_dir, ".bglyph_out_$stamp.tmp")
+    {
+        let fd = std.sys.Fs.open(tmp_path.clone(), std.sys.OpenHow.CreateNew) catch {
+            _ => return .Err(att_diag(
+                .Error,
+                "OUTPUT_WRITE_FAILED",
+                "",
+                field,
+                bglyph.i18n.fmt(lang, "err.io_failed", [out_path.clone(), "temp staging open failed"]),
+                "",
+            )),
+        }
+        defer std.sys.close_quiet(move fd)
+        if (try std.sys.Fs.write_all(fd, bytes)).is_err() {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err(att_diag(
+                .Error,
+                "OUTPUT_WRITE_FAILED",
+                "",
+                field,
+                bglyph.i18n.fmt(lang, "err.io_failed", [out_path.clone(), "temp staging write failed"]),
+                "",
+            ))
+        }
+    }
+
+    let link_res = try std.sys.Fs.link_os(
+        std.path.OsPath.from_str(tmp_path.clone()),
+        std.path.OsPath.from_str(out_path.clone()),
+    )
+    let _ = try std.sys.Fs.remove(tmp_path)
+    match link_res {
+        .Ok(_) => .Ok(()),
+        .Err(io_err) => {
+            if io_err.kind is std.sys.IoKind.Exists {
+                .Err(att_diag(
+                    .Error,
+                    "OUTPUT_ALREADY_EXISTS",
+                    "",
+                    field,
+                    bglyph.i18n.fmt(lang, "diag.att_out_exists", [out_path.clone()]),
+                    "",
+                ))
+            } else {
+                .Err(att_diag(
+                    .Error,
+                    "OUTPUT_WRITE_FAILED",
+                    "",
+                    field,
+                    bglyph.i18n.fmt(lang, "err.io_failed", [out_path.clone(), "atomic link commit failed"]),
+                    "",
+                ))
+            }
+        },
+    }
+}
+
+priv fn select_entries_for_extraction(
+    entries: [AttachmentIndexEntry],
+    select_all: bool,
+    requested_ids: [str],
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Vec<AttachmentIndexEntry> {
+    if select_all && !requested_ids.is_empty() {
+        diags.push(att_diag(
+            .Error,
+            "INVALID_EXTRACT_SELECTION",
+            "",
+            "--all/--id",
+            bglyph.i18n.tr(lang, "diag.att_extract_excl"),
+            "",
+        ))
+        return []
+    }
+    if !select_all && requested_ids.is_empty() {
+        diags.push(att_diag(
+            .Error,
+            "INVALID_EXTRACT_SELECTION",
+            "",
+            "--all/--id",
+            bglyph.i18n.tr(lang, "diag.att_extract_req"),
+            "",
+        ))
+        return []
+    }
+    if select_all {
+        if entries.is_empty() {
+            diags.push(att_diag(
+                .Error,
+                "NO_ATTACHMENTS_PRESENT",
+                "",
+                "BGAT",
+                bglyph.i18n.tr(lang, "diag.att_none_to_extract"),
+                "",
+            ))
+        }
+        return entries.to_vec()
+    }
+
+    let picked: Vec<AttachmentIndexEntry> = []
+    let seen_req: Set<str> = Set.new()
+    for req_id in requested_ids {
+        if !seen_req.insert(req_id.clone()) {
+            continue
+        }
+        let found: Option<AttachmentIndexEntry> = .None
+        for e in entries {
+            if e.id == req_id {
+                found = .Some(e.clone())
+                break
+            }
+        }
+        if move found is .Some(fe) {
+            picked.push(move fe)
+        } else {
+            diags.push(att_diag(
+                .Error,
+                "UNKNOWN_ATTACHMENT_ID",
+                req_id.clone(),
+                "--id",
+                bglyph.i18n.fmt(lang, "diag.att_unknown_id", [req_id.clone()]),
+                "",
+            ))
+        }
+    }
+    picked
+}
+
+/// Inspects a font and target directory BEFORE writing anything, reporting all planned destination
+/// paths, sizes, SHA-256 digests, and any filename collisions or symlink/junction hazards.
+pub fn plan_font_attachment_extraction(
+    font_bytes: [u8],
+    source_label: str,
+    out_dir: str,
+    select_all: bool,
+    requested_ids: [str],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> ExtractionPlan needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if check_dir_no_symlink_or_reparse(out_dir.clone(), "--out-dir", lang) is .Err(d) {
+        diags.push(d)
+        return ExtractionPlan {
+            ok: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            items: [],
+            diagnostics: move diags,
+        }
+    }
+
+    if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(out_dir.clone()))).ok() is .Some(st) {
+        if !(st.kind is std.sys.FileKind.Dir) {
+            diags.push(att_diag(
+                .Error,
+                "INVALID_OUTPUT_DIR",
+                "",
+                "--out-dir",
+                bglyph.i18n.fmt(lang, "err.io_failed", [out_dir.clone(), "target path exists and is not a directory"]),
+                "",
+            ))
+            return ExtractionPlan {
+                ok: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                items: [],
+                diagnostics: move diags,
+            }
+        }
+    }
+
+    let container = match parse_font_container_untrusted(font_bytes, source_label, limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => {
+            diags.push(d)
+            return ExtractionPlan {
+                ok: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                items: [],
+                diagnostics: move diags,
+            }
+        },
+    }
+
+    let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
+        diags.push(att_diag(
+            .Error,
+            "NO_ATTACHMENTS_PRESENT",
+            "",
+            "BGAT",
+            bglyph.i18n.tr(lang, "diag.att_none_to_extract"),
+            "",
+        ))
+        return ExtractionPlan {
+            ok: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            items: [],
+            diagnostics: move diags,
+        }
+    }
+
+    let (entries, data_start) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => {
+            diags.push(d)
+            return ExtractionPlan {
+                ok: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                items: [],
+                diagnostics: move diags,
+            }
+        },
+    }
+
+    let selected = select_entries_for_extraction(entries, select_all, requested_ids, lang, mut diags)
+
+    // Collect existing canonicalized filenames in `out_dir` (if directory already exists)
+    let existing_keys: Map<str, str> = Map.new()
+    if (try std.sys.Fs.list(out_dir.clone())).ok() is .Some(dir_entries) {
+        for de in dir_entries {
+            existing_keys.insert(canonical_filename_collision_key(de.name), de.name.clone())
+        }
+    }
+
+    let items: Vec<PlannedExtractionItem> = Vec.with_capacity(selected.len())
+    let total_bytes: u64 = 0
+
+    for e in move selected {
+        total_bytes += e.length
+        let dest = bglyph.model.host_join(out_dir, e.name.clone())
+        let ckey = canonical_filename_collision_key(e.name)
+        let has_collision = false
+        let err_detail = ""
+
+        if existing_keys.get_view(ckey) is .Some(existing_name) {
+            has_collision = true
+            err_detail = bglyph.i18n.fmt(lang, "diag.att_extract_collision", [dest.clone(), existing_name.to_owned()])
+            diags.push(att_diag(
+                .Error,
+                "EXTRACT_TARGET_EXISTS",
+                e.id.clone(),
+                dest.clone(),
+                err_detail.clone(),
+                "",
+            ))
+        } else if bglyph.platform.is_symlink_or_reparse(dest.clone())
+            || (try std.sys.Fs.stat_os(std.path.OsPath.from_str(dest.clone()))).is_ok()
+        {
+            has_collision = true
+            err_detail = bglyph.i18n.fmt(lang, "diag.att_extract_collision", [dest.clone(), e.name.clone()])
+            diags.push(att_diag(
+                .Error,
+                "EXTRACT_TARGET_EXISTS",
+                e.id.clone(),
+                dest.clone(),
+                err_detail.clone(),
+                "",
+            ))
+        }
+
+        // Also verify SHA-256 of selected entry upfront
+        let slice = bgat_raw[(data_start + e.offset)..(data_start + e.offset + e.length)]
+        let actual_sha = sha256_hex(slice)
+        if actual_sha != e.sha256 {
+            err_detail = bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id.clone(), e.sha256.clone(), actual_sha.clone()])
+            diags.push(att_diag(
+                .Error,
+                "ATTACHMENT_DIGEST_MISMATCH",
+                e.id.clone(),
+                "BGAT.entries",
+                err_detail.clone(),
+                "",
+            ))
+        }
+
+        items.push(PlannedExtractionItem {
+            id: e.id,
+            name: e.name,
+            length: e.length,
+            sha256: e.sha256,
+            dest_path: dest,
+            collision: has_collision,
+            error_detail: err_detail,
+        })
+    }
+
+    ExtractionPlan {
+        ok: !bglyph.model.has_errors(diags) && !items.is_empty(),
+        out_dir: out_dir.clone(),
+        total_bytes,
+        items: move items,
+        diagnostics: move diags,
+    }
+}
+
+priv fn is_cancelled(cancel_opt: Option<view std.sync.Shared<std.sync.Mutex<bool>>>) -> bool {
+    let .Some(flag) = cancel_opt else { return false }
+    let cancelled = false
+    std.sync.Shared.with_mutex(flag) { v =>
+        cancelled = v
+    }
+    cancelled
+}
+
+priv fn cleanup_temp_paths(paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = try std.sys.Fs.remove(p)
+    }
+}
+
+/// Safely extracts selected (or `--all`) attachments strictly as direct children of `out_dir`:
+/// 1. Pre-checks all destination filenames, sizes, SHA-256 digests, and symlink/junction safety.
+/// 2. Writes and re-verifies each payload into an exclusive `CreateNew` temporary file on the SAME filesystem (`out_dir`).
+/// 3. Commits each verified temporary file via atomic non-overwriting hard link (`Fs.link_os`) + temp removal,
+///    refusing TOCTOU overwrites if another file appeared after pre-check.
+/// 4. On failure or cancellation, cleans up ONLY the temporary files created by this call and explicitly
+///    reports partial completion (`partial: true`, `ok: false`) if earlier items were already committed.
+pub fn extract_font_attachments_to_dir(
+    font_bytes: [u8],
+    source_label: str,
+    out_dir: str,
+    select_all: bool,
+    requested_ids: [str],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+    cancel_opt: Option<view std.sync.Shared<std.sync.Mutex<bool>>>,
+) -> ExtractionReport needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    extract_font_attachments_with_cancel_fn(
+        font_bytes,
+        source_label,
+        out_dir,
+        select_all,
+        requested_ids,
+        limits,
+        lang,
+        { => is_cancelled(cancel_opt) },
+    )
+}
+
+pub fn extract_font_attachments_with_cancel_fn(
+    font_bytes: [u8],
+    source_label: str,
+    out_dir: str,
+    select_all: bool,
+    requested_ids: [str],
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+    check_cancel: || -> bool,
+) -> ExtractionReport needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let plan = plan_font_attachment_extraction(
+        font_bytes,
+        source_label.clone(),
+        out_dir.clone(),
+        select_all,
+        requested_ids,
+        limits,
+        lang,
+    )
+    if !plan.ok {
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: plan.diagnostics,
+        }
+    }
+
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if check_cancel() {
+        diags.push(att_diag(.Error, "EXTRACTION_CANCELLED", "", "--out-dir", bglyph.i18n.tr(lang, "diag.att_cancelled"), ""))
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: true,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+
+    if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
+        diags.push(att_diag(
+            .Error,
+            "EXTRACT_DIR_CREATE_FAILED",
+            "",
+            "--out-dir",
+            bglyph.i18n.fmt(lang, "err.io_failed", [out_dir.clone(), "mkdir failed"]),
+            "",
+        ))
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+    if check_dir_no_symlink_or_reparse(out_dir.clone(), "--out-dir", lang) is .Err(d) {
+        diags.push(d)
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+
+    let container = match parse_font_container_untrusted(font_bytes, source_label, limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => {
+            diags.push(d)
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        },
+    }
+    let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
+        diags.push(att_diag(.Error, "NO_ATTACHMENTS_PRESENT", "", "BGAT", bglyph.i18n.tr(lang, "diag.att_none_to_extract"), ""))
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+    let (entries, data_start) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+        .Ok(pair) => pair,
+        .Err(d) => {
+            diags.push(d)
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        },
+    }
+
+    // Build map id -> (offset, length, sha256, name)
+    let entry_by_id: Map<str, AttachmentIndexEntry> = Map.with_capacity(entries.len())
+    for e in move entries {
+        entry_by_id.insert(e.id.clone(), move e)
+    }
+
+    let nonce = std.perf.now_ns()
+    let staged_tmps: Vec<str> = Vec.with_capacity(plan.items.len())
+
+    // Phase 1: Stage & verify all selected items into same-filesystem exclusive temp files first
+    for idx in 0..plan.items.len() {
+        if check_cancel() {
+            cleanup_temp_paths(staged_tmps)
+            diags.push(att_diag(.Error, "EXTRACTION_CANCELLED", "", "--out-dir", bglyph.i18n.tr(lang, "diag.att_cancelled"), ""))
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: true,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        }
+        let pitem = plan.items[idx].clone()
+        let .Some(ent) = (try entry_by_id.get(pitem.id.clone())).ok() else {
+            cleanup_temp_paths(staged_tmps)
+            diags.push(att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", pitem.id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [pitem.id]), ""))
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        }
+
+        let payload = bgat_raw[(data_start + ent.offset)..(data_start + ent.offset + ent.length)]
+        let mem_sha = sha256_hex(payload)
+        if mem_sha != ent.sha256 {
+            cleanup_temp_paths(staged_tmps)
+            diags.push(att_diag(
+                .Error,
+                "ATTACHMENT_DIGEST_MISMATCH",
+                ent.id.clone(),
+                "BGAT.entries",
+                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [ent.id, ent.sha256, mem_sha]),
+                "",
+            ))
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        }
+
+        let tmp_p = bglyph.model.host_join(out_dir, ".bglyph_extract_${nonce}_$idx.part")
+        {
+            let fd = std.sys.Fs.open(tmp_p.clone(), std.sys.OpenHow.CreateNew) catch {
+                io_err => {
+                    cleanup_temp_paths(staged_tmps)
+                    diags.push(att_diag(
+                        .Error,
+                        "EXTRACT_WRITE_FAILED",
+                        ent.id.clone(),
+                        pitem.dest_path,
+                        bglyph.i18n.fmt(lang, "err.io_failed", [tmp_p, "temp file create failed: $io_err"]),
+                        "",
+                    ))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                },
+            }
+            defer std.sys.close_quiet(move fd)
+            if (try std.sys.Fs.write_all(fd, payload)).is_err() {
+                staged_tmps.push(tmp_p.clone())
+                cleanup_temp_paths(staged_tmps)
+                diags.push(att_diag(
+                    .Error,
+                    "EXTRACT_WRITE_FAILED",
+                    ent.id.clone(),
+                    pitem.dest_path,
+                    bglyph.i18n.fmt(lang, "err.io_failed", [tmp_p, "temp write failed"]),
+                    "",
+                ))
+                return ExtractionReport {
+                    ok: false,
+                    partial: false,
+                    cancelled: false,
+                    out_dir: out_dir.clone(),
+                    total_bytes: 0,
+                    extracted: [],
+                    diagnostics: move diags,
+                }
+            }
+        }
+        staged_tmps.push(tmp_p.clone())
+
+        // Re-verify staged bytes on disk before committing
+        let .Some(staged_bytes) = (try std.sys.Fs.read(tmp_p.clone())).ok() else {
+            cleanup_temp_paths(staged_tmps)
+            diags.push(att_diag(
+                .Error,
+                "EXTRACT_VERIFY_FAILED",
+                ent.id.clone(),
+                pitem.dest_path,
+                bglyph.i18n.fmt(lang, "err.io_failed", [tmp_p, "staged verification read failed"]),
+                "",
+            ))
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        }
+        let disk_sha = sha256_hex(staged_bytes)
+        if staged_bytes.len() != ent.length || disk_sha != ent.sha256 {
+            cleanup_temp_paths(staged_tmps)
+            diags.push(att_diag(
+                .Error,
+                "EXTRACT_VERIFY_FAILED",
+                ent.id.clone(),
+                pitem.dest_path,
+                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [ent.id, ent.sha256, disk_sha]),
+                "",
+            ))
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
+        }
+    }
+
+    // Phase 2: Commit staged verified files via non-overwriting atomic hard link (`Fs.link_os`)
+    let committed: Vec<ExtractedAttachmentItem> = Vec.with_capacity(plan.items.len())
+    let committed_bytes: u64 = 0
+
+    for idx in 0..plan.items.len() {
+        let tmp_p = staged_tmps[idx].clone()
+        let pitem = plan.items[idx].clone()
+
+        if check_cancel() {
+            for rem_i in idx..staged_tmps.len() {
+                let _ = try std.sys.Fs.remove(staged_tmps[rem_i])
+            }
+            let is_part = !committed.is_empty()
+            diags.push(att_diag(
+                .Error,
+                if is_part { "PARTIAL_EXTRACTION" } else { "EXTRACTION_CANCELLED" },
+                pitem.id,
+                pitem.dest_path,
+                bglyph.i18n.tr(lang, "diag.att_cancelled"),
+                "",
+            ))
+            return ExtractionReport {
+                ok: false,
+                partial: is_part,
+                cancelled: true,
+                out_dir: out_dir.clone(),
+                total_bytes: committed_bytes,
+                extracted: move committed,
+                diagnostics: move diags,
+            }
+        }
+
+        if check_dir_no_symlink_or_reparse(out_dir, "--out-dir", lang) is .Err(d) {
+            for rem_i in idx..staged_tmps.len() {
+                let _ = try std.sys.Fs.remove(staged_tmps[rem_i])
+            }
+            let is_part = !committed.is_empty()
+            diags.push(d)
+            return ExtractionReport {
+                ok: false,
+                partial: is_part,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: committed_bytes,
+                extracted: move committed,
+                diagnostics: move diags,
+            }
+        }
+
+        let link_res = try std.sys.Fs.link_os(
+            std.path.OsPath.from_str(tmp_p.clone()),
+            std.path.OsPath.from_str(pitem.dest_path.clone()),
+        )
+        let _ = try std.sys.Fs.remove(tmp_p)
+
+        match link_res {
+            .Ok(_) => {
+                committed_bytes += pitem.length
+                committed.push(ExtractedAttachmentItem {
+                    id: pitem.id,
+                    name: pitem.name,
+                    length: pitem.length,
+                    sha256: pitem.sha256,
+                    saved_path: pitem.dest_path,
+                })
+            },
+            .Err(io_err) => {
+                for rem_i in (idx + 1)..staged_tmps.len() {
+                    let _ = try std.sys.Fs.remove(staged_tmps[rem_i])
+                }
+                let is_part = !committed.is_empty()
+                let code = if io_err.kind is std.sys.IoKind.Exists {
+                    "EXTRACT_TARGET_EXISTS"
+                } else if is_part {
+                    "PARTIAL_EXTRACTION"
+                } else {
+                    "EXTRACT_COMMIT_FAILED"
+                }
+                let msg = if io_err.kind is std.sys.IoKind.Exists {
+                    bglyph.i18n.fmt(lang, "diag.att_extract_collision", [pitem.dest_path.clone(), pitem.name])
+                } else {
+                    bglyph.i18n.fmt(lang, "err.io_failed", [pitem.dest_path.clone(), "commit link failed"])
+                }
+                diags.push(att_diag(.Error, code, pitem.id, pitem.dest_path, msg, ""))
+                return ExtractionReport {
+                    ok: false,
+                    partial: is_part,
+                    cancelled: false,
+                    out_dir: out_dir.clone(),
+                    total_bytes: committed_bytes,
+                    extracted: move committed,
+                    diagnostics: move diags,
+                }
+            },
+        }
+    }
+
+    ExtractionReport {
+        ok: true,
+        partial: false,
+        cancelled: false,
+        out_dir: out_dir.clone(),
+        total_bytes: committed_bytes,
+        extracted: move committed,
+        diagnostics: move diags,
+    }
+}

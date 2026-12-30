@@ -1,0 +1,955 @@
+namespace bglyph.attachments_tests
+
+priv fn has_diag_code(diags: [bglyph.model.Diagnostic], code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+/// Independent external SHA-256 verifier (invokes OS `shasum -a 256`, `sha256sum`, or `openssl dgst -sha256`
+/// when available so tests verify digests independently of our Blood embedding implementation!).
+priv fn external_sha256_of_file(path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if bglyph.verify_font.find_executable_on_path("shasum") is .Some(bin) {
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+            args: ["-a", "256", path.clone()],
+            ..std.sys.command(bin)
+        })
+        if out_opt is .Some(out) {
+            let txt = std.text.from_utf8_lossy(out.stdout).trim()
+            if txt.len() >= 64 {
+                let hex64: view str = txt[0..64]
+                let lower = std.text.ascii_lower_str(hex64.to_owned())
+                if bglyph.attachments.is_valid_sha256_lower_hex(lower.clone()) {
+                    return .Some(lower)
+                }
+            }
+        }
+    }
+    if bglyph.verify_font.find_executable_on_path("sha256sum") is .Some(bin2) {
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+            args: [path.clone()],
+            ..std.sys.command(bin2)
+        })
+        if out_opt is .Some(out) {
+            let txt = std.text.from_utf8_lossy(out.stdout).trim()
+            if txt.len() >= 64 {
+                let hex64: view str = txt[0..64]
+                let lower = std.text.ascii_lower_str(hex64.to_owned())
+                if bglyph.attachments.is_valid_sha256_lower_hex(lower.clone()) {
+                    return .Some(lower)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Synthesizes a valid RIFF/WAVE PCM audio payload (`call.wav`) with deterministic samples.
+priv fn make_synthetic_wav(sample_count: u32) -> Vec<u8> {
+    let data_bytes = sample_count * 2
+    let riff_size = 36 + data_bytes
+    let b = std.bytes.Bytes.with_capacity((44 + data_bytes).to_u64())
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(riff_size)
+    b.push_bytes(b"WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1) // PCM
+    b.push_u16_le(1) // Mono
+    b.push_u32_le(8000)
+    b.push_u32_le(16000)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_bytes(b"data")
+    b.push_u32_le(data_bytes)
+    for i in 0..sample_count {
+        let sample: u16 = ((i * 7919 + 1024) & 0xFFFF).to_u16()
+        b.push_u16_le(sample)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Synthesizes a minimal valid PDF 1.4 document (`report.pdf`) containing Japanese UTF-8 stream bytes & binary marker.
+priv fn make_synthetic_pdf(title: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Title ($title) >>\nendobj\n")
+    b.push_bytes(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+    b.push_bytes(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Synthesizes a cassette-tape line-art PNG for the "最後の通報" image rule.
+priv fn make_cassette_png() -> Vec<u8> {
+    let w: u32 = 96
+    let h: u32 = 60
+    let px: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 255)
+    for y in 0..h {
+        for x in 0..w {
+            let border = x < 4 || x >= w - 4 || y < 4 || y >= h - 4
+            let window = y >= 18 && y <= 38 && x >= 20 && x <= 76 && (y == 18 || y == 38 || x == 20 || x == 76)
+            let reel_l = (x.to_i32() - 32) * (x.to_i32() - 32) + (y.to_i32() - 28) * (y.to_i32() - 28) <= 49
+            let reel_r = (x.to_i32() - 64) * (x.to_i32() - 64) + (y.to_i32() - 28) * (y.to_i32() - 28) <= 49
+            if border || window || reel_l || reel_r {
+                let idx = ((y * w + x) * 4).to_u64()
+                px[idx] = 0
+                px[idx + 1] = 0
+                px[idx + 2] = 0
+                px[idx + 3] = 255
+            }
+        }
+    }
+    let img = image.Image { w, h, pixels: move px }
+    (try image.png_encode(img)).ok() ?? []
+}
+
+test "NIST SHA-256 test vectors, bidirectional CLI<->GUI handoff in TTF & WOFF2 with font-only isolated recipient dir, shaping/QR invariance, and zero dist asset leakage" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        // Verify FIPS 180-4 SHA-256 known-answer vectors first
+        assert bglyph.attachments.sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert bglyph.attachments.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-att-e2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Author creates project with "最後の通報" -> cassette image rule + text/url/qr rules
+        let author_dir = tmp.join("author_project")?
+        let proj_path = match bglyph.verify_font.init_sample_project(author_dir.clone(), .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let tape_png = make_cassette_png()
+        assert !tape_png.is_empty()
+        std.sys.Fs.write_atomic(std.path.join(author_dir.clone(), "assets/tape.png"), tape_png)?
+
+        let call_wav = make_synthetic_wav(320)
+        let report_pdf = make_synthetic_pdf("最後の通報 調査記録")
+        // Arbitrary binary notes.bin containing all 256 byte values 0x00..=0xFF including NUL and non-UTF8!
+        let notes_bin: Vec<u8> = Vec.with_capacity(260)
+        for bv in 0..256u64 {
+            notes_bin.push(bv.to_u8())
+        }
+        notes_bin.push(0x00)
+        notes_bin.push(0xFF)
+        notes_bin.push(0xFE)
+        notes_bin.push(0x00)
+
+        let ext_assets = tmp.join("external_source_files")?
+        std.sys.Fs.make_dir_all(ext_assets.clone())?
+        let src_call = std.path.join(ext_assets.clone(), "call.wav")
+        let src_report = std.path.join(ext_assets.clone(), "report.pdf")
+        let src_notes = std.path.join(ext_assets, "notes.bin")
+        std.sys.Fs.write_atomic(src_call.clone(), call_wav.clone())?
+        std.sys.Fs.write_atomic(src_report.clone(), report_pdf.clone())?
+        std.sys.Fs.write_atomic(src_notes.clone(), notes_bin.clone())?
+
+        // Verify independent OS SHA-256 agrees with `sha256_hex`
+        if external_sha256_of_file(src_call.clone()) is .Some(ext_sha) {
+            assert ext_sha == bglyph.attachments.sha256_hex(call_wav)
+        }
+
+        // First build baseline project WITHOUT attachments so we can prove 100% identical glyph shaping & QR decoding!
+        let raw_txt = std.sys.Fs.read_text(proj_path.clone())?
+        let base_proj = match bglyph.model.parse_project_json(raw_txt, proj_path.clone(), .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        base_proj.rules.push(bglyph.model.Rule {
+            id: "call-sign",
+            enabled: true,
+            input: "最後の通報",
+            output: .Image { path: "assets/tape.png", threshold: 144, extra_json: [] },
+            extra_json: [],
+        })
+        std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(base_proj)))?
+
+        let dist_no_att = tmp.join("dist_no_att")?
+        assert bglyph.cli.run_cli(["build", proj_path.clone(), "--format", "ttf,woff2", "--out", dist_no_att.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        let ttf_before = std.sys.Fs.read(std.path.join(dist_no_att.clone(), "ArchiveSeven.ttf"))?
+        let w2_before = std.sys.Fs.read(std.path.join(dist_no_att, "ArchiveSeven.woff2"))?
+
+        // 2. Direction A: Add attachments via GUI Project workflow (`call.wav`, `report.pdf`, unlinked `notes.bin`), Save, Export TTF + WOFF2 -> Recipient extracts via CLI!
+        let gui_author = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        bglyph.gui.gui_update(mut gui_author, .SetWorkspaceTab { idx: 1 }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .SetProjAttAddPathInput { text: src_call.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .AddProjectAttachmentFromPath, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .SetSelectedProjectAttachmentId { text: "call" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .SetSelectedProjectAttachmentName { text: "通報 記録 01.wav" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .ToggleSelectedProjectAttachmentRule { rule_id: "call-sign" }, mut cmds)
+
+        bglyph.gui.gui_update(mut gui_author, .SetProjAttAddPathInput { text: src_report.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .AddProjectAttachmentFromPath, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .SetSelectedProjectAttachmentId { text: "report" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .ToggleSelectedProjectAttachmentRule { rule_id: "call-sign" }, mut cmds)
+
+        bglyph.gui.gui_update(mut gui_author, .SetProjAttAddPathInput { text: src_notes.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .AddProjectAttachmentFromPath, mut cmds)
+        bglyph.gui.gui_update(mut gui_author, .SetSelectedProjectAttachmentId { text: "notes" }, mut cmds)
+        // `notes` intentionally has NO linked ruleIds!
+
+        bglyph.gui.gui_update(mut gui_author, .SaveProject, mut cmds)
+        assert !gui_author.unsaved
+
+        let dist_gui_export = tmp.join("dist_gui_export")?
+        bglyph.gui.export_fonts_from_state(mut gui_author, dist_gui_export.clone())
+
+        // Verify `dist_gui_export/` contains ONLY fonts + license notices (ZERO raw attachment files or project.json!)
+        let dist_entries = std.sys.Fs.list(dist_gui_export.clone())?
+        for de in dist_entries {
+            assert de.name != "project.json"
+            assert !de.name.ends_with(".wav")
+            assert !de.name.ends_with(".pdf")
+            assert !de.name.ends_with(".bin")
+            assert de.name != "attachments"
+        }
+
+        // Verify `bglyph verify` passes on GUI-exported dist (shaping, QR, licenses, and BGAT in TTF & WOFF2!)
+        assert bglyph.cli.run_cli(["verify", proj_path.clone(), "--out", dist_gui_export.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+        let ttf_after = std.sys.Fs.read(std.path.join(dist_gui_export.clone(), "ArchiveSeven.ttf"))?
+        let w2_after = std.sys.Fs.read(std.path.join(dist_gui_export.clone(), "ArchiveSeven.woff2"))?
+
+        // Verify normal text, text, url, image ("最後の通報"), and qr shaping + quirc QR decode are 100% IDENTICAL before vs after attachments!
+        if bglyph.verify_font.has_any_renderer() {
+            for probe in ["通常の文章と Normal English fi office.", "旧市庁舎", "warehouse", "閲覧記録", "最後の通報", "第七倉庫"] {
+                assert bglyph.verify_font.shape_font_any(ttf_before, probe, true) == bglyph.verify_font.shape_font_any(ttf_after, probe, true)
+                assert bglyph.verify_font.shape_font_any(w2_before, probe, true) == bglyph.verify_font.shape_font_any(w2_after, probe, true)
+            }
+            let qr_bmp_before = bglyph.verify_font.render_font_any_rgba(ttf_before, "第七倉庫", 192, true, 0xFFFFFF, 0x000000).ok()
+            let qr_bmp_after = bglyph.verify_font.render_font_any_rgba(ttf_after, "第七倉庫", 192, true, 0xFFFFFF, 0x000000).ok()
+            if qr_bmp_before is .Some(b0) && qr_bmp_after is .Some(b1) {
+                assert b0.rgba == b1.rgba
+                assert (try bglyph.platform.decode_qr_from_rgba(b1)).ok() == .Some(.Some("https://example.com/archive/7"))
+            }
+        }
+
+        // Recipient 1 receives ONLY the single `.ttf` (and Recipient 2 receives ONLY the single `.woff2`) in brand-new empty isolated directories, and extracts via CLI!
+        for fmt_ext in ["ttf", "woff2"] {
+            let iso_dir = tmp.join("recipient_cli_only_$fmt_ext")?
+            std.sys.Fs.make_dir_all(iso_dir.clone())?
+            let lone_font = std.path.join(iso_dir.clone(), "received.$fmt_ext")
+            std.sys.Fs.copy_file(std.path.join(dist_gui_export, "ArchiveSeven.$fmt_ext"), lone_font.clone())?
+
+            assert bglyph.cli.run_cli(["attachments", "list", lone_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "verify", lone_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+            let sel_dir = std.path.join(iso_dir.clone(), "selected")
+            assert bglyph.cli.run_cli(["attachments", "extract", lone_font.clone(), "--id", "call", "--id", "notes", "--out-dir", sel_dir.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert std.sys.Fs.read(std.path.join(sel_dir.clone(), "通報 記録 01.wav"))? == call_wav
+            assert std.sys.Fs.read(std.path.join(sel_dir.clone(), "notes.bin"))? == notes_bin
+            assert !std.sys.Fs.exists(std.path.join(sel_dir, "report.pdf"))?
+
+            let all_dir = std.path.join(iso_dir, "recovered_all")
+            assert bglyph.cli.run_cli(["attachments", "extract", lone_font, "--all", "--out-dir", all_dir.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            let ext_call_p = std.path.join(all_dir.clone(), "通報 記録 01.wav")
+            let ext_rep_p = std.path.join(all_dir.clone(), "report.pdf")
+            let ext_not_p = std.path.join(all_dir, "notes.bin")
+            assert std.sys.Fs.read(ext_call_p.clone())? == call_wav
+            assert std.sys.Fs.read(ext_rep_p.clone())? == report_pdf
+            assert std.sys.Fs.read(ext_not_p.clone())? == notes_bin
+
+            if external_sha256_of_file(ext_call_p) is .Some(sh_c) {
+                assert sh_c == bglyph.attachments.sha256_hex(call_wav)
+            }
+            if external_sha256_of_file(ext_rep_p) is .Some(sh_r) {
+                assert sh_r == bglyph.attachments.sha256_hex(report_pdf)
+            }
+            if external_sha256_of_file(ext_not_p) is .Some(sh_n) {
+                assert sh_n == bglyph.attachments.sha256_hex(notes_bin)
+            }
+        }
+
+        // 3. Direction B: Create standalone attachments via CLI (`bglyph attachments add` on both TTF and WOFF2) -> Recipient opens & extracts via GUI Standalone Mode without any project!
+        for fmt_ext in ["ttf", "woff2"] {
+            let cli_src_font = std.path.join(tmp.path(), "dist_no_att/ArchiveSeven.$fmt_ext")
+            let step1_font = tmp.join("cli_step1.$fmt_ext")?
+            let step2_font = tmp.join("cli_step2.$fmt_ext")?
+            let final_cli_font = tmp.join("cli_archive.$fmt_ext")?
+
+            assert bglyph.cli.run_cli(["attachments", "add", cli_src_font, "--id", "call", "--file", src_call.clone(), "--name", "通報 記録 01.wav", "--out", step1_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", step1_font, "--id", "report", "--file", src_report.clone(), "--out", step2_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", step2_font, "--id", "notes", "--file", src_notes.clone(), "--out", final_cli_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+            // Copy ONLY `final_cli_font` into an isolated empty folder and open directly in GUI without any project!
+            let gui_iso = tmp.join("recipient_gui_only_$fmt_ext")?
+            std.sys.Fs.make_dir_all(gui_iso.clone())?
+            let lone_gui_font = std.path.join(gui_iso.clone(), "only_font.$fmt_ext")
+            std.sys.Fs.copy_file(final_cli_font, lone_gui_font.clone())?
+
+            let s_rec = bglyph.gui.init_gui_state(.Some(lone_gui_font), .Some(.Ja))
+            assert s_rec.workspace_tab == 1
+            assert s_rec.att_submode == 1
+            assert s_rec.standalone_status == .VerifiedOk
+            assert s_rec.standalone_entries.len() == 3
+
+            // Step headless UI scene on standalone view and test Copy SHA-256
+            let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+            let fake_shell = ui.FakeShell {}
+            let _ = scene.step_with(s_rec, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+            let first_sha = s_rec.standalone_entries[0].sha256.clone()
+            bglyph.gui.gui_update(mut s_rec, .CopySha256Text { sha: first_sha.clone() }, mut cmds)
+            assert s_rec.last_copied_sha256 == first_sha
+
+            // Selective GUI extraction (uncheck index 2 `report`, extract `call` + `notes`)
+            let gui_sel_out = std.path.join(gui_iso.clone(), "gui_selected")
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneAllExtractChecks { checked: false }, mut cmds)
+            for ei in 0..s_rec.standalone_entries.len() {
+                if s_rec.standalone_entries[ei].id == "call" || s_rec.standalone_entries[ei].id == "notes" {
+                    bglyph.gui.gui_update(mut s_rec, .ToggleStandaloneEntryExtractCheck { index: ei }, mut cmds)
+                }
+            }
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneExtractDirInput { text: gui_sel_out.clone() }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .PlanStandaloneExtract { select_all: false }, mut cmds)
+            assert s_rec.standalone_extract_plan.is_some()
+            if s_rec.standalone_extract_plan.clone() is .Some(pl) {
+                assert pl.ok
+                assert pl.items.len() == 2
+            }
+            bglyph.gui.gui_update(mut s_rec, .ConfirmStandaloneExtract, mut cmds)
+            assert std.sys.Fs.read(std.path.join(gui_sel_out.clone(), "通報 記録 01.wav"))? == call_wav
+            assert std.sys.Fs.read(std.path.join(gui_sel_out.clone(), "notes.bin"))? == notes_bin
+            assert !std.sys.Fs.exists(std.path.join(gui_sel_out, "report.pdf"))?
+
+            // Full GUI extraction (`select_all: true`)
+            let gui_all_out = std.path.join(gui_iso, "gui_all")
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneExtractDirInput { text: gui_all_out.clone() }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .PlanStandaloneExtract { select_all: true }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .ConfirmStandaloneExtract, mut cmds)
+            assert std.sys.Fs.read(std.path.join(gui_all_out.clone(), "通報 記録 01.wav"))? == call_wav
+            assert std.sys.Fs.read(std.path.join(gui_all_out.clone(), "report.pdf"))? == report_pdf
+            assert std.sys.Fs.read(std.path.join(gui_all_out, "notes.bin"))? == notes_bin
+        }
+    }
+}
+
+test "edge payload varieties (0/1/2/3/4 bytes, extensionless, same bytes distinct IDs, size limit-1/limit/limit+1), standalone add->replace->remove->last-remove BGAT omission, DSIG strip, BGSA preservation, and determinism" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-att-lifecycle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let sample_dir = bglyph.verify_font.find_sample_base_font_dir() ?? "assets/sample"
+        let real_biz_ttf = std.sys.Fs.read(std.path.join(sample_dir, "BIZUDGothic-Regular.ttf"))?
+        let def_limits = bglyph.attachments.AttachmentLimits.defaults()
+
+        // Verify real `BIZUDGothic-Regular.ttf` (which ships with a real `DSIG` table) strips invalidated `DSIG`
+        // with explicit `DSIG_STRIPPED` diagnostic and omits `BGAT` when the last attachment is removed!
+        let (real_with_att, real_diags1) = match bglyph.attachments.embed_attachments_into_ttf_bytes(
+            real_biz_ttf,
+            [bglyph.attachments.AttachmentInput {
+                id: "real_check",
+                name: "probe_note.txt",
+                data: b"verified".to_vec(),
+            }],
+            def_limits,
+            .En,
+        ) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        assert has_diag_code(real_diags1, "DSIG_STRIPPED")
+        let real_parsed_att = match bglyph.attachments.parse_font_container_untrusted(real_with_att, "BIZUDGothic-WithAtt.ttf", def_limits, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let (real_stripped, _) = match bglyph.attachments.rebuild_container_with_attachments(real_parsed_att, [], .Ttf, def_limits, .En) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        let real_ver2 = bglyph.attachments.verify_font_attachments_bytes(real_stripped, "stripped.ttf", def_limits, .En)
+        assert real_ver2.ok && !real_ver2.has_bgat_table && real_ver2.items.is_empty()
+
+        // Build a compact standards-compliant TrueType font and inject synthetic `DSIG` and `BGSA` tables
+        // to run the full 15-step TTF & WOFF2 CLI lifecycle quickly on every CI runner:
+        // - `DSIG` is stripped (not left falsely valid) with `DSIG_STRIPPED` diagnostic!
+        // - `BGSA` custom table is preserved untouched without reinterpretation or overwrite!
+        let orig_ttf_bytes = bglyph.ttf_minimal.build_synthetic_ttf(
+            "LifecycleBase",
+            "LifecycleBase-Regular",
+            1000,
+            800,
+            -200,
+            [bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x41,
+                outline: bglyph.contour.rect_outline(40, 0, 560, 700, 1000),
+            }],
+            [],
+            [],
+            [],
+            [],
+        )?
+        let parsed0 = match bglyph.attachments.parse_font_container_untrusted(orig_ttf_bytes, "base.ttf", def_limits, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let custom_tables: Vec<bglyph.ttf_minimal.RawTable> = []
+        for tbl in move parsed0.tables {
+            if tbl.tag != b"DSIG" && tbl.tag != b"BGSA" {
+                custom_tables.push(move tbl)
+            }
+        }
+        let bgsa_payload: Vec<u8> = b"BGSA_PROTOTYPE_AUDIO_UNTOUCHED".to_vec()
+        custom_tables.push(bglyph.ttf_minimal.RawTable {
+            tag: b"BGSA",
+            data: bgsa_payload.clone(),
+        })
+        custom_tables.push(bglyph.ttf_minimal.RawTable {
+            tag: b"DSIG",
+            data: [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
+        })
+        let signed_ttf = bglyph.ttf_minimal.assemble_sfnt(move custom_tables)
+        let signed_w2 = bglyph.woff2.encode_woff2(signed_ttf)?
+
+        let f_signed_ttf = tmp.join("signed_input.ttf")?
+        let f_signed_w2 = tmp.join("signed_input.woff2")?
+        std.sys.Fs.write_atomic(f_signed_ttf.clone(), signed_ttf.clone())?
+        std.sys.Fs.write_atomic(f_signed_w2.clone(), signed_w2.clone())?
+
+        // Create edge payload files: 0, 1, 2, 3, 4 bytes, extensionless, identical content for 2 IDs, revised payload
+        let p0 = tmp.join("empty_0")?
+        let p1 = tmp.join("one.bin")?
+        let p2 = tmp.join("two.bin")?
+        let p3 = tmp.join("three.bin")?
+        let p4 = tmp.join("four.bin")?
+        let prev = tmp.join("revised.bin")?
+        std.sys.Fs.write(p0.clone(), [])?
+        std.sys.Fs.write(p1.clone(), [0x00])?
+        std.sys.Fs.write(p2.clone(), [0x00, 0xFF])?
+        std.sys.Fs.write(p3.clone(), [0x80, 0x00, 0x7F])?
+        std.sys.Fs.write(p4.clone(), [0xDE, 0xAD, 0xBE, 0xEF])?
+        std.sys.Fs.write(prev.clone(), [0xCA, 0xFE, 0xBA, 0xBE, 0x42])?
+
+        for fmt_ext in ["ttf", "woff2"] {
+            let in_font = tmp.join("signed_input.$fmt_ext")?
+            let in_snap = std.sys.Fs.read(in_font.clone())?
+
+            // Clean font before adding attachments -> `list` and `verify` succeed with 0 items & `has_bgat_table == false`
+            let list_clean = match bglyph.attachments.list_font_attachments_bytes(in_snap, "clean", def_limits, .En) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert !list_clean.has_bgat_table && list_clean.entries.is_empty()
+
+            let s1 = tmp.join("lc_1.$fmt_ext")?
+            let s2 = tmp.join("lc_2.$fmt_ext")?
+            let s3 = tmp.join("lc_3.$fmt_ext")?
+            let s4 = tmp.join("lc_4.$fmt_ext")?
+            let s5 = tmp.join("lc_5.$fmt_ext")?
+            let s6_dup = tmp.join("lc_6.$fmt_ext")?
+            let s7_rep1 = tmp.join("lc_7_rep.$fmt_ext")?
+            let s8_rep2 = tmp.join("lc_8_rep_named.$fmt_ext")?
+            let s9_rem_part = tmp.join("lc_9_part.$fmt_ext")?
+
+            assert bglyph.cli.run_cli(["attachments", "add", in_font.clone(), "--id", "z0", "--file", p0.clone(), "--name", "README", "--out", s1.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", s1.clone(), "--id", "b1", "--file", p1.clone(), "--out", s2.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", s2.clone(), "--id", "b2", "--file", p2.clone(), "--out", s3.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", s3.clone(), "--id", "b3", "--file", p3.clone(), "--out", s4.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", s4.clone(), "--id", "b4", "--file", p4.clone(), "--out", s5.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            // Identical byte content as `b4` under distinct ID `b4_twin` (and distinct stored name)
+            assert bglyph.cli.run_cli(["attachments", "add", s5.clone(), "--id", "b4_twin", "--file", p4.clone(), "--name", "four_twin.bin", "--out", s6_dup.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+            // Verify original input file is 100% UNCHANGED!
+            assert std.sys.Fs.read(in_font.clone())? == in_snap
+
+            // Determinism check: repeating the exact same `add` to another output path produces byte-identical font!
+            let s6_repeat = tmp.join("lc_6_repeat.$fmt_ext")?
+            assert bglyph.cli.run_cli(["attachments", "add", s5.clone(), "--id", "b4_twin", "--file", p4.clone(), "--name", "four_twin.bin", "--out", s6_repeat.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert std.sys.Fs.read(s6_dup.clone())? == std.sys.Fs.read(s6_repeat)?
+
+            // Verify `DSIG` was stripped and `BGSA` was preserved verbatim!
+            let s6_bytes = std.sys.Fs.read(s6_dup.clone())?
+            let s6_parsed = match bglyph.attachments.parse_font_container_untrusted(s6_bytes, "s6", def_limits, .En) {
+                .Ok(c) => c,
+                .Err(_) => { assert false; return },
+            }
+            assert !s6_parsed.has_dsig
+            let found_bgsa = false
+            for tbl in s6_parsed.tables {
+                if tbl.tag == b"BGSA" {
+                    assert tbl.data == bgsa_payload
+                    found_bgsa = true
+                }
+            }
+            assert found_bgsa
+
+            // `replace` WITHOUT `--name` preserves existing stored name ("README") while replacing bytes!
+            assert bglyph.cli.run_cli(["attachments", "replace", s6_dup.clone(), "--id", "z0", "--file", prev.clone(), "--out", s7_rep1.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            let rep_list1 = match bglyph.attachments.list_font_attachments_bytes(std.sys.Fs.read(s7_rep1.clone())?, "s7", def_limits, .En) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            for ent in rep_list1.entries {
+                if ent.id == "z0" {
+                    assert ent.name == "README"
+                    assert ent.length == 5
+                }
+            }
+
+            // `replace` WITH `--name` updates stored name ("README_v2")!
+            assert bglyph.cli.run_cli(["attachments", "replace", s7_rep1, "--id", "z0", "--file", p0.clone(), "--name", "README_v2", "--out", s8_rep2.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+            // Extract all 6 items and verify 0/1/2/3/4 byte & twin files match byte-for-byte
+            let ext_edge_dir = tmp.join("ext_edge_$fmt_ext")?
+            assert bglyph.cli.run_cli(["attachments", "extract", s8_rep2.clone(), "--all", "--out-dir", ext_edge_dir.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert std.sys.Fs.read(std.path.join(ext_edge_dir.clone(), "README_v2"))? == []
+            assert std.sys.Fs.read(std.path.join(ext_edge_dir.clone(), "one.bin"))? == [0x00]
+            assert std.sys.Fs.read(std.path.join(ext_edge_dir.clone(), "two.bin"))? == [0x00, 0xFF]
+            assert std.sys.Fs.read(std.path.join(ext_edge_dir.clone(), "three.bin"))? == [0x80, 0x00, 0x7F]
+            assert std.sys.Fs.read(std.path.join(ext_edge_dir.clone(), "four.bin"))? == [0xDE, 0xAD, 0xBE, 0xEF]
+            assert std.sys.Fs.read(std.path.join(ext_edge_dir, "four_twin.bin"))? == [0xDE, 0xAD, 0xBE, 0xEF]
+
+            // Partial remove -> keeps remaining items; then remove all remaining items -> `BGAT` table disappears completely!
+            assert bglyph.cli.run_cli(["attachments", "remove", s8_rep2, "--id", "b2", "--out", s9_rem_part.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            let cur_f = s9_rem_part
+            let rem_idx: u64 = 0
+            for rem_id in ["z0", "b1", "b3", "b4", "b4_twin"] {
+                rem_idx += 1
+                let next_f = tmp.join("lc_rem_${fmt_ext}_$rem_idx.$fmt_ext")?
+                assert bglyph.cli.run_cli(["attachments", "remove", cur_f.clone(), "--id", rem_id.clone(), "--out", next_f.clone(), "--json"]) == bglyph.cli.EXIT_OK
+                cur_f = next_f
+            }
+            let final_stripped = std.sys.Fs.read(cur_f)?
+            let ver_stripped = bglyph.attachments.verify_font_attachments_bytes(final_stripped, "stripped", def_limits, .En)
+            assert ver_stripped.ok
+            assert !ver_stripped.has_bgat_table
+            assert ver_stripped.items.is_empty()
+        }
+
+        // Size limit boundaries: `limit - 1`, `limit`, and `limit + 1`!
+        let small_lim = bglyph.attachments.AttachmentLimits {
+            max_single_bytes: 16,
+            max_total_bytes: 32,
+            ..bglyph.attachments.AttachmentLimits.defaults()
+        }
+        let d15: Vec<u8> = Vec.filled(15, 0x41)
+        let d16: Vec<u8> = Vec.filled(16, 0x42)
+        let d17: Vec<u8> = Vec.filled(17, 0x43)
+        assert bglyph.attachments.encode_bgat_v1(
+            [bglyph.attachments.AttachmentInput { id: "m15", name: "m15.bin", data: d15 }],
+            small_lim,
+            .En,
+        ).is_ok()
+        assert bglyph.attachments.encode_bgat_v1(
+            [bglyph.attachments.AttachmentInput { id: "m16", name: "m16.bin", data: d16.clone() }],
+            small_lim,
+            .En,
+        ).is_ok()
+        let over_single = bglyph.attachments.encode_bgat_v1(
+            [bglyph.attachments.AttachmentInput { id: "m17", name: "m17.bin", data: d17 }],
+            small_lim,
+            .En,
+        )
+        assert over_single.is_err()
+        if over_single is .Err(eds) {
+            assert has_diag_code(eds, "ATTACHMENT_LIMIT_EXCEEDED")
+            assert eds[0].message.contains("17") && eds[0].message.contains("16")
+        }
+        // Total limit: 16 + 16 == 32 (ok), 16 + 16 + 1 == 33 (exceeded!)
+        assert bglyph.attachments.encode_bgat_v1(
+            [
+                bglyph.attachments.AttachmentInput { id: "a", name: "a.bin", data: d16.clone() },
+                bglyph.attachments.AttachmentInput { id: "b", name: "b.bin", data: d16.clone() },
+            ],
+            small_lim,
+            .En,
+        ).is_ok()
+        assert bglyph.attachments.encode_bgat_v1(
+            [
+                bglyph.attachments.AttachmentInput { id: "a", name: "a.bin", data: d16.clone() },
+                bglyph.attachments.AttachmentInput { id: "b", name: "b.bin", data: d16 },
+                bglyph.attachments.AttachmentInput { id: "c", name: "c.bin", data: [1u8] },
+            ],
+            small_lim,
+            .En,
+        ).is_err()
+    }
+}
+
+test "untrusted input & failure protections: corrupt BGAT, unknown version/magic, duplicate JSON keys, invalid filenames (Windows reserved, NFC/NFD, case), non-overwrite, symlink refusal, and mid-extraction cancellation" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-att-sec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let limits = bglyph.attachments.AttachmentLimits.defaults()
+
+        // 1. Filename protections: path traversal, Windows reserved names, ADS, trailing dot/space, control chars
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.bin",
+            "sub/file.bin",
+            "sub\\file.bin",
+            "/etc/passwd",
+            "C:evil.bin",
+            "file.txt:ads",
+            "CON",
+            "con.txt",
+            "NUL.wav",
+            "COM1",
+            "lpt9.log",
+            "trailing_dot.",
+            "trailing_space ",
+            "bad\x00nul.bin",
+            "bad*wild.bin",
+        ] {
+            assert bglyph.attachments.validate_stored_filename(bad_name, "id1", "name", .Ja).is_err()
+        }
+
+        // 2. Case-insensitive and Unicode NFC vs NFD filename collision rejection!
+        // Japanese Hiragana NFC 'が' (U+304C) vs NFD 'か' + U+3099
+        let nfc_ga = "\u{304C}きろく.wav"
+        let nfd_ga = "\u{304B}\u{3099}きろく.wav"
+        assert bglyph.attachments.canonical_filename_collision_key(nfc_ga)
+            == bglyph.attachments.canonical_filename_collision_key(nfd_ga)
+        let nfc_err = bglyph.attachments.encode_bgat_v1(
+            [
+                bglyph.attachments.AttachmentInput { id: "a1", name: nfc_ga, data: [1] },
+                bglyph.attachments.AttachmentInput { id: "a2", name: nfd_ga, data: [2] },
+            ],
+            limits,
+            .Ja,
+        )
+        assert nfc_err.is_err()
+        if nfc_err is .Err(ds) { assert has_diag_code(ds, "DUPLICATE_ATTACHMENT_NAME") }
+
+        let case_err = bglyph.attachments.encode_bgat_v1(
+            [
+                bglyph.attachments.AttachmentInput { id: "a1", name: "Report.PDF", data: [1] },
+                bglyph.attachments.AttachmentInput { id: "a2", name: "report.pdf", data: [2] },
+            ],
+            limits,
+            .En,
+        )
+        assert case_err.is_err()
+
+        // 3. Corrupt / unknown BGAT table rejection & refusal to overwrite
+        let valid_bgat = match bglyph.attachments.encode_bgat_v1(
+            [bglyph.attachments.AttachmentInput { id: "item", name: "item.bin", data: [10, 20, 30, 40] }],
+            limits,
+            .En,
+        ) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+
+        // 3a. Foreign magic in BGAT table -> `UNKNOWN_BGAT_FORMAT`
+        let bad_magic = valid_bgat.clone()
+        bad_magic[0] = 'X'
+        if bglyph.attachments.parse_bgat_index_untrusted(bad_magic, limits, .En) is .Err(d) {
+            assert d.code == "UNKNOWN_BGAT_FORMAT"
+        } else { assert false }
+
+        // 3b. Future BGAT version (v99) -> `UNSUPPORTED_BGAT_VERSION`
+        let future_ver = valid_bgat.clone()
+        future_ver[4] = 0
+        future_ver[5] = 99
+        if bglyph.attachments.parse_bgat_index_untrusted(future_ver, limits, .En) is .Err(d) {
+            assert d.code == "UNSUPPORTED_BGAT_VERSION"
+        } else { assert false }
+
+        // 3c. Trailing unindexed bytes -> `CORRUPT_BGAT_TABLE`
+        let trailing = valid_bgat.clone()
+        trailing.push(0x99)
+        assert bglyph.attachments.parse_bgat_index_untrusted(trailing, limits, .En).is_err()
+
+        // 3d. Truncated payload -> `CORRUPT_BGAT_TABLE`
+        let truncated = valid_bgat[0..(valid_bgat.len() - 1)].to_vec()
+        assert bglyph.attachments.parse_bgat_index_untrusted(truncated, limits, .En).is_err()
+
+        // 3e. Duplicate JSON key in entry & non-contiguous offset -> rejected!
+        let dup_key_json = "{\"entries\":[{\"id\":\"a\",\"id\":\"b\",\"name\":\"a.bin\",\"offset\":0,\"length\":0,\"sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}]}"
+        let jb = std.bytes.Bytes.new()
+        jb.push_bytes(b"BGAT")
+        jb.push_u16_be(1)
+        jb.push_u16_be(0)
+        jb.push_u32_be(dup_key_json.len().to_u32())
+        jb.push_str(dup_key_json)
+        assert bglyph.attachments.parse_bgat_index_untrusted(std.bytes.Bytes.into_vec(move jb), limits, .En).is_err()
+
+        // 3f. Flipped payload byte inside font -> `list` returns unverified metadata, `verify` & `extract` & `add` FAIL!
+        let sample_dir = bglyph.verify_font.find_sample_base_font_dir() ?? "assets/sample"
+        let base_raw = std.sys.Fs.read(std.path.join(sample_dir, "BIZUDGothic-Regular.ttf"))?
+        let base_cont = match bglyph.attachments.parse_font_container_untrusted(base_raw, "base.ttf", limits, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let tampered_bgat = valid_bgat.clone()
+        let last_ix = tampered_bgat.len() - 1
+        tampered_bgat[last_ix] = tampered_bgat[last_ix] ^ 0xFF
+        let t_tables = base_cont.tables.clone()
+        t_tables.push(bglyph.ttf_minimal.RawTable { tag: b"BGAT", data: move tampered_bgat })
+        let tampered_ttf = bglyph.ttf_minimal.assemble_sfnt(move t_tables)
+        let tampered_path = tmp.join("tampered.ttf")?
+        std.sys.Fs.write_atomic(tampered_path.clone(), tampered_ttf.clone())?
+
+        let v_tampered = bglyph.attachments.verify_font_attachments_bytes(tampered_ttf, "tampered.ttf", limits, .Ja)
+        assert !v_tampered.ok
+        assert has_diag_code(v_tampered.diagnostics, "ATTACHMENT_DIGEST_MISMATCH")
+
+        let add_onto_tampered_out = tmp.join("should_not_exist.ttf")?
+        let src_ok = tmp.join("ok.bin")?
+        std.sys.Fs.write(src_ok.clone(), [1, 2, 3])?
+        assert bglyph.cli.run_cli(["attachments", "add", tampered_path.clone(), "--id", "new_id", "--file", src_ok.clone(), "--out", add_onto_tampered_out.clone(), "--json"]) != bglyph.cli.EXIT_OK
+        assert !std.sys.Fs.exists(add_onto_tampered_out)?
+
+        // 4. Non-overwrite of `--out`, `--id`+`--all` mutual exclusion, and pre-existing file non-overwrite on extract!
+        let good_font = tmp.join("good_multi.ttf")?
+        let step_a = tmp.join("good_a.ttf")?
+        let f_two = tmp.join("second.bin")?
+        std.sys.Fs.write(f_two.clone(), [9, 8, 7, 6])?
+        let clean_base_p = tmp.join("clean_base.ttf")?
+        std.sys.Fs.write_atomic(clean_base_p.clone(), base_raw)?
+
+        assert bglyph.cli.run_cli(["attachments", "add", clean_base_p.clone(), "--id", "first", "--file", src_ok.clone(), "--out", step_a.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["attachments", "add", step_a.clone(), "--id", "second", "--file", f_two, "--out", good_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+        // Refuses `--out` == input AND refuses `--out` == existing `step_a`!
+        let good_bytes = std.sys.Fs.read(good_font.clone())?
+        let step_a_bytes = std.sys.Fs.read(step_a.clone())?
+        assert bglyph.cli.run_cli(["attachments", "remove", good_font.clone(), "--id", "first", "--out", good_font.clone(), "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+        assert bglyph.cli.run_cli(["attachments", "remove", good_font.clone(), "--id", "first", "--out", step_a.clone(), "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+        assert std.sys.Fs.read(good_font.clone())? == good_bytes
+        assert std.sys.Fs.read(step_a)? == step_a_bytes
+
+        // Refuses `--all` combined with `--id`, and refuses neither `--all` nor `--id`!
+        let bad_ext_dir = tmp.join("bad_ext")?
+        assert bglyph.cli.run_cli(["attachments", "extract", good_font.clone(), "--all", "--id", "first", "--out-dir", bad_ext_dir.clone(), "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+        assert bglyph.cli.run_cli(["attachments", "extract", good_font.clone(), "--out-dir", bad_ext_dir, "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+
+        // Pre-existing colliding file (even case-variant `OK.BIN`) in extraction directory is NEVER overwritten!
+        let collide_dir = tmp.join("collide_dir")?
+        std.sys.Fs.make_dir_all(collide_dir.clone())?
+        let preexisting = std.path.join(collide_dir.clone(), "OK.BIN")
+        std.sys.Fs.write(preexisting.clone(), b"DO_NOT_OVERWRITE_ME")?
+        assert bglyph.cli.run_cli(["attachments", "extract", good_font.clone(), "--all", "--out-dir", collide_dir, "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+        assert std.sys.Fs.read(preexisting)? == b"DO_NOT_OVERWRITE_ME".to_vec()
+
+        // 5. Symlink directory traversal protection (POSIX `ln -s`)
+        if !(std.os.target() is .Windows) {
+            if bglyph.verify_font.find_executable_on_path("ln") is .Some(ln_bin) {
+                let outside_secret = tmp.join("outside_secret_dir")?
+                std.sys.Fs.make_dir_all(outside_secret.clone())?
+                let sym_out = tmp.join("symlink_out_dir")?
+                let _ln_out: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+                    args: ["-s", outside_secret.clone(), sym_out.clone()],
+                    ..std.sys.command(ln_bin)
+                })
+                assert bglyph.cli.run_cli(["attachments", "extract", good_font.clone(), "--all", "--out-dir", sym_out, "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+                assert (std.sys.Fs.list(outside_secret)?).is_empty()
+            }
+        }
+
+        // 6. Mid-extraction cancellation after item 1 commits -> `partial: true`, `ok: false`, pre-existing file untouched, zero `.part` temp files left!
+        let cancel_dir = tmp.join("cancel_midway")?
+        std.sys.Fs.make_dir_all(cancel_dir.clone())?
+        let bystander = std.path.join(cancel_dir.clone(), "bystander.txt")
+        std.sys.Fs.write(bystander.clone(), b"KEEP_INTACT")?
+
+        let calls: u64 = 0
+        let cancel_rep = bglyph.attachments.extract_font_attachments_with_cancel_fn(
+            good_bytes,
+            "good_multi.ttf",
+            cancel_dir.clone(),
+            true,
+            [],
+            limits,
+            .Ja,
+            { =>
+                calls += 1
+                // Allow pre-check (1), stage item 0 (2), stage item 1 (3), commit item 0 (4), then cancel before commit item 1 (5)!
+                calls >= 5
+            },
+        )
+        assert !cancel_rep.ok
+        assert cancel_rep.cancelled
+        assert cancel_rep.partial
+        assert cancel_rep.extracted.len() == 1
+        assert std.sys.Fs.read(bystander)? == b"KEEP_INTACT".to_vec()
+        for entry in std.sys.Fs.list(cancel_dir)? {
+            assert !entry.name.starts_with(".bglyph_extract_")
+        }
+    }
+}
+
+test "project revision compatibility, AI collaboration attachment proposals, in-place asset conflict rejection, rule deletion unlinking, base-font BGAT diagnostic, and non-destructive GUI workflows" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-att-collab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("collab_p")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        // 1. Legacy `project.json` without `attachments` vs empty `"attachments": []` -> IDENTICAL canonical JSON & BLAKE3 revision!
+        let legacy_txt = std.sys.Fs.read_text(proj_path.clone())?
+        assert !legacy_txt.contains("\"attachments\"")
+        let p_legacy = match bglyph.model.parse_project_json(legacy_txt, proj_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let rev_legacy = bglyph.model.compute_project_revision(proj_dir.clone(), p_legacy)
+        let compact_legacy = bglyph.model.encode_project_compact(p_legacy)
+        assert !compact_legacy.contains("\"attachments\"")
+
+        let with_empty_arr = compact_legacy.replace("\"rules\":", "\"attachments\":[],\"unknownRootField\":42,\"rules\":")
+        let p_with_extras = match bglyph.model.parse_project_json(with_empty_arr, proj_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert p_with_extras.attachments.is_empty()
+        assert bglyph.model.encode_project_compact(p_with_extras).contains("\"unknownRootField\":42")
+
+        let p_empty_only = p_legacy.clone()
+        assert bglyph.model.compute_project_revision(proj_dir.clone(), p_empty_only) == rev_legacy
+
+        // 2. Propose `add_attachment` -> modify unreferenced file IN-PLACE under same path before `apply` -> MUST REJECT with exit 4!
+        let att_dir = std.path.join(proj_dir.clone(), "assets/attachments")
+        std.sys.Fs.make_dir_all(att_dir.clone())?
+        let doc_file = std.path.join(att_dir.clone(), "dossier.bin")
+        let note_file = std.path.join(att_dir, "memo.txt")
+        std.sys.Fs.write(doc_file.clone(), b"VERSION_1_BYTES")?
+        std.sys.Fs.write(note_file.clone(), b"MEMO_INITIAL")?
+
+        let stale_req_json = "{\"schemaVersion\":1,\"baseRevision\":\"$rev_legacy\",\"operations\":[{\"op\":\"add_attachment\",\"attachment\":{\"id\":\"dossier\",\"path\":\"assets/attachments/dossier.bin\",\"name\":\"dossier.bin\",\"ruleIds\":[\"basement\"]}}]}"
+        let stale_req_p = tmp.join("stale_changes.json")?
+        let stale_prop_p = tmp.join("stale.proposal.json")?
+        std.sys.Fs.write_atomic(stale_req_p.clone(), std.bytes.of_str(stale_req_json))?
+        assert bglyph.cli.run_cli(["propose", proj_path.clone(), "--changes", stale_req_p, "--out", stale_prop_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+        // Verify proposal recorded `expectedSha256` without modifying project.json
+        let prop_txt = std.sys.Fs.read_text(stale_prop_p.clone())?
+        assert prop_txt.contains(bglyph.attachments.sha256_hex(b"VERSION_1_BYTES"))
+
+        // Replace `dossier.bin` in-place under the exact same path BEFORE apply!
+        std.sys.Fs.write(doc_file.clone(), b"TAMPERED_VERSION_2_BYTES")?
+        assert bglyph.cli.run_cli(["diff", proj_path.clone(), "--proposal", stale_prop_p.clone(), "--json"]) == bglyph.cli.EXIT_CONFLICT
+        assert bglyph.cli.run_cli(["apply", proj_path.clone(), "--proposal", stale_prop_p, "--json"]) == bglyph.cli.EXIT_CONFLICT
+
+        // 3. Regenerate fresh proposal (`add_attachment` x2) -> `diff` -> `apply --dry-run` -> `apply` -> `update_attachment` + `remove` rule (unlinks ruleIds without deleting attachment!) -> `undo`!
+        let fresh_req_json = "{\"schemaVersion\":1,\"baseRevision\":\"$rev_legacy\",\"operations\":[{\"op\":\"add_attachment\",\"attachment\":{\"id\":\"dossier\",\"path\":\"assets/attachments/dossier.bin\",\"name\":\"dossier.bin\",\"ruleIds\":[\"basement\"]}},{\"op\":\"add_attachment\",\"attachment\":{\"id\":\"memo\",\"path\":\"assets/attachments/memo.txt\",\"name\":\"memo.txt\"}}]}"
+        let fresh_req_p = tmp.join("fresh_changes.json")?
+        let fresh_prop_p = tmp.join("fresh.proposal.json")?
+        std.sys.Fs.write_atomic(fresh_req_p.clone(), std.bytes.of_str(fresh_req_json))?
+        assert bglyph.cli.run_cli(["propose", proj_path.clone(), "--changes", fresh_req_p, "--out", fresh_prop_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["diff", proj_path.clone(), "--proposal", fresh_prop_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["apply", proj_path.clone(), "--proposal", fresh_prop_p.clone(), "--dry-run", "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["apply", proj_path.clone(), "--proposal", fresh_prop_p, "--json"]) == bglyph.cli.EXIT_OK
+
+        let p_after_add = match bglyph.model.parse_project_json(std.sys.Fs.read_text(proj_path.clone())?, proj_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert p_after_add.attachments.len() == 2
+        let rev_after_add = bglyph.model.compute_project_revision(proj_dir.clone(), p_after_add)
+        assert rev_after_add != rev_legacy
+
+        // Removing rule `"basement"` via proposal unlinks `"basement"` from `dossier.ruleIds` (and shows `update_attachment` in diff) WITHOUT deleting `dossier`!
+        let unlink_req_json = "{\"schemaVersion\":1,\"baseRevision\":\"$rev_after_add\",\"operations\":[{\"op\":\"remove\",\"id\":\"basement\"},{\"op\":\"remove_attachment\",\"id\":\"memo\"}]}"
+        let unlink_req_p = tmp.join("unlink_changes.json")?
+        let unlink_prop_p = tmp.join("unlink.proposal.json")?
+        std.sys.Fs.write_atomic(unlink_req_p.clone(), std.bytes.of_str(unlink_req_json))?
+        assert bglyph.cli.run_cli(["propose", proj_path.clone(), "--changes", unlink_req_p, "--out", unlink_prop_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        let unlink_prop_txt = std.sys.Fs.read_text(unlink_prop_p.clone())?
+        assert unlink_prop_txt.contains("\"op\": \"update_attachment\"")
+        assert bglyph.cli.run_cli(["apply", proj_path.clone(), "--proposal", unlink_prop_p, "--json"]) == bglyph.cli.EXIT_OK
+
+        let p_after_unlink = match bglyph.model.parse_project_json(std.sys.Fs.read_text(proj_path.clone())?, proj_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert p_after_unlink.attachments.len() == 1
+        assert p_after_unlink.attachments[0].id == "dossier"
+        assert p_after_unlink.attachments[0].rule_ids.is_empty()
+
+        // `bglyph undo` restores `basement` + `memo`!
+        assert bglyph.cli.run_cli(["undo", proj_path.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.model.compute_project_revision(proj_dir.clone(), match bglyph.model.parse_project_json(std.sys.Fs.read_text(proj_path.clone())?, proj_path.clone(), .En) { .Ok(p) => p, .Err(_) => { assert false; return } }) == rev_after_add
+
+        // 4. GUI: attachment-only edits do 0 TTF builds, opening standalone font preserves unsaved project edits, `CheckExternalDisk` detects in-place attachment byte change, and `Save As` copies attachments!
+        let s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+
+        // Simulate in-place edit of `memo.txt` while `project.json` text on disk is UNCHANGED!
+        bglyph.gui.gui_update(mut s, .SetFamily { text: "Unsaved Project Family" }, mut cmds)
+        assert s.unsaved
+        std.sys.Fs.write(note_file.clone(), b"MEMO_MODIFIED_ON_DISK_IN_PLACE")?
+        bglyph.gui.gui_update(mut s, .CheckExternalDisk, mut cmds)
+        assert s.external_conflict_revision.is_some()
+
+        // Opening & editing a standalone font in GUI MUST NOT discard unsaved edits on `s.project`!
+        let standalone_in = std.path.join(proj_dir, "assets/base.ttf")
+        let standalone_out = tmp.join("gui_standalone_saved.ttf")?
+        bglyph.gui.gui_update(mut s, .SetWorkspaceTab { idx: 1 }, mut cmds)
+        bglyph.gui.gui_update(mut s, .SetAttachmentSubmode { idx: 1 }, mut cmds)
+        bglyph.gui.open_standalone_font_in_state(mut s, standalone_in)
+        assert s.standalone_status == .CleanNoAttachments
+        bglyph.gui.gui_update(mut s, .SetStandaloneAddPathInput { text: note_file.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut s, .SetStandaloneAddIdInput { text: "sa_memo" }, mut cmds)
+        bglyph.gui.gui_update(mut s, .AddStandaloneEntryFromPath, mut cmds)
+        bglyph.gui.gui_update(mut s, .SetStandaloneSaveOutInput { text: standalone_out.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut s, .SaveStandaloneFontToPath, mut cmds)
+        assert std.sys.Fs.exists(standalone_out.clone())?
+        assert s.project.font.family == "Unsaved Project Family"
+        assert s.unsaved
+
+        // `Save As` to a brand-new project directory preserves & copies all referenced attachment assets!
+        let save_as_dir = tmp.join("saved_as_project")?
+        let save_as_proj = std.path.join(save_as_dir.clone(), "project.json")
+        bglyph.gui.gui_update(mut s, .SaveProjectAsToPath { path: save_as_proj.clone() }, mut cmds)
+        assert !s.unsaved
+        assert std.sys.Fs.exists(std.path.join(save_as_dir.clone(), "assets/attachments/dossier.bin"))?
+        assert std.sys.Fs.exists(std.path.join(save_as_dir.clone(), "assets/attachments/memo.txt"))?
+
+        // Attachment-only metadata edits & removal + Undo in GUI do 0 TTF builds and NEVER delete the source file!
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        let gen_before_att_edit = s.rules_generation
+        bglyph.gui.gui_update(mut s, .SetSelectedProjectAttachmentName { text: "renamed_dossier.bin" }, mut cmds)
+        bglyph.gui.gui_update(mut s, .RemoveSelectedProjectAttachment, mut cmds)
+        bglyph.gui.gui_update(mut s, .UndoEdit, mut cmds)
+        assert s.rules_generation == gen_before_att_edit
+        assert s.perf_stats.ttf_builds == 0
+        assert s.perf_stats.woff2_builds == 0
+        assert std.sys.Fs.exists(std.path.join(save_as_dir, "assets/attachments/dossier.bin"))?
+
+        // 5. Base font already containing `BGAT` attachments (`standalone_out`) is explicitly diagnosed (`BASE_FONT_HAS_ATTACHMENTS`)!
+        let bad_base_proj = bglyph.model.Project {
+            schema_version: 1,
+            font: bglyph.model.FontConfig {
+                family: "Derived From Attached Base",
+                base: "gui_standalone_saved.ttf",
+                extra_json: [],
+            },
+            rules: [],
+            attachments: [],
+            extra_json: [],
+        }
+        let vrep_bad_base = bglyph.compiler.validate_project(tmp.path(), bad_base_proj, .Ja)
+        assert bglyph.model.has_errors(vrep_bad_base.diagnostics)
+        assert has_diag_code(vrep_bad_base.diagnostics, "BASE_FONT_HAS_ATTACHMENTS")
+    }
+}

@@ -62,8 +62,18 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "cli.help.usage",
-            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor     Check local shaping, QR decoding, and optional font verifier dependencies\n  init       Create a sample Archive Seven project with OFL base font and assets\n  gui        Launch the desktop editor window (optionally opening project.json)\n  inspect    Inspect project metadata, rules, base font license, and content revision\n  validate   Validate project.json, assets, glyph coverage, and rule interactions\n  propose    Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff       Show rule-by-rule differences and revision status for a proposal\n  preview    Render text through the actual compiled font (with optional proposal) to PNG\n  apply      Atomically apply a proposal (or selected rule IDs) with lock and revision check\n  undo       Revert the most recent applied change safely\n  build      Compile desktop TTF and web WOFF2 fonts with base-font license notices\n  verify     Reload built TTF/WOFF2, verify shaping and 64..512px QR decoding\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
-            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor     シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init       OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui        デスクトップ編集画面を起動します（project.json の指定可）\n  inspect    プロジェクト内容、ベース書体ライセンス、revision を表示します\n  validate   project.json、素材、欠字、トリガー競合を検証します\n  propose    changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff       変更提案のルール単位の差分と revision 整合性を表示します\n  preview    実際の生成フォント（提案の仮適用可）で文字列を PNG に描画します\n  apply      排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo       直前の適用内容を安全に取り消します\n  build      デスクトップ用 TTF と Web 用 WOFF2、必要なライセンス文書を書き出します\n  verify     生成済み TTF/WOFF2 を再読込し、組版結果と 64〜512px の QR 復号を検査します\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, attachments, base font license, and revision\n  validate     Validate project.json, assets, attachments, glyph coverage, and rule interactions\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render text through the actual compiled font (with optional proposal) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts with embedded attachments & licenses\n  verify       Reload built TTF/WOFF2, verify shaping, 64..512px QR decoding, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
+            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json、素材、添付設定、欠字、トリガー競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      実際の生成フォント（提案の仮適用可）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        添付データとライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、組版・QR 復号・埋め込み添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+        },
+        Entry {
+            key: "cli.help.attachments",
+            en: "Usage:\n  bglyph attachments <subcommand> <font.ttf|font.woff2> [options]\n\nSubcommands:\n  add <font> --id <id> --file <path> [--name <stored_name>] --out <new_font> [--json]\n      Add a new attachment ID while preserving existing attachments and unrelated font tables.\n  replace <font> --id <id> --file <path> [--name <stored_name>] --out <new_font> [--json]\n      Replace payload bytes of an existing attachment ID (keeps stored name unless --name is set).\n  remove <font> --id <id> --out <new_font> [--json]\n      Remove an attachment ID (omits the BGAT table completely when the last item is removed).\n  list <font> [--json]\n      List attachment IDs, stored names, byte sizes, and index SHA-256 metadata.\n  verify <font> [--json]\n      Verify BGAT container structure and recompute SHA-256 for every embedded payload.\n  extract <font> (--id <id>... | --all) --out-dir <dir> [--json]\n      Verify and extract selected IDs or all attachments directly into <dir> without overwriting.\n\nExamples:\n  bglyph attachments add base.ttf --id call --file call.wav --out step1.ttf\n  bglyph attachments add step1.ttf --id report --file report.pdf --out archive.ttf\n  bglyph attachments list archive.ttf --json\n  bglyph attachments verify archive.ttf --json\n  bglyph attachments extract archive.ttf --id call --out-dir selected\n  bglyph attachments extract archive.ttf --all --out-dir recovered\n  bglyph attachments replace archive.ttf --id call --file revised.wav --out revised.ttf\n  bglyph attachments remove revised.ttf --id report --out final.ttf\n\nNotes:\n  - Mutating commands write a brand-new font of the same format (.ttf or .woff2) and never overwrite existing files.\n  - Embedded attachments are readable by anyone with the font file (not encrypted). Each attached file keeps its own rights/license.",
+            ja: "使い方:\n  bglyph attachments <サブコマンド> <font.ttf|font.woff2> [オプション]\n\nサブコマンド:\n  add <font> --id <id> --file <path> [--name <格納名>] --out <新規フォント> [--json]\n      既存の添付や他テーブルを保持したまま、新しい ID の添付ファイルを追加します。\n  replace <font> --id <id> --file <path> [--name <格納名>] --out <新規フォント> [--json]\n      既存 ID のデータ本体を差し替えます（--name 未指定時は既存の格納名を維持します）。\n  remove <font> --id <id> --out <新規フォント> [--json]\n      指定 ID を削除して再構築します（最後の1件を削除すると BGAT テーブル自体を除去します）。\n  list <font> [--json]\n      添付 ID、格納名、バイト数、索引上の SHA-256、件数、合計サイズを一覧表示します。\n  verify <font> [--json]\n      元ファイル不要で BGAT 構造と各添付データの SHA-256 完全一致を検証します。\n  extract <font> (--id <id>... | --all) --out-dir <dir> [--json]\n      検証済みの指定 ID（複数指定可）または全件を <dir> 直下に上書きなしで取り出します。\n\n使用例:\n  bglyph attachments add base.ttf --id call --file call.wav --out step1.ttf\n  bglyph attachments add step1.ttf --id report --file report.pdf --out archive.ttf\n  bglyph attachments list archive.ttf --json\n  bglyph attachments verify archive.ttf --json\n  bglyph attachments extract archive.ttf --id call --out-dir selected\n  bglyph attachments extract archive.ttf --all --out-dir recovered\n  bglyph attachments replace archive.ttf --id call --file revised.wav --out revised.ttf\n  bglyph attachments remove revised.ttf --id report --out final.ttf\n\n注意:\n  - 変更系コマンドは入力と同形式（.ttf または .woff2）の新規ファイルを作成し、既存ファイルを上書きしません。\n  - 添付データはフォントを受け取った誰でも一覧・抽出できます（暗号化されません）。各添付の権利は元ファイル個別の条件に従います。",
+        },
+        Entry {
+            key: "cli.att.rights_notice",
+            en: "Attachments Notice: Embedded attachments can be listed and extracted by anyone with the font file (no encryption or access control). Each attached file remains governed by its own rights and license terms.",
+            ja: "添付データの注意: 埋め込まれた添付ファイルはフォント一つあれば誰でも一覧・抽出できます（暗号化やアクセス制御はありません）。各添付ファイルの権利・利用条件は元ファイル個別の条件に従います。",
         },
         Entry {
             key: "cli.license.notice",
@@ -401,6 +411,166 @@ pub fn catalog() -> Vec<Entry> {
             ja: "取り消し用の履歴が存在しないか、直前の適用後にプロジェクトが変更されています。",
         },
         Entry {
+            key: "diag.att_invalid_id",
+            en: "Invalid attachment ID '{0}'. IDs must be 1..128 characters without leading/trailing whitespace, control characters, '/', '\\', ',', or ':'.",
+            ja: "不正な添付 ID '{0}' です。前後の空白・制御文字・'/'・'\\'・','・':' を含まない 1〜128 文字で指定してください。",
+        },
+        Entry {
+            key: "diag.att_invalid_id.fix",
+            en: "Use a stable identifier such as 'call', 'report-01', or 'notes'.",
+            ja: "'call' や 'report-01' など一意で安定した ID を指定してください。",
+        },
+        Entry {
+            key: "diag.att_invalid_name",
+            en: "Invalid stored filename '{0}'. Stored names must be a single portable filename without path separators, drive/stream colons, control characters, trailing spaces/dots, or Windows reserved device names.",
+            ja: "格納名 '{0}' は使用できません。単一のファイル名のみ指定でき、パス区切り・ドライブ/ADS 指定・制御文字・末尾の空白やピリオド・Windows 予約名は使用できません。",
+        },
+        Entry {
+            key: "diag.att_invalid_name.fix",
+            en: "Specify a clean filename via --name (or the Stored Name field in GUI), e.g. 'record_01.wav'.",
+            ja: "--name（または GUI の格納名欄）で 'record_01.wav' のような単一のファイル名を指定してください。",
+        },
+        Entry {
+            key: "diag.att_limit_exceeded",
+            en: "Attachment safety limit exceeded for {0}: actual {1}, maximum allowed {2}.",
+            ja: "添付の上限を超えました（対象: {0} / 実際: {1} / 許容上限: {2}）。",
+        },
+        Entry {
+            key: "diag.att_limit_exceeded.fix",
+            en: "Reduce attachment count/size or override BGLYPH_MAX_* environment limits explicitly if trusted.",
+            ja: "添付ファイルの件数・サイズを減らすか、信頼できる入力に対して環境変数 BGLYPH_MAX_* で上限を調整してください。",
+        },
+        Entry {
+            key: "diag.att_dup_id",
+            en: "Duplicate attachment ID '{0}'. Every attachment must have a unique ID.",
+            ja: "添付 ID '{0}' が既に存在または重複しています。一意の ID を指定してください。",
+        },
+        Entry {
+            key: "diag.att_dup_name",
+            en: "Stored filename '{0}' collides with '{1}' (attachment '{2}') under case-insensitive or Unicode NFC/NFD comparison.",
+            ja: "格納名 '{0}' が既存の '{1}'（添付 ID '{2}'）と大小文字または Unicode 正規化（NFC/NFD）で衝突しています。",
+        },
+        Entry {
+            key: "diag.bgat_corrupt",
+            en: "Corrupt BGAT attachment table ({0}). Refusing to read or overwrite damaged table data.",
+            ja: "BGAT 添付テーブルが破損しています（{0}）。破損データの上書きや展開を中止しました。",
+        },
+        Entry {
+            key: "diag.bgat_unknown_magic",
+            en: "Font contains a non-BloodyGlyphantom 'BGAT' table header. Refusing to reinterpret or overwrite foreign table format.",
+            ja: "同名の 'BGAT' テーブルが存在しますが本ツールの形式ではありません。未知形式の上書きを中止しました。",
+        },
+        Entry {
+            key: "diag.bgat_version",
+            en: "Unsupported BGAT table version '{0}' (this build supports BGAT v1). Upgrade BloodyGlyphantom without overwriting the font.",
+            ja: "未対応の BGAT バージョン '{0}' です（対応版: v1）。フォントを上書きせず新しいバージョンを利用してください。",
+        },
+        Entry {
+            key: "diag.att_unsupported_woff1",
+            en: "Font '{0}' is a WOFF 1.0 container; standalone editing supports static TrueType (.ttf) and WOFF 2.0 (.woff2).",
+            ja: "フォント '{0}' は WOFF 1.0 形式です。単体編集・抽出は静的 TrueType (.ttf) および WOFF 2.0 (.woff2) に対応しています。",
+        },
+        Entry {
+            key: "diag.att_woff2_transform",
+            en: "WOFF2 font '{0}' uses unsupported table transform on '{1}' (version {2}). BloodyGlyphantom supports non-transformed glyf/loca/hmtx tables in WOFF2.",
+            ja: "WOFF2 フォント '{0}' は未対応のテーブル変換（'{1}', version {2}）を使用しています。非変換テーブル形式の WOFF2 または元の .ttf を指定してください。",
+        },
+        Entry {
+            key: "diag.att_woff2_transform.fix",
+            en: "Use the static .ttf source font or a WOFF2 file built by BloodyGlyphantom.",
+            ja: "元の静的 .ttf フォント、または BloodyGlyphantom が出力した .woff2 を使用してください。",
+        },
+        Entry {
+            key: "diag.att_sha_mismatch",
+            en: "SHA-256 verification failed for attachment '{0}': index expected '{1}', payload hashed to '{2}'.",
+            ja: "添付 '{0}' の SHA-256 検証に失敗しました（索引の期待値: '{1}' / 実データのハッシュ: '{2}'）。",
+        },
+        Entry {
+            key: "diag.dsig_stripped",
+            en: "Input font contained an OpenType DSIG digital signature table; DSIG was removed because modifying SFNT tables invalidates prior signatures.",
+            ja: "入力フォントに OpenType 電子署名（DSIG）が含まれていましたが、テーブル更新により旧署名は無効となるため DSIG を除去しました。",
+        },
+        Entry {
+            key: "diag.att_symlink_refused",
+            en: "Refusing to read or write through symbolic link or directory junction '{0}'.",
+            ja: "シンボリックリンクまたはジャンクション '{0}' を経由した範囲外への読み書きは拒否されました。",
+        },
+        Entry {
+            key: "diag.att_out_equals_in",
+            en: "Output path '{0}' must be a new file distinct from the input font.",
+            ja: "出力先 '{0}' には入力フォント自身とは異なる新規ファイルを指定してください。",
+        },
+        Entry {
+            key: "diag.att_out_exists",
+            en: "Output file '{0}' already exists. Choose a new output path to avoid accidental overwrite.",
+            ja: "出力先ファイル '{0}' は既に存在します。意図しない上書きを防ぐため、別の新規ファイル名を指定してください。",
+        },
+        Entry {
+            key: "diag.att_extract_excl",
+            en: "Specify either --all or one or more --id <id> flags, not both.",
+            ja: "--all と --id は同時に指定できません。どちらか一方を指定してください。",
+        },
+        Entry {
+            key: "diag.att_extract_req",
+            en: "Extraction requires either --all or at least one --id <id>.",
+            ja: "抽出には --all または1つ以上の --id <id> の指定が必須です。",
+        },
+        Entry {
+            key: "diag.att_none_to_extract",
+            en: "This font contains no embedded attachments (BGAT table is absent).",
+            ja: "このフォントには添付ファイルが含まれていません（BGAT テーブルなし）。",
+        },
+        Entry {
+            key: "diag.att_unknown_id",
+            en: "Attachment ID '{0}' was not found.",
+            ja: "指定された添付 ID '{0}' は存在しません。",
+        },
+        Entry {
+            key: "diag.att_extract_collision",
+            en: "Destination '{0}' collides with existing file '{1}'. Extraction never overwrites existing files.",
+            ja: "抽出先 '{0}' に既存ファイル '{1}' があるため上書きを中止しました。",
+        },
+        Entry {
+            key: "diag.att_cancelled",
+            en: "Attachment extraction was cancelled before completion.",
+            ja: "添付ファイルの抽出が途中でキャンセルされました。",
+        },
+        Entry {
+            key: "diag.att_missing_file",
+            en: "Attachment file '{0}' for attachment '{1}' does not exist.",
+            ja: "添付 '{1}' の参照ファイル '{0}' が見つかりません。",
+        },
+        Entry {
+            key: "diag.att_unknown_rule_ref",
+            en: "Attachment '{0}' links to unknown rule ID '{1}' in ruleIds.",
+            ja: "添付 '{0}' の ruleIds が存在しないルール ID '{1}' を参照しています。",
+        },
+        Entry {
+            key: "diag.att_unknown_rule_ref.fix",
+            en: "Remove '{0}' from ruleIds or create a rule with that ID.",
+            ja: "ruleIds から '{0}' を外すか、該当 ID のルールを作成してください。",
+        },
+        Entry {
+            key: "diag.base_has_attachments",
+            en: "Base font '{0}' already contains embedded BGAT attachments ({1}). BloodyGlyphantom refuses to silently strip or redistribute existing base-font attachments.",
+            ja: "ベースフォント '{0}' には既に BGAT 添付データ（{1}）が含まれています。黙って消去したり意図せず再配布することを防ぐため、書き出しを中止しました。",
+        },
+        Entry {
+            key: "diag.base_has_attachments.fix",
+            en: "Run 'bglyph attachments list/extract' on the base font to import needed files into project.json, or remove attachments into a clean base copy via 'bglyph attachments remove <base.ttf> --id <id> --out <clean.ttf>'.",
+            ja: "'bglyph attachments list/extract' で必要な添付を確認・取り込むか、'bglyph attachments remove <base.ttf> --id <id> --out <clean.ttf>' で添付を除去したベース書体コピーを作成して font.base に指定してください。",
+        },
+        Entry {
+            key: "diag.att_asset_conflict",
+            en: "Attachment asset '{0}' (ID '{1}') changed on disk after the proposal was created (expected SHA-256 '{2}', current '{3}').",
+            ja: "添付 '{1}' の素材 '{0}' が提案作成後にディスク上で変更されています（期待 SHA-256 '{2}' / 現在 '{3}'）。",
+        },
+        Entry {
+            key: "diag.att_asset_conflict.fix",
+            en: "Inspect the current file and regenerate the proposal against the updated asset.",
+            ja: "現在の素材ファイルを確認し、最新の状態で変更提案（propose）を再作成してください。",
+        },
+        Entry {
             key: "gui.title",
             en: "BloodyGlyphantom",
             ja: "BloodyGlyphantom（ブラッディグリファントム）",
@@ -624,6 +794,181 @@ pub fn catalog() -> Vec<Entry> {
             key: "gui.settings.lang",
             en: "UI Language",
             ja: "表示言語",
+        },
+        Entry {
+            key: "gui.tab.rules",
+            en: "Rules & Preview",
+            ja: "ルール編集・組版",
+        },
+        Entry {
+            key: "gui.tab.attachments",
+            en: "Attachments",
+            ja: "添付ファイル",
+        },
+        Entry {
+            key: "gui.att.mode_project",
+            en: "Project Attachments",
+            ja: "プロジェクトの添付",
+        },
+        Entry {
+            key: "gui.att.mode_standalone",
+            en: "Standalone Font (.ttf / .woff2)",
+            ja: "単体フォントを直接開く",
+        },
+        Entry {
+            key: "gui.att.heading_project",
+            en: "Project Embedded Attachments",
+            ja: "プロジェクト添付ファイル一覧",
+        },
+        Entry {
+            key: "gui.att.heading_standalone",
+            en: "Standalone Font Attachment Inspector & Extractor",
+            ja: "単体フォントの添付確認・編集・抽出（プロジェクト不要）",
+        },
+        Entry {
+            key: "gui.att.add_file",
+            en: "+ Add File...",
+            ja: "+ 素材を追加...",
+        },
+        Entry {
+            key: "gui.att.add_from_path",
+            en: "+ Add Path",
+            ja: "+ パスから追加",
+        },
+        Entry {
+            key: "gui.att.remove",
+            en: "Remove",
+            ja: "削除",
+        },
+        Entry {
+            key: "gui.att.replace_file",
+            en: "Replace File...",
+            ja: "ファイルを差替...",
+        },
+        Entry {
+            key: "gui.att.replace_path",
+            en: "Replace from Path",
+            ja: "パスで差替",
+        },
+        Entry {
+            key: "gui.att.id",
+            en: "Attachment ID",
+            ja: "添付 ID",
+        },
+        Entry {
+            key: "gui.att.name",
+            en: "Stored Filename (Recipient sees this)",
+            ja: "格納ファイル名（抽出時の名前）",
+        },
+        Entry {
+            key: "gui.att.path",
+            en: "Source File Path",
+            ja: "参照ファイルパス",
+        },
+        Entry {
+            key: "gui.att.linked_rules",
+            en: "Linked Rules (Optional editorial metadata; disabling/deleting rules keeps attachment)",
+            ja: "関連ルール（任意の管理用メモ・ルール無効化や削除でも添付は保持）",
+        },
+        Entry {
+            key: "gui.att.sha256",
+            en: "SHA-256 Digest",
+            ja: "SHA-256 ダイジェスト",
+        },
+        Entry {
+            key: "gui.att.copy_sha",
+            en: "Copy SHA-256",
+            ja: "SHA-256 をコピー",
+        },
+        Entry {
+            key: "gui.att.copied",
+            en: "Copied SHA-256 to clipboard.",
+            ja: "SHA-256 をクリップボードにコピーしました。",
+        },
+        Entry {
+            key: "gui.att.status_none",
+            en: "No attachments (clean font without BGAT table)",
+            ja: "添付なし（BGAT テーブルを含まない通常のフォント）",
+        },
+        Entry {
+            key: "gui.att.status_verified",
+            en: "Verified (all SHA-256 digests match)",
+            ja: "検証済み（全添付の SHA-256 一致を確認）",
+        },
+        Entry {
+            key: "gui.att.status_unverified",
+            en: "Pending verification",
+            ja: "未検証（検証ボタンで SHA-256 を照合）",
+        },
+        Entry {
+            key: "gui.att.status_corrupt",
+            en: "Corrupt attachment table or digest mismatch",
+            ja: "破損（BGAT 索引不正または SHA-256 不一致）",
+        },
+        Entry {
+            key: "gui.att.status_unsupported",
+            en: "Unsupported font or BGAT format/version",
+            ja: "未対応形式（非対応フォントまたは未知の BGAT バージョン）",
+        },
+        Entry {
+            key: "gui.att.open_font",
+            en: "Choose Font (.ttf/.woff2)...",
+            ja: "フォントを選択 (.ttf/.woff2)...",
+        },
+        Entry {
+            key: "gui.att.load_font_path",
+            en: "Open Path",
+            ja: "指定パスを開く",
+        },
+        Entry {
+            key: "gui.att.verify_now",
+            en: "Verify SHA-256",
+            ja: "SHA-256 検証",
+        },
+        Entry {
+            key: "gui.att.save_font_as",
+            en: "Save Modified Font As...",
+            ja: "変更したフォントを別名保存...",
+        },
+        Entry {
+            key: "gui.att.save_font_to_path",
+            en: "Save to Output Path",
+            ja: "出力先パスに保存",
+        },
+        Entry {
+            key: "gui.att.extract_selected",
+            en: "Review Extract (Selected)",
+            ja: "選択項目を抽出確認...",
+        },
+        Entry {
+            key: "gui.att.extract_all",
+            en: "Review Extract (All)",
+            ja: "全件を抽出確認...",
+        },
+        Entry {
+            key: "gui.att.out_dir",
+            en: "Extraction Folder",
+            ja: "抽出先フォルダ",
+        },
+        Entry {
+            key: "gui.att.pick_dir",
+            en: "Choose Folder...",
+            ja: "フォルダ選択...",
+        },
+        Entry {
+            key: "gui.att.confirm_extract",
+            en: "Confirm & Extract Files",
+            ja: "この保存先に抽出を実行",
+        },
+        Entry {
+            key: "gui.att.cancel",
+            en: "Cancel",
+            ja: "キャンセル",
+        },
+        Entry {
+            key: "gui.att.delivery_summary",
+            en: "Recipient Delivery Summary (embedded directly inside exported TTF & WOFF2; anyone with the font can extract):",
+            ja: "受け手に渡る添付一覧（書き出す TTF / WOFF2 本体に格納・フォント入手者は誰でも抽出可能）:",
         },
     ]
 }

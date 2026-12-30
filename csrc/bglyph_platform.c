@@ -41,6 +41,7 @@ __asm__(".section .deplibs,\"MS\",@progbits,1\n"
 #include <shobjidl.h>
 #define BGLYPH_TLS __declspec(thread)
 #else
+#include <sys/stat.h>
 #define BGLYPH_TLS _Thread_local
 #endif
 
@@ -896,6 +897,49 @@ int32_t bglyph_qr_decode_rgba(
     return -2;
 }
 
+int32_t bglyph_path_is_symlink_or_reparse(const uint8_t *path_ptr, size_t path_len) {
+    if (!path_ptr || path_len == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < path_len; i++) {
+        if (path_ptr[i] == 0) {
+            return -1;
+        }
+    }
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path_ptr, (int)path_len, NULL, 0);
+    if (wlen <= 0) {
+        return -1;
+    }
+    wchar_t *wpath = (wchar_t *)malloc(((size_t)wlen + 1u) * sizeof(wchar_t));
+    if (!wpath) {
+        return -1;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)path_ptr, (int)path_len, wpath, wlen);
+    wpath[wlen] = L'\0';
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return 0;
+    }
+    return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? 1 : 0;
+#else
+    char *cpath = (char *)malloc(path_len + 1u);
+    if (!cpath) {
+        return -1;
+    }
+    memcpy(cpath, path_ptr, path_len);
+    cpath[path_len] = '\0';
+    struct stat st;
+    int rc = lstat(cpath, &st);
+    free(cpath);
+    if (rc != 0) {
+        return 0;
+    }
+    return S_ISLNK(st.st_mode) ? 1 : 0;
+#endif
+}
+
 #ifndef __APPLE__
 
 #ifdef _WIN32
@@ -1265,6 +1309,74 @@ int32_t bglyph_dialog_save_path(
     (void)default_name_len;
     (void)exts_ptr;
     (void)exts_len;
+    return 0;
+#endif
+}
+
+int32_t bglyph_copy_clipboard_utf8(const uint8_t *ptr, size_t len) {
+    if (!ptr && len > 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    int wlen = 0;
+    if (len > 0) {
+        wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)ptr, (int)len, NULL, 0);
+        if (wlen <= 0) {
+            return 0;
+        }
+    }
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, ((size_t)wlen + 1u) * sizeof(wchar_t));
+    if (!hMem) {
+        return 0;
+    }
+    wchar_t *dst = (wchar_t *)GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return 0;
+    }
+    if (wlen > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, (const char *)ptr, (int)len, dst, wlen);
+    }
+    dst[wlen] = L'\0';
+    GlobalUnlock(hMem);
+
+    if (!OpenClipboard(NULL)) {
+        GlobalFree(hMem);
+        return 0;
+    }
+    EmptyClipboard();
+    HANDLE hRes = SetClipboardData(CF_UNICODETEXT, hMem);
+    CloseClipboard();
+    if (!hRes) {
+        GlobalFree(hMem);
+        return 0;
+    }
+    return 1;
+#elif defined(__linux__)
+    const char *cmds[3];
+    int ncmds = 0;
+    if (getenv("WAYLAND_DISPLAY")) {
+        cmds[ncmds++] = "wl-copy 2>/dev/null";
+    }
+    if (getenv("DISPLAY")) {
+        cmds[ncmds++] = "xclip -selection clipboard 2>/dev/null";
+        cmds[ncmds++] = "xsel --clipboard --input 2>/dev/null";
+    }
+    for (int i = 0; i < ncmds; i++) {
+        FILE *fp = popen(cmds[i], "w");
+        if (!fp) {
+            continue;
+        }
+        size_t written = (len > 0) ? fwrite(ptr, 1, len, fp) : 0;
+        int st = pclose(fp);
+        if (st == 0 && written == len) {
+            return 1;
+        }
+    }
+    return 0;
+#else
+    (void)ptr;
+    (void)len;
     return 0;
 #endif
 }

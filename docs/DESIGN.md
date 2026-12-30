@@ -133,5 +133,92 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 - **Host-Flavor Path Resolution (`std.path.host_flavor()`):** All host filesystem parent, join, normalize, and portable-relative operations (`bglyph.model.host_parent`, `host_join`, `project_dir_of`, `resolve_asset_path`, `portable_relative_path`) explicitly honor `PathFlavor.Windows` backslashes and drive prefixes on Windows alongside `PathFlavor.Posix` on macOS and Linux, verified end-to-end in paths containing spaces and Japanese characters (`検証 空白`).
 - **End-to-End Verification (`scripts/ci_verify_unix.sh`, `scripts/ci_verify_windows.ps1`):**
   1. `blood check`, `blood lint`, `blood test` (20 suites including PBT, fuzzing, instant Mouse-Down output-kind switching & draft preservation, out-of-order async worker completion without `sleep`, `0` TTF rebuilds on preview-only actions, and `0` WOFF2 builds across live preview).
-  2. Native binary & `.app` build + isolated E2E CLI & JSON contract verification in paths containing spaces and Japanese characters (`検証 空白`), including `propose → diff → apply --dry-run → apply`, stale revision exit code `4`, `--lang en` vs `--lang ja` byte-identical output, and `quirc` QR decoding of `第七倉庫` → `https://example.com/archive/7`.
+  2. Native binary & `.app` build + isolated E2E CLI & JSON contract verification in paths containing spaces and Japanese characters (`検証 空白`), including `propose → diff → apply --dry-run → apply`, stale revision & attachment asset conflicts (exit code `4`), `BGAT` v1 font-only attachment extraction across `.ttf` and `.woff2`, `--lang en` vs `--lang ja` byte-identical output, and `quirc` QR decoding of `第七倉庫` → `https://example.com/archive/7`.
   3. Bounded 25s native GUI first-frame launch check (`--smoke-first-frame`) + UI benchmark snapshot + external out-of-repo extraction & re-execution of packaged `.tar.gz` / `.zip` release artifacts.
+
+---
+
+## 7. Embedded Font File Attachments (`BGAT` v1) Specification & Architecture
+
+### 7.1 Design Goals & Threat / Privacy Boundaries
+
+- **Single-font self-containment:** Deliver multiple arbitrary binary files inside a single `.ttf` or `.woff2` file so a recipient with only that font file—and zero access to `project.json`, source assets, external sidecar indexes, OS font installation, or network—can list, verify, and extract exact original byte sequences.
+- **Openly readable, non-executing archive table:** Attachments are explicit distribution data, not hidden steganography or encrypted secrets. Rule triggers remain narrative clues rather than passwords; `bglyph` performs no auto-play, auto-execution, arbitrary media preview, nested archive auto-expansion, or network transmission.
+- **Zero metadata leakage:** The embedded index stores strictly `id`, `name`, `offset`, `length`, and `sha256`. Timestamps, host absolute paths, project-relative paths (`assets/attachments/...`), usernames, rule triggers, and proposal histories are excluded.
+
+### 7.2 `BGAT` v1 Binary Table Layout (`src/attachments.blood`)
+
+`BGAT` is a custom private OpenType SFNT table tag (`0x42 0x47 0x41 0x54`). Prototype audio tags (`BGSA` / `BGSX`) are treated as distinct, unrelated tables and are preserved verbatim without reinterpretation or overwrite.
+
+| Offset | Type | Value / Description |
+|---|---|---|
+| `0..4` | `[u8; 4]` | ASCII magic `"BGAT"` (`0x42, 0x47, 0x41, 0x54`) |
+| `4..6` | `uint16` BE | Format version `1` (`0x0001`). Unknown versions fail closed (`UNSUPPORTED_BGAT_VERSION`) and are never silently overwritten. |
+| `6..8` | `uint16` BE | Reserved `0` (`0x0000`). Non-zero values are rejected (`CORRUPT_BGAT_TABLE`). |
+| `8..12` | `uint32` BE | `index_len`: byte length of the UTF-8 JSON index immediately following byte `12`. |
+| `12 .. 12 + index_len` | UTF-8 JSON | Canonical compact JSON object: `{"entries":[{"id":"...","name":"...","offset":0,"length":0,"sha256":"..."}]}` |
+| `12 + index_len .. end` | Raw bytes | Concatenated raw file payloads in exact `entries` order with **zero inter-entry padding**. |
+
+**Canonical Determinism Invariants:**
+1. Entries are sorted strictly in ascending ASCII byte order of `id` (`[A-Za-z0-9._-]{1,64}`, starting with `[A-Za-z0-9]`).
+2. JSON object keys are emitted in fixed order (`"entries"`, then `"id"`, `"name"`, `"offset"`, `"length"`, `"sha256"`), producing byte-identical `BGAT`, `.ttf`, and `.woff2` outputs across repeated runs and across `--lang en` / `--lang ja`.
+3. `offset` (`u64`) is 0-based relative to `data_start = 12 + index_len`, and `entries[i].offset == sum_{k < i} entries[k].length` (contiguous, non-overlapping, gapless, with `data_start + total_length == table_byte_length`—truncated payloads and trailing garbage bytes are both rejected). Empty files have `length: 0` and `sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`.
+4. `sha256` is the 64-character lowercase hexadecimal digest computed via `std.crypto.sha256`.
+
+### 7.3 SFNT, WOFF 2.0, `DSIG`, and Shared Export Core
+
+1. **Non-Recompiling Standalone Container Surgery (`rebuild_container_with_attachments`):**
+   - Standalone `add`, `replace`, and `remove` parse the SFNT table directory (or decode WOFF 2.0 custom/known 63-tag table directory via `src/woff2.blood` using `decode_woff2_to_ttf_with_limits`) into `Vec<RawTable>` without touching or recompiling `glyf`, `loca`, `cmap`, or `GSUB`.
+   - **Digital signature (`DSIG`) handling:** Modifying any SFNT table invalidates cryptographic signatures under the OpenType `DSIG` specification. Rather than leaving a broken `DSIG` table claiming validity, `bglyph` strips `DSIG` when modifying a signed font and emits an explicit `DSIG_STRIPPED` diagnostic.
+   - **Zero-attachment cleanup:** Removing the last remaining attachment omits the `BGAT` table completely from the rebuilt SFNT / WOFF2 directory (`hasBgatTable: false`).
+   - `assemble_sfnt` sorts all SFNT directory entries by 4-byte tag, pads table bodies to 4-byte boundaries with zeroes, updates per-table checksums, and recomputes `head.checkSumAdjustment` (`0xB1B0AFBA - whole_font_checksum`).
+2. **Single Shared Project Export Core (`export_project_distribution` / `export_project_distribution_cached`):**
+   - Connects both `cmd_build` (`--format ttf`, `--format woff2`, `--format ttf,woff2`) and GUI `execute_export_job`.
+   - Compiles the derived `.ttf` once, embeds `BGAT` into that `.ttf` once, encodes `.woff2` directly from the attachment-bearing `.ttf`, emits base-font attribution notices (with a neutral per-attachment rights clause), and **reloads every written `.ttf`/`.woff2` from disk** (`verify_written_font_attachments_on_disk`) to verify all attachment IDs, stored names, lengths, and SHA-256 digests before returning success.
+   - Pre-existing `BGAT` tables in a project's `font.base` are explicitly diagnosed (`BASE_FONT_HAS_ATTACHMENTS`) to prevent accidental redistribution or silent erasure.
+
+### 7.4 Untrusted Input Limits, Filename Safety, and Two-Phase Atomic Extraction
+
+All incoming fonts and `BGAT` indexes are treated as untrusted:
+
+| Guarded Resource | Default Ceiling | Environment Override | Rationale |
+|---|---:|---|---|
+| Max SFNT table count | `256` | `BGLYPH_MAX_SFNT_TABLES` | Prevents malformed directory allocation amplification while comfortably exceeding real OpenType fonts (`~15–40` tables). |
+| Max attachments per font | `256` | `BGLYPH_MAX_ATTACHMENTS` | Bounds index parsing, UI list state, and file-descriptor staging during extraction. |
+| Max `BGAT` JSON index bytes | `1 MiB` (`1,048,576`) | `BGLYPH_MAX_BGAT_INDEX_BYTES` | Bounds JSON parser memory before reading any payload slices (`256` entries take `< 50 KiB`). |
+| Max single attachment bytes | `64 MiB` (`67,108,864`) | `BGLYPH_MAX_SINGLE_ATTACHMENT_BYTES` | Supports multi-minute WAV audio, high-res PDFs, and binary archives while rejecting multi-gigabyte zip-bomb style allocations. |
+| Max total attachment bytes | `256 MiB` (`268,435,456`) | `BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES` |Checked with overflow-safe `u64` arithmetic across all entries prior to extraction or rebuild. |
+| Max WOFF2 decompressed bytes | `512 MiB` (`536,870,912`) | `BGLYPH_MAX_WOFF2_DECOMPRESSED_BYTES` | Enforced against the checked sum of WOFF2 `orig_length` values *before* Brotli decompression (`decode_woff2_to_ttf_with_limits`). |
+
+- **Duplicate JSON key & structural rejection:** Custom scan rejects duplicate object keys inside `BGAT` JSON (e.g. two `"sha256"` or `"length"` fields in one entry), negative or overflowing integers, duplicate `id`s, out-of-bounds slices, overlapping offsets, and non-zero reserved header bits.
+- **Cross-platform stored filename & collision folding:** Stored names must be single path segments (`1..255` UTF-8 bytes) free of `/`, `\`, `..`, drive prefixes, NTFS `:` alternate data streams, control chars (`<= 0x1F`, `0x7F`), Windows wildcards (`<>:"|?*`), trailing spaces/dots, and Windows reserved device stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `COM¹²³`, `LPT¹²³`, with or without extensions). Collision detection canonicalizes ASCII/fullwidth case and Japanese Dakuten/Handakuten, Latin accented, and Hangul Jamo NFC/NFD sequences so two entries cannot collide on macOS APFS/HFS+ or Windows NTFS.
+- **Two-phase same-filesystem extraction (`extract_font_attachments_with_cancel_fn`):**
+  1. Verifies every ancestor and target of `--out-dir` via `lstat` / `GetFileAttributesW` (`bglyph_path_is_symlink_or_reparse`), refusing symlink or Windows junction/reparse traversal, and pre-checks all target filenames for collisions.
+  2. Stages each selected payload into an exclusive `OpenHow.CreateNew` `.bglyph_extract_<nonce>_<idx>.part` temporary file inside `--out-dir`, flushes, and re-reads the temporary file from disk to verify length and SHA-256.
+  3. Commits each staged file to its final direct-child path via atomic non-overwriting hard link (`Fs.link_os`) + temp unlink (preventing TOCTOU overwrites if a file appeared after pre-check). On error or user cancellation, removes only the temporary files created by that invocation and sets `partial: true`, `ok: false` (`PARTIAL_EXTRACTION`) if earlier items had already been committed.
+
+### 7.5 Preserving `BGAT` Across Third-Party Tools & Pre-Redistribution Verification
+
+Third-party font subsetters and optimizers (such as `fontTools.subset` / `pyftsubset`) drop unrecognized private SFNT tables by default.
+- When subsetting an attachment-bearing font with `fontTools`, explicitly preserve `BGAT`:
+  ```sh
+  pyftsubset ArchiveSeven.ttf --unicodes='*' --no-subset-tables+=BGAT --output-file=ArchiveSeven.subset.ttf
+  # or keep all unrecognized tables:
+  pyftsubset ArchiveSeven.ttf --unicodes='*' --passthrough-tables --output-file=ArchiveSeven.subset.ttf
+  ```
+- Always run cryptographic structure + digest verification on the exact final `.ttf` / `.woff2` artifact prior to redistribution:
+  ```sh
+  bglyph attachments verify ArchiveSeven.subset.ttf --json
+  ```
+
+### 7.6 Attachment UI Responsiveness Benchmark (`0` vs `12` vs `8 MiB` Attachments, `n = 32` Warm Iterations)
+
+Measured on Apple Silicon Mac (`./build/bglyph-ui-bench`), separating interactive UI frame time from background worker completion:
+
+| Scenario (25 Active Rules) | Select Rule UI (`p50` / `p95` / `max`) | Rule Typing UI (`p50` / `p95` / `max`) | Workspace Tab Switch UI (`p50` / `p95` / `max`) | Interactive Attachment I/O (`reads` / `sha256` / `woff2`) | Async Export UI Frame vs Worker Done | Standalone WOFF2 Open+Verify UI vs Worker | Standalone WOFF2 Extract All UI vs Worker |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **No Attachments (`0` files)** | `0.21` / `0.26` / `0.37 ms` | `0.27` / `0.28` / `0.31 ms` | `0.08` / `0.17` / `0.19 ms` | **`0` / `0` / `0`** | **`0.19 ms`** / `553.07 ms` | — | — |
+| **Multiple Attachments (`12` files)** | `0.20` / `0.65` / `1.01 ms` | `0.28` / `0.30` / `0.32 ms` | `0.15` / `0.19` / `0.21 ms` | **`0` / `0` / `0`** | **`0.19 ms`** / `529.78 ms` | **`0.13 ms`** / `9.06 ms` | **`0.22 ms`** / `23.87 ms` |
+| **Large Attachment (`3` files + `8 MiB` WAV)** | `0.19` / `0.21` / `0.25 ms` | `0.27` / `0.29` / `0.30 ms` | `0.13` / `0.19` / `0.22 ms` | **`0` / `0` / `0`** | **`0.20 ms`** / `557.88 ms` | **`0.12 ms`** / `13.42 ms` | **`0.16 ms`** / `33.81 ms` |
+
+Across all three attachment profiles, **100% of interactive UI frames complete in `<= 1.01 ms` (`p95 <= 0.65 ms`, `0` frames `> 16.7 ms`, `0` stalls `> 100 ms`)** with **`0` attachment file reads, `0` SHA-256 calculations, and `0` WOFF2 builds** on the UI thread or live preview path, and `ProjectAttachment` metadata-only snapshots keep raw `Vec<u8>` payloads completely out of `undo_stack`.

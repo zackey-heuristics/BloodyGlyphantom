@@ -40,7 +40,7 @@ Any local coding agent can inspect the project, propose rule additions/updates/r
 bglyph inspect project.json --json
 ```
 
-Extract top-level `.revision` (for example `"rev1_8a4c..."`). This digest hashes both `project.json` and the exact bytes of every referenced asset (`font.base` and all `image.path` files).
+Extract top-level `.revision` (for example `"rev1_8a4c..."`). This BLAKE3 digest hashes canonical `project.json` (including `attachments`) **and** the exact bytes of every referenced asset (`font.base`, all `image.path` files, and all `attachments[i].path` files).
 
 ### Step 2: Generate a proposal via stdin (`--changes -`) or file
 
@@ -65,13 +65,31 @@ cat << 'EOF' | bglyph propose project.json --changes - --out agent-update.propos
     {
       "op": "add",
       "rule": {
-        "id": "reply",
+        "id": "call-sign",
         "enabled": true,
-        "input": "あなたは誰ですか",
+        "input": "最後の通報",
         "output": {
-          "type": "text",
-          "value": "まだ、覚えていたんですね。"
+          "type": "image",
+          "path": "assets/tape.png",
+          "threshold": 144
         }
+      }
+    },
+    {
+      "op": "add_attachment",
+      "attachment": {
+        "id": "call",
+        "path": "assets/attachments/call.wav",
+        "name": "通報記録.wav",
+        "ruleIds": ["call-sign"]
+      }
+    },
+    {
+      "op": "add_attachment",
+      "attachment": {
+        "id": "notes",
+        "path": "assets/attachments/notes.bin",
+        "name": "notes.bin"
       }
     }
   ]
@@ -79,10 +97,20 @@ cat << 'EOF' | bglyph propose project.json --changes - --out agent-update.propos
 EOF
 ```
 
-Supported operations in `operations`:
-- `{"op": "add", "rule": { "id": "...", "enabled": true, "input": "...", "output": { ... } }}`
-- `{"op": "update", "id": "<existing-id>", "set": { "enabled"?: bool, "input"?: str, "output"?: { ... } }}` (omitted fields in `set` are preserved)
-- `{"op": "remove", "id": "<existing-id>"}`
+Supported operations in `operations` (attachment operations are explicitly distinct from glyph-rule operations):
+- **Rule operations:**
+  - `{"op": "add", "rule": { "id": "...", "enabled": true, "input": "...", "output": { ... } }}`
+  - `{"op": "update", "id": "<existing-rule-id>", "set": { "enabled"?: bool, "input"?: str, "output"?: { ... } }}` (omitted fields in `set` are preserved)
+  - `{"op": "remove", "id": "<existing-rule-id>"}` (if any attachments reference `<existing-rule-id>` in `ruleIds`, removing the rule unlinks that ID from `ruleIds`—shown as an `update_attachment` diff entry—without deleting the attachment itself)
+- **Attachment operations:**
+  - `{"op": "add_attachment", "attachment": { "id": "...", "path": "assets/attachments/...", "name": "...", "ruleIds"?: ["..."] }, "expectedSha256"?: "<64-lower-hex>"}`
+  - `{"op": "update_attachment", "id": "<existing-att-id>", "set": { "path"?: "...", "name"?: "...", "ruleIds"?: ["..."] }, "expectedSha256"?: "<64-lower-hex>"}`
+  - `{"op": "remove_attachment", "id": "<existing-att-id>"}`
+
+Notes on `propose` and `expectedSha256` conflict protection:
+- `bglyph propose` never copies external files or extracts attachments; referenced `attachment.path` files must already reside inside the project directory as safe relative paths.
+- At `propose` time, `bglyph` hashes each added/updated attachment file with SHA-256 and stamps `"expectedSha256"` into the generated `*.proposal.json`.
+- At `diff` and `apply` time, `bglyph` re-verifies both `baseRevision` and every operation's `"expectedSha256"`. If a newly proposed attachment file was replaced in-place on disk after `propose`, `apply` refuses with exit code `4` (`ATTACHMENT_ASSET_CONFLICT`).
 
 Supported `output` shapes:
 - `{"type": "text", "value": "Replacement text"}`
@@ -107,4 +135,131 @@ bglyph apply project.json --proposal agent-update.proposal.json --dry-run --json
 bglyph apply project.json --proposal agent-update.proposal.json --json
 ```
 
-If `apply` exits with code `4` (`REVISION_CONFLICT`), do **not** force-write `project.json`; re-run `bglyph inspect project.json --json`, reconcile with the user's newer changes, and create a fresh proposal.
+If `apply` exits with code `4` (`REVISION_CONFLICT` or `ATTACHMENT_ASSET_CONFLICT`), do **not** force-write `project.json`; re-run `bglyph inspect project.json --json`, reconcile with the user's newer changes, and create a fresh proposal.
+
+---
+
+## 3. Standalone Font Attachment CLI & `--json` Examples (`bglyph attachments`)
+
+Agents can also inspect, verify, extract, and non-destructively edit embedded `BGAT` v1 attachments directly on standalone `.ttf` and `.woff2` files without any `project.json`. Raw binary contents or Base64 payloads are **never** emitted to `stdout` or `stderr`.
+
+### Runnable Commands
+
+```sh
+bglyph attachments add base.ttf --id call --file call.wav --name "通報記録.wav" --out step1.ttf --json
+bglyph attachments add step1.ttf --id report --file report.pdf --out archive.ttf --json
+bglyph attachments list archive.ttf --json
+bglyph attachments verify archive.ttf --json
+bglyph attachments extract archive.ttf --id call --out-dir ./selected --json
+bglyph attachments extract archive.ttf --all --out-dir ./recovered --json
+bglyph attachments replace archive.ttf --id call --file revised.wav --out revised.ttf --json
+bglyph attachments remove revised.ttf --id report --out final.ttf --json
+```
+
+### Example JSON Output: `bglyph attachments list archive.ttf --json` (Unverified Index Read)
+
+```json
+{
+  "ok": true,
+  "command": "attachments list",
+  "exitCode": 0,
+  "revision": "",
+  "diagnostics": [],
+  "artifacts": [],
+  "data": {
+    "fontPath": "archive.ttf",
+    "format": "ttf",
+    "hasBgatTable": true,
+    "verified": false,
+    "attachmentCount": 2,
+    "totalBytes": 8220,
+    "attachments": [
+      {
+        "id": "call",
+        "name": "通報記録.wav",
+        "length": 8044,
+        "sha256": "d24e8210de000f6b69355d280deb44d53f363903cd66304e049ddd8e89710c27",
+        "verified": false
+      },
+      {
+        "id": "report",
+        "name": "report.pdf",
+        "length": 176,
+        "sha256": "b9db2e770cc7147b1a75cd0bf27f2df18a7ef01a6b2b84770380044c3141f4fd",
+        "verified": false
+      }
+    ]
+  }
+}
+```
+
+### Example JSON Output: `bglyph attachments verify archive.ttf --json` (Cryptographic SHA-256 Verification)
+
+```json
+{
+  "ok": true,
+  "command": "attachments verify",
+  "exitCode": 0,
+  "revision": "",
+  "diagnostics": [],
+  "artifacts": [],
+  "data": {
+    "fontPath": "archive.ttf",
+    "format": "ttf",
+    "hasBgatTable": true,
+    "verified": true,
+    "attachmentCount": 2,
+    "totalBytes": 8220,
+    "attachments": [
+      {
+        "id": "call",
+        "name": "通報記録.wav",
+        "length": 8044,
+        "sha256": "d24e8210de000f6b69355d280deb44d53f363903cd66304e049ddd8e89710c27",
+        "actualSha256": "d24e8210de000f6b69355d280deb44d53f363903cd66304e049ddd8e89710c27",
+        "verified": true
+      },
+      {
+        "id": "report",
+        "name": "report.pdf",
+        "length": 176,
+        "sha256": "b9db2e770cc7147b1a75cd0bf27f2df18a7ef01a6b2b84770380044c3141f4fd",
+        "actualSha256": "b9db2e770cc7147b1a75cd0bf27f2df18a7ef01a6b2b84770380044c3141f4fd",
+        "verified": true
+      }
+    ]
+  }
+}
+```
+
+### Example JSON Output: `bglyph attachments extract archive.ttf --id call --out-dir ./selected --json`
+
+```json
+{
+  "ok": true,
+  "command": "attachments extract",
+  "exitCode": 0,
+  "revision": "",
+  "diagnostics": [],
+  "artifacts": [
+    "./selected/通報記録.wav"
+  ],
+  "data": {
+    "fontPath": "archive.ttf",
+    "outDir": "./selected",
+    "partial": false,
+    "cancelled": false,
+    "extractedCount": 1,
+    "totalBytes": 8044,
+    "attachments": [
+      {
+        "id": "call",
+        "name": "通報記録.wav",
+        "length": 8044,
+        "sha256": "d24e8210de000f6b69355d280deb44d53f363903cd66304e049ddd8e89710c27",
+        "savedPath": "./selected/通報記録.wav"
+      }
+    ]
+  }
+}
+```

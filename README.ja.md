@@ -16,6 +16,8 @@
 - **生成されたフォント（`.ttf`・`.woff2`）：** **ベースフォントのライセンス条件が適用されます（ツール本体の MIT License は自動適用されません）。**
   - `bglyph` はベースフォントの著作権表示（`name` ID 0）、ライセンス文（`name` ID 13）、ライセンス URL（`name` ID 14）を TTF・WOFF2 の双方でそのまま保持し、書き出し先ディレクトリに必要なライセンス文書（`OFL.txt` および `FONT_LICENSE_NOTICE.txt`）を添付します。
   - 生成フォントの改変・利用・Web 埋め込み・再配布を行う前に、ベースフォントが改変や派生フォントの配布を許可しているか（SIL OFL の予約フォント名規定などの命名条件を含む）を必ず確認してください。ベースフォントの条件が不明な場合は改変・配布が可能と断定せず、配布元の利用規約や同梱のライセンス文書を確認してください。また、追加する画像や文章の権利も個別に尊重してください。
+- **フォント内への添付ファイル（`BGAT` テーブル）：** **添付した各ファイル自身の著作権・ライセンス・利用条件がそのまま適用されます。**
+  - 音声・PDF・画像・バイナリ等をフォントに添付しても、それらの権利が BloodyGlyphantom 本体の MIT License やベース書体のライセンスへ自動的に切り替わることはありません。配布前に各添付素材の権利・再配布許諾を個別に確認してください。
 
 ---
 
@@ -24,7 +26,7 @@
 - **組版区間（run）内の部分列一致：** 判定単位は同一フォント・同一方向・同一用字系・同一書式でまとめて組版される単一区間（run）内のリテラル部分列一致です。入力欄全体の完全一致や自然言語の意味判定は行いません。また、改行をまたぐ単一トリガーは対象外です。
 - **原文の Unicode 文字列は不変：** 表示上の字形（GID）のみが置換されるため、コピー＆ペースト、文字列検索、スクリーンリーダーの読み上げ、DOM 検査では元の Unicode 文字列が使われます。
 - **URL は字形表示のみ：** `url` ルールは URL の文字列を字形列として表示するだけであり、外部通信やクリック可能な自動リンク・自動遷移は生成しません。
-- **秘密情報の保管・アクセス制御には使用不可：** 配布された `.ttf` / `.woff2` の内部テーブル（`cmap`・`GSUB`・`glyf`）はツールで解析可能です。パスワードや秘密鍵、アクセス制御用の秘匿情報を登録しないでください。
+- **秘密情報の保管・アクセス制御には使用不可（添付ファイルも誰でも閲覧可能）：** 配布された `.ttf` / `.woff2` の内部テーブル（`cmap`・`GSUB`・`glyf`・`BGAT`）は誰でも解析・抽出可能です。反応語句（キーワード）は作品内の手がかりであり、**抽出のパスワードではありません**。添付データに暗号化や真正性保証はなく、通常のテキストエディタでの自動再生・自動実行・任意プレビュー・アーカイブ自動展開・外部通信も行いません。パスワードや秘密鍵、個人情報、アクセス制御用の秘匿情報は絶対に埋め込まないでください。
 
 ---
 
@@ -186,6 +188,99 @@ cd archive
 ### C. ブラウザでの確認（ローカル WOFF2 + CSS のみ、JavaScript 無効対応）
 
 `dist/ArchiveSeven.woff2` を `examples/browser-test/ArchiveSeven.woff2` に配置し、`examples/browser-test/index.html` を Safari または Chromium 系ブラウザで開くと、JavaScript を無効にした状態でも静的段落と編集可能な `<textarea>` の双方で反応を確認できます。
+
+---
+
+## フォントへのファイル添付と抽出（`BGAT` v1）
+
+BloodyGlyphantom は、文字の見え方や合字ルールの組版結果を変えずに、**任意形式の複数ファイル（`.wav`・`.pdf`・`.bin`・`.png`・拡張子なし・0 バイト・NUL を含む任意バイナリ等）を単一の `.ttf` または `.woff2` 本体（独自 OpenType テーブル `BGAT` v1）へ埋め込む**ことができます。
+
+**フォントファイル 1 つだけを受け取った人**は、元の `project.json`・元素材フォルダ・外部索引ファイル・OS へのフォント登録・ネット接続を一切必要とせず、CLI またはネイティブ GUI から添付一覧の確認・SHA-256 整合性検証・選択抽出／全件抽出を行えます。
+
+### 1. 作成者向けの最短手順
+
+#### 方法 A：プロジェクト（`project.json`）から添付して書き出す（CLI / GUI）
+
+`project.json` に省略可能なトップレベル `"attachments"` を追加します（GUI では上部バーまたはルール編集画面の **「添付ファイル (N)」** を開き、素材追加〔プロジェクト外ファイルは `assets/attachments/` へ衝突なく自動コピー〕、ID・格納名・関連ルールの設定、書き出し前の受け渡し一覧確認、**「TTF + WOFF2 書き出し」** で完結します）：
+
+```json
+{
+  "schemaVersion": 1,
+  "font": { "family": "Archive Seven", "base": "assets/base.ttf" },
+  "rules": [
+    {
+      "id": "call-sign",
+      "enabled": true,
+      "input": "最後の通報",
+      "output": { "type": "image", "path": "assets/tape.png", "threshold": 144 }
+    }
+  ],
+  "attachments": [
+    { "id": "call", "path": "assets/attachments/call.wav", "name": "通報記録.wav", "ruleIds": ["call-sign"] },
+    { "id": "report", "path": "assets/attachments/report.pdf", "name": "report.pdf", "ruleIds": ["call-sign"] },
+    { "id": "notes", "path": "assets/attachments/notes.bin", "name": "notes.bin" }
+  ]
+}
+```
+
+```sh
+./build/bglyph build project.json --format ttf,woff2 --out dist --json
+./build/bglyph verify project.json --out dist --json
+```
+
+書き出し先の `dist/` には元素材ファイルや `project.json` は別途コピーされず、`ArchiveSeven.ttf` と `ArchiveSeven.woff2` の各フォント内部に格納されます。書き出し時には実ファイルをディスクから再読込し、全添付の ID・格納名・長さ・SHA-256 が一致することを検証してから成功を返します。
+
+#### 方法 B：プロジェクトなしで既存の `.ttf` / `.woff2` に単体添付・差し替え・削除する
+
+```sh
+# 原本（base.ttf / .woff2）を変更せず、新規ファイルとして添付を追加
+./build/bglyph attachments add base.ttf --id call --file call.wav --name "通報記録.wav" --out step1.ttf
+./build/bglyph attachments add step1.ttf --id report --file report.pdf --out archive.ttf
+
+# 指定 ID の内容を差し替え（--name 省略時は既存の格納名を維持）
+./build/bglyph attachments replace archive.ttf --id call --file revised.wav --out revised.ttf
+
+# 指定 ID を削除（最後の一件を削除すると BGAT テーブル自体を完全に除去）
+./build/bglyph attachments remove revised.ttf --id report --out final.ttf
+
+# 再配布前の最終ファイル単体検証
+./build/bglyph attachments verify final.ttf --json
+```
+
+GUI でもプロジェクトを開かずに `./build/bglyph gui` を起動し、**「添付ファイル → フォントを直接開く」** から `.ttf` または `.woff2` を選んで追加・差し替え・削除をステージングし、**「変更フォントを別名保存...」** で新規フォントとして保存できます（開いているプロジェクトの未保存編集も破棄されません）。
+
+### 2. 受け手向けの最短手順（フォント 1 ファイルのみ）
+
+#### CLI で確認・検証・抽出する（空の作業ディレクトリにフォント 1 つだけがある状態）
+
+```sh
+# 1. 添付一覧の確認（未検証の索引表示）と SHA-256 整合性検証
+./bglyph attachments list ArchiveSeven.ttf --json
+./bglyph attachments verify ArchiveSeven.ttf --json
+
+# 2. 選んだ ID だけ抽出、または全件を抽出
+./bglyph attachments extract ArchiveSeven.ttf --id call --out-dir ./selected
+./bglyph attachments extract ArchiveSeven.ttf --all --out-dir ./recovered
+```
+
+#### ネイティブ GUI で確認・検証・抽出する（端末不要）
+
+1. `BloodyGlyphantom.app` を起動（または `./bglyph gui ArchiveSeven.ttf` / `./bglyph gui ArchiveSeven.woff2` で直接起動）します。
+2. **「添付ファイル → フォントを直接開く」** でフォントを選択すると、状態（「検証済み」「添付なし」「破損」「未対応形式」の区別）、格納名、ID、サイズが表示され、詳細欄から **SHA-256 のワンクリックコピー** が可能です。
+3. 抽出先フォルダを選び（OS フォルダ選択またはパス欄入力）、対象にチェックを入れて抽出ボタンを押すと、**抽出前の保存先・同名衝突確認パネル** が表示されます（既存ファイルの上書きは拒否、キャンセル可能）。確認後に確定すると検証済みバイト列が直下に保存されます。
+
+### 3. 対応形式・安全上限・外部ツール利用時の注意
+
+- **対応フォント形式：** 単体・静的な TrueType `.ttf` および本ツール対応の `.woff2`。単体添付操作は字形や `GSUB` の再コンパイルを行わず、レンダラー・`hb-shape`・GUI に依存しません。署名テーブル `DSIG` を持つフォントを編集した場合は無効化された署名を除去し `DSIG_STRIPPED` 診断を明示します。`BGSA` / `BGSX` 等の他テーブルは改変せず保持します。
+- **信頼しない入力に対する既定上限（環境変数で変更可能）：**
+  - SFNT テーブル数上限：`256`（`BGLYPH_MAX_SFNT_TABLES`）
+  - 添付件数上限：`256`（`BGLYPH_MAX_ATTACHMENTS`）
+  - `BGAT` JSON 索引サイズ上限：`1 MiB`（`BGLYPH_MAX_BGAT_INDEX_BYTES`）
+  - 単一添付サイズ上限：`64 MiB`（`BGLYPH_MAX_SINGLE_ATTACHMENT_BYTES`）
+  - 添付合計サイズ上限：`256 MiB`（`BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES`）
+  - WOFF2 展開後合計サイズ上限：`512 MiB`（`BGLYPH_MAX_WOFF2_DECOMPRESSED_BYTES`）
+- **格納名・抽出先の保護：** 格納名は単一のファイル名に限定され、区切り文字・親ディレクトリ `..`・ドライブ指定・制御文字・末尾の空白やピリオド・Windows 予約名（`CON` / `NUL` / `COM1`〜`COM9` / `LPT1`〜`LPT9`）・代替データストリーム・大文字小文字や Unicode 正規化（NFC/NFD）による衝突を拒否します。抽出は指定ディレクトリ直下に限定され、シンボリックリンク／ジャンクション越えや既存ファイル上書きを拒否し、同一ディレクトリ内の一時ファイルで SHA-256 を再検証してからアトミックに確定します。
+- **第三者ツールでのサブセット化と再検証：** `fontTools`（`pyftsubset`）等の外部ツールは既定で未知の独自テーブルを削除します。サブセット化で添付を保持する場合は `--no-subset-tables+=BGAT`（または `--passthrough-tables`）を指定し、再配布前に必ず `bglyph attachments verify <final.ttf|final.woff2> --json` で最終ファイルを再検証してください。
 
 ---
 

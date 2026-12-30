@@ -68,10 +68,20 @@ pub struct FontConfig {
 }
 
 @derive(Eq, Show)
+pub struct ProjectAttachment {
+    pub id: str
+    pub path: str
+    pub name: str
+    pub rule_ids: Vec<str>
+    pub extra_json: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
 pub struct Project {
     pub schema_version: u64
     pub font: FontConfig
     pub rules: Vec<Rule>
+    pub attachments: Vec<ProjectAttachment>
     pub extra_json: Vec<(str, str)>
 }
 
@@ -316,6 +326,72 @@ pub fn parse_rule_value(val: view std.json.Value, idx_label: str, lang: bglyph.i
     .Ok(Rule { id, enabled, input, output, extra_json: move extras })
 }
 
+pub fn parse_attachment_value(
+    val: view std.json.Value,
+    idx_label: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<ProjectAttachment, Diagnostic> {
+    if !val.is_object() {
+        return .Err(err_diag("INVALID_SCHEMA", "", idx_label, bglyph.i18n.fmt(lang, "err.json_parse", [idx_label.clone(), "expected attachment object"])))
+    }
+    let .Some(id_v) = val.get_view("id") else {
+        return .Err(err_diag("MISSING_FIELD", "", "$idx_label.id", bglyph.i18n.fmt(lang, "err.missing_arg", ["$idx_label.id"])))
+    }
+    let .Some(id) = id_v.as_str() else {
+        return .Err(err_diag("INVALID_SCHEMA", "", "$idx_label.id", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.id", "expected string"])))
+    }
+
+    let .Some(path_v) = val.get_view("path") else {
+        return .Err(err_diag("MISSING_FIELD", id, "$idx_label.path", bglyph.i18n.fmt(lang, "err.missing_arg", ["$idx_label.path"])))
+    }
+    let .Some(path) = path_v.as_str() else {
+        return .Err(err_diag("INVALID_SCHEMA", id, "$idx_label.path", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.path", "expected string"])))
+    }
+
+    let name: str = if val.get_view("name") is .Some(nv) {
+        let .Some(ns) = nv.as_str() else {
+            return .Err(err_diag("INVALID_SCHEMA", id, "$idx_label.name", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.name", "expected string"])))
+        }
+        ns
+    } else {
+        bglyph.attachments.default_stored_name_from_path(path.clone())
+    }
+
+    let rule_ids: Vec<str> = []
+    if val.get_view("ruleIds") is .Some(rv) {
+        if !rv.is_array() {
+            return .Err(err_diag("INVALID_SCHEMA", id, "$idx_label.ruleIds", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.ruleIds", "expected array of rule ID strings"])))
+        }
+        for i in 0..rv.len() {
+            let .Some(iv) = rv.at_view(i) else { continue }
+            let .Some(rs) = iv.as_str() else {
+                return .Err(err_diag("INVALID_SCHEMA", id, "$idx_label.ruleIds[$i]", bglyph.i18n.fmt(lang, "err.json_parse", ["$idx_label.ruleIds[$i]", "expected string"])))
+            }
+            if !rs.is_empty() {
+                let dup = false
+                for ex in rule_ids {
+                    if ex == rs {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    rule_ids.push(rs)
+                }
+            }
+        }
+    }
+
+    let extras = collect_unknown_fields(val, ["id", "path", "name", "ruleIds"])
+    .Ok(ProjectAttachment {
+        id,
+        path,
+        name,
+        rule_ids: move rule_ids,
+        extra_json: move extras,
+    })
+}
+
 /// Parses `project.json` text strictly per schemaVersion 1 while preserving unknown fields.
 pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<Project, Diagnostic> {
     let root = std.json.Value.parse(text) catch {
@@ -450,11 +526,35 @@ pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -
         }
     }
 
-    let proj_extras = collect_unknown_fields(root, ["schemaVersion", "font", "rules"])
+    let attachments: Vec<ProjectAttachment> = []
+    if root.get_view("attachments") is .Some(atts_v) {
+        if !atts_v.is_array() {
+            return .Err(Diagnostic {
+                severity: .Error,
+                code: "INVALID_SCHEMA",
+                rule_id: "",
+                field: "attachments",
+                message: bglyph.i18n.fmt(lang, "err.json_parse", ["attachments", "expected array"]),
+                suggestion: "",
+            })
+        }
+        for i in 0..atts_v.len() {
+            if atts_v.at_view(i) is .Some(av) {
+                let parsed_att = match parse_attachment_value(av, "attachments[$i]", lang) {
+                    .Ok(a) => a,
+                    .Err(d) => return .Err(d),
+                }
+                attachments.push(move parsed_att)
+            }
+        }
+    }
+
+    let proj_extras = collect_unknown_fields(root, ["schemaVersion", "font", "rules", "attachments"])
     .Ok(Project {
         schema_version: 1,
         font: FontConfig { family, base, extra_json: move font_extras },
         rules: move rules,
+        attachments: move attachments,
         extra_json: move proj_extras,
     })
 }
@@ -509,6 +609,25 @@ pub fn write_rule_json(mut w: std.json.Writer, r: view Rule) {
     }
 }
 
+pub fn write_attachment_json(mut w: std.json.Writer, a: view ProjectAttachment) {
+    w.object { mut w =>
+        w.field_str("id", a.id)
+        w.field_str("path", a.path)
+        w.field_str("name", a.name)
+        if !a.rule_ids.is_empty() {
+            w.key("ruleIds")
+            w.array { mut w =>
+                for rid in a.rule_ids {
+                    w.str(rid)
+                }
+            }
+        }
+        for ex in a.extra_json {
+            let _ = try w.field_raw(ex.0, ex.1)
+        }
+    }
+}
+
 pub fn encode_project_compact(proj: view Project) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -525,6 +644,14 @@ pub fn encode_project_compact(proj: view Project) -> str {
         w.array { mut w =>
             for r in proj.rules {
                 write_rule_json(mut w, r)
+            }
+        }
+        if !proj.attachments.is_empty() {
+            w.key("attachments")
+            w.array { mut w =>
+                for a in proj.attachments {
+                    write_attachment_json(mut w, a)
+                }
             }
         }
         for ex in proj.extra_json {
@@ -588,6 +715,9 @@ pub fn compute_project_revision(project_dir: str, proj: view Project) -> str nee
         if r.output is .Image { path, .. } {
             hash_asset_into(mut h, "rule:${r.id}", path, project_dir)
         }
+    }
+    for att in proj.attachments {
+        hash_asset_into(mut h, "attachment:${att.id}", att.path, project_dir)
     }
 
     let digest = h.finish()

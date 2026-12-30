@@ -136,7 +136,48 @@ try {
     $null = Invoke-Native -Exe $BglyphExe -ArgList @("apply", $ProjJson, "--proposal", $PropJson, "--json")
     $null = Invoke-Native -Exe $BglyphExe -ArgList @("apply", $ProjJson, "--proposal", $PropJson, "--json") -ExpectedExitCode 4
 
-    # Bilingual build determinism: --lang en and --lang ja must emit byte-identical TTF & WOFF2
+    # Attachment proposal + in-place asset conflict (exit 4) + project attachment apply
+    $AttDir = Join-Path $ProjDir "assets\attachments"
+    New-Item -ItemType Directory -Force -Path $AttDir | Out-Null
+    $CallWavPath   = Join-Path $AttDir "call.wav"
+    $ReportPdfPath = Join-Path $AttDir "report.pdf"
+    $NotesBinPath  = Join-Path $AttDir "notes.bin"
+    $RevisedWavPath = Join-Path $WorkTmp "revised.wav"
+
+    [byte[]]$WavHeader = [System.Text.Encoding]::ASCII.GetBytes("RIFF") + [BitConverter]::GetBytes([uint32]44) + [System.Text.Encoding]::ASCII.GetBytes("WAVEfmt ") + [BitConverter]::GetBytes([uint32]16) + [BitConverter]::GetBytes([uint16]1) + [BitConverter]::GetBytes([uint16]1) + [BitConverter]::GetBytes([uint32]8000) + [BitConverter]::GetBytes([uint32]16000) + [BitConverter]::GetBytes([uint16]2) + [BitConverter]::GetBytes([uint16]16) + [System.Text.Encoding]::ASCII.GetBytes("data") + [BitConverter]::GetBytes([uint32]8) + [byte[]]@(0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08)
+    [System.IO.File]::WriteAllBytes($CallWavPath, $WavHeader)
+    [byte[]]$RevWav = [System.Text.Encoding]::ASCII.GetBytes("RIFF") + [BitConverter]::GetBytes([uint32]40) + [System.Text.Encoding]::ASCII.GetBytes("WAVEfmt ") + [BitConverter]::GetBytes([uint32]16) + [BitConverter]::GetBytes([uint16]1) + [BitConverter]::GetBytes([uint16]1) + [BitConverter]::GetBytes([uint32]8000) + [BitConverter]::GetBytes([uint32]16000) + [BitConverter]::GetBytes([uint16]2) + [BitConverter]::GetBytes([uint16]16) + [System.Text.Encoding]::ASCII.GetBytes("data") + [BitConverter]::GetBytes([uint32]4) + [byte[]]@(0x42,0x43,0x44,0x45)
+    [System.IO.File]::WriteAllBytes($RevisedWavPath, $RevWav)
+    [System.IO.File]::WriteAllBytes($ReportPdfPath, [System.Text.Encoding]::UTF8.GetBytes("%PDF-1.4`n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj`ntrailer << /Root 1 0 R >>`n%%EOF`n"))
+    [byte[]]$All256 = 0..255 | ForEach-Object { [byte]$_ }
+    [System.IO.File]::WriteAllBytes($NotesBinPath, $All256)
+
+    $PreAttIns = (Invoke-Native -Exe $BglyphExe -ArgList @("inspect", $ProjJson, "--json")).StdOut | ConvertFrom-Json
+    $AttChangesPath = Join-Path $ProjDir "att_changes.json"
+    $AttPropPath    = Join-Path $ProjDir "ci_att.proposal.json"
+    $AttChangesObj = @{
+        schemaVersion = 1
+        baseRevision  = $PreAttIns.revision
+        operations    = @(
+            @{ op = "add_attachment"; attachment = @{ id = "call"; path = "assets/attachments/call.wav"; name = "通報 記録.wav"; ruleIds = @("door") } },
+            @{ op = "add_attachment"; attachment = @{ id = "report"; path = "assets/attachments/report.pdf"; name = "report.pdf"; ruleIds = @("door") } },
+            @{ op = "add_attachment"; attachment = @{ id = "notes"; path = "assets/attachments/notes.bin"; name = "notes.bin" } }
+        )
+    }
+    Set-Content -LiteralPath $AttChangesPath -Value ($AttChangesObj | ConvertTo-Json -Depth 8) -Encoding utf8NoBOM
+
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("propose", $ProjJson, "--changes", $AttChangesPath, "--out", $AttPropPath, "--json")
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("diff", $ProjJson, "--proposal", $AttPropPath, "--json")
+
+    # Modify newly proposed notes.bin in-place -> apply must reject with exit 4 (ATTACHMENT_ASSET_CONFLICT)
+    [System.IO.File]::WriteAllBytes($NotesBinPath, ($All256 + [byte[]]@(0xAA, 0xBB)))
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("apply", $ProjJson, "--proposal", $AttPropPath, "--json") -ExpectedExitCode 4
+    [System.IO.File]::WriteAllBytes($NotesBinPath, $All256)
+
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("apply", $ProjJson, "--proposal", $AttPropPath, "--dry-run", "--json")
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("apply", $ProjJson, "--proposal", $AttPropPath, "--json")
+
+    # Bilingual build determinism: --lang en and --lang ja must emit byte-identical TTF & WOFF2 (including BGAT v1!)
     $DistEn = Join-Path $WorkTmp "dist_en"
     $DistJa = Join-Path $WorkTmp "dist_ja"
     $null = Invoke-Native -Exe $BglyphExe -ArgList @("--lang", "en", "build", $ProjJson, "--format", "ttf,woff2", "--out", $DistEn, "--json")
@@ -165,6 +206,63 @@ try {
     if (-not $Ver.ok) { throw "verify ok != true" }
     if (-not $Ver.data.licensePreserved) { throw "licensePreserved != true" }
     if (-not $Ver.data.ttfWoff2ShapingEqual) { throw "ttfWoff2ShapingEqual != true" }
+    if (-not $Ver.data.attachmentsVerified -or $Ver.data.attachmentCount -ne 3) {
+        throw "Expected attachmentsVerified=true and attachmentCount=3, got $($Ver.data | ConvertTo-Json -Compress)"
+    }
+    foreach ($Forbidden in @("call.wav", "通報 記録.wav", "report.pdf", "notes.bin", "project.json")) {
+        if (Test-Path -LiteralPath (Join-Path $DistJa $Forbidden)) {
+            throw "Export dist directory leaked raw file: $Forbidden"
+        }
+    }
+
+    # Isolated font-only recipient extraction + standalone TTF/WOFF2 edit lifecycle on Windows
+    $ShaCallOrig  = (Get-FileHash -Algorithm SHA256 -LiteralPath $CallWavPath).Hash.ToLowerInvariant()
+    $ShaPdfOrig   = (Get-FileHash -Algorithm SHA256 -LiteralPath $ReportPdfPath).Hash.ToLowerInvariant()
+    $ShaNotesOrig = (Get-FileHash -Algorithm SHA256 -LiteralPath $NotesBinPath).Hash.ToLowerInvariant()
+
+    foreach ($Ext in @("ttf", "woff2")) {
+        $RecDir = Join-Path $WorkTmp "recipient_only_$Ext"
+        New-Item -ItemType Directory -Force -Path $RecDir | Out-Null
+        $LoneFont = Join-Path $RecDir "lone.$Ext"
+        Copy-Item -LiteralPath (Join-Path $DistJa "ArchiveSeven.$Ext") -Destination $LoneFont
+
+        $LstObj = (Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "list", $LoneFont, "--json")).StdOut | ConvertFrom-Json
+        if (-not $LstObj.ok -or $LstObj.data.attachmentCount -ne 3 -or $LstObj.data.verified) {
+            throw "attachments list failed for $Ext"
+        }
+        $VerAtt = (Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "verify", $LoneFont, "--json")).StdOut | ConvertFrom-Json
+        if (-not $VerAtt.ok -or $VerAtt.data.attachmentCount -ne 3 -or -not $VerAtt.data.verified) {
+            throw "attachments verify failed for $Ext"
+        }
+
+        $SelOut = Join-Path $RecDir "sel"
+        $AllOut = Join-Path $RecDir "all"
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "extract", $LoneFont, "--id", "call", "--out-dir", $SelOut, "--json")
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $SelOut "通報 記録.wav")).Hash.ToLowerInvariant() -ne $ShaCallOrig) {
+            throw "Selective extracted call SHA-256 mismatch for $Ext"
+        }
+        if (Test-Path -LiteralPath (Join-Path $SelOut "report.pdf")) {
+            throw "Unselected report.pdf should not exist in selective extraction for $Ext"
+        }
+
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "extract", $LoneFont, "--all", "--out-dir", $AllOut, "--json")
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AllOut "通報 記録.wav")).Hash.ToLowerInvariant() -ne $ShaCallOrig) { throw "All-extract call SHA-256 mismatch ($Ext)" }
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AllOut "report.pdf")).Hash.ToLowerInvariant() -ne $ShaPdfOrig) { throw "All-extract report SHA-256 mismatch ($Ext)" }
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AllOut "notes.bin")).Hash.ToLowerInvariant() -ne $ShaNotesOrig) { throw "All-extract notes SHA-256 mismatch ($Ext)" }
+
+        $RevFont   = Join-Path $RecDir "revised.$Ext"
+        $Rem1Font  = Join-Path $RecDir "rem1.$Ext"
+        $Rem2Font  = Join-Path $RecDir "rem2.$Ext"
+        $StripFont = Join-Path $RecDir "stripped.$Ext"
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "replace", $LoneFont, "--id", "call", "--file", $RevisedWavPath, "--out", $RevFont, "--json")
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "remove", $RevFont, "--id", "report", "--out", $Rem1Font, "--json")
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "remove", $Rem1Font, "--id", "notes", "--out", $Rem2Font, "--json")
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "remove", $Rem2Font, "--id", "call", "--out", $StripFont, "--json")
+        $StripVer = (Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "verify", $StripFont, "--json")).StdOut | ConvertFrom-Json
+        if (-not $StripVer.ok -or $StripVer.data.attachmentCount -ne 0 -or $StripVer.data.hasBgatTable) {
+            throw "Expected BGAT table omission after removing last attachment ($Ext)"
+        }
+    }
     if ($Ver.data.rulesVerifiedCount -lt 5) { throw "Vacuous rulesVerifiedCount: $($Ver.data.rulesVerifiedCount)" }
     if (-not $Ver.data.harfbuzzChecked -or $Ver.data.harfbuzzCheckedCount -lt 5) {
         throw "Expected non-vacuous HarfBuzz verification on Windows, got checked=$($Ver.data.harfbuzzChecked) count=$($Ver.data.harfbuzzCheckedCount)"
@@ -275,6 +373,7 @@ try {
 | Blood Toolchain | ``$BloodVer`` |
 | Static Check / Lint / Unit & Fuzz Tests | Pass (``blood check``, ``blood lint``, ``blood test``) |
 | CLI E2E + Proposal Conflict + Bilingual Parity | Pass (including spaces & Japanese path ``検証 空白 Windows\archive``) |
+| BGAT v1 Embedded Attachments (TTF & WOFF2) | Pass (collab propose/conflict/apply, font-only list/verify/extract, Japanese+space names, last-remove BGAT omission) |
 | GUI State / Async Coalescing / Zero-WOFF2 Counter Tests | Pass (``0`` TTF rebuilds on preview-only edits, ``0`` WOFF2 in live preview) |
 | Font Shaping & Raster Backend | ``$RenderBackend`` (in-process native preview: ``$InProcPreview``, external ``hb-shape.exe`` + pure-Blood ``glyf`` rasterizer, rules verified: ``$RulesVerified``, ``hb-shape`` count: ``$HbCheckedCount``) |
 | Native Window First-Frame Smoke | $GuiSmokeStatus |

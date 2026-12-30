@@ -9,9 +9,13 @@ pub enum Woff2Error {
     InvalidUIntBase128
     InvalidTableDirectory
     InvalidTransformVersion { tag: [u8; 4], version: u8 }
+    LimitExceeded { actual: u64, limit: u64 }
     DecompressFailed
     CompressFailed
 }
+
+pub const DEFAULT_MAX_WOFF2_TABLES: u64 = 256
+pub const DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES: u64 = 268_435_456
 
 // Official W3C WOFF 2.0 Section 4.1 Known Table Tags (indices 0..62).
 const KNOWN_TAGS: [[u8; 4]; 63] = [
@@ -214,6 +218,16 @@ priv struct DirItem {
 
 /// Validates a WOFF 2.0 container and reconstructs a canonical TrueType `sfnt` binary.
 pub fn decode_woff2_to_ttf(woff2: [u8]) -> Vec<u8> fails { Woff2Error } {
+    decode_woff2_to_ttf_with_limits(woff2, DEFAULT_MAX_WOFF2_TABLES, DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES)?
+}
+
+/// Validates a WOFF 2.0 container enforcing explicit table-count and decompressed-byte ceilings
+/// BEFORE allocating or decompressing the Brotli stream, preventing zip-bomb / integer-overflow hazards.
+pub fn decode_woff2_to_ttf_with_limits(
+    woff2: [u8],
+    max_tables: u64,
+    max_decompressed_bytes: u64,
+) -> Vec<u8> fails { Woff2Error } {
     if woff2.len() < 48 {
         fail Woff2Error.TruncatedData
     }
@@ -235,6 +249,9 @@ pub fn decode_woff2_to_ttf(woff2: [u8]) -> Vec<u8> fails { Woff2Error } {
     let comp_size = read_u32_be(woff2, 20)?.to_u64()
     if num_tables == 0 {
         fail Woff2Error.InvalidTableDirectory
+    }
+    if num_tables > max_tables {
+        fail Woff2Error.LimitExceeded { actual: num_tables, limit: max_tables }
     }
 
     let cursor: u64 = 48
@@ -293,7 +310,16 @@ pub fn decode_woff2_to_ttf(woff2: [u8]) -> Vec<u8> fails { Woff2Error } {
             }
         }
 
-        expected_uncompressed += stream_len.to_u64()
+        let slen64 = stream_len.to_u64()
+        if slen64 > max_decompressed_bytes || expected_uncompressed > max_decompressed_bytes - slen64 {
+            let actual_sum = if expected_uncompressed > std.u64.MAX - slen64 {
+                std.u64.MAX
+            } else {
+                expected_uncompressed + slen64
+            }
+            fail Woff2Error.LimitExceeded { actual: actual_sum, limit: max_decompressed_bytes }
+        }
+        expected_uncompressed += slen64
         items.push(DirItem { tag, xform, orig_len, stream_len })
     }
 

@@ -18,6 +18,8 @@ pub shareable extern service PlatformSys {
         exts_csv: [u8],
         mut out_buf: [u8],
     ) -> i32 = "bglyph_dialog_save_path"
+    fn copy_clipboard_utf8(text: [u8]) -> i32 = "bglyph_copy_clipboard_utf8"
+    fn path_is_symlink_or_reparse(path: [u8]) -> i32 = "bglyph_path_is_symlink_or_reparse"
     fn post_ui_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
     fn ct_shape(
         font: [u8],
@@ -265,4 +267,13 @@ pub fn pick_save_path(
     if n <= 0 { return .None }
     let used = n.to_u64()
     (try std.text.from_utf8_slice(buf.view_of()[0..used])).ok()
+}
+
+pub fn copy_clipboard_text(text: str) -> bool needs { PlatformSys } {
+    PlatformSys.copy_clipboard_utf8(std.bytes.of_str(text)) == 1
+}
+
+pub fn is_symlink_or_reparse(path: str) -> bool needs { PlatformSys } {
+    if path.is_empty() { return false }
+    PlatformSys.path_is_symlink_or_reparse(std.bytes.of_str(path)) != 0
 }

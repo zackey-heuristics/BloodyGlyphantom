@@ -23,6 +23,8 @@ Package {
             "bglyph_detect_os_locale"
             "bglyph_dialog_open_path"
             "bglyph_dialog_save_path"
+            "bglyph_copy_clipboard_utf8"
+            "bglyph_path_is_symlink_or_reparse"
             "blood_ui_post_event"
         ]
         common: Link {

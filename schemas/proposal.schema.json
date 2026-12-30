@@ -26,8 +26,20 @@
         "type": "object",
         "required": ["op", "ruleId"],
         "properties": {
-          "op": { "enum": ["add", "update", "remove"] },
+          "op": {
+            "enum": [
+              "add",
+              "update",
+              "remove",
+              "add_attachment",
+              "update_attachment",
+              "remove_attachment"
+            ]
+          },
+          "targetKind": { "enum": ["rule", "attachment"] },
           "ruleId": { "type": "string", "minLength": 1 },
+          "attachmentId": { "type": "string", "minLength": 1 },
+          "expectedSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "before": { "type": ["object", "null"] },
           "after": { "type": ["object", "null"] }
         }

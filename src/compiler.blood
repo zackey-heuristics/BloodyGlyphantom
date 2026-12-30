@@ -16,15 +16,6 @@ pub struct CompiledTtf {
     pub active_rule_count: u64
 }
 
-pub struct CompiledFonts {
-    pub ttf_bytes: Vec<u8>
-    pub woff2_bytes: Vec<u8>
-    pub base_metadata: bglyph.ttf_core.FontLicenseMetadata
-    pub diagnostics: Vec<bglyph.model.Diagnostic>
-    pub appended_glyph_count: u64
-    pub active_rule_count: u64
-}
-
 pub struct LightBaseSummary {
     pub base_rel_path: str
     pub metadata: bglyph.ttf_core.FontLicenseMetadata
@@ -33,6 +24,21 @@ pub struct LightBaseSummary {
     pub ascent: i16
     pub descent: i16
     pub cmap: Map<u32, u16>
+    pub base_bgat_diag: Option<bglyph.model.Diagnostic>
+}
+
+pub struct ExportDistributionOutcome {
+    pub ttf_path: Option<str>
+    pub woff2_path: Option<str>
+    pub ttf_bytes_len: u64
+    pub woff2_bytes_len: u64
+    pub attachment_count: u64
+    pub attachment_total_bytes: u64
+    pub active_rule_count: u64
+    pub appended_glyph_count: u64
+    pub base_metadata: bglyph.ttf_core.FontLicenseMetadata
+    pub artifacts: Vec<str>
+    pub diagnostics: Vec<bglyph.model.Diagnostic>
 }
 
 priv struct CachedBaseFontEntry {
@@ -84,7 +90,50 @@ pub fn cached_light_base_summary(cache: view CompileCache) -> Option<LightBaseSu
     }
 }
 
-pub fn extract_light_base_summary(base_rel_path: str, parsed: view bglyph.ttf_core.ParsedBaseFont) -> LightBaseSummary {
+pub fn inspect_base_font_preexisting_bgat(
+    base_rel_path: str,
+    base_bytes: [u8],
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Option<bglyph.model.Diagnostic> {
+    match bglyph.attachments.list_font_attachments_bytes(base_bytes, base_rel_path.clone(), limits, lang) {
+        .Ok(rep) => {
+            if rep.has_bgat_table {
+                .Some(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "BASE_FONT_HAS_ATTACHMENTS",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_has_attachments", [
+                        base_rel_path.clone(),
+                        "${rep.entries.len()} item(s), ${rep.total_bytes} bytes",
+                    ]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_has_attachments.fix"),
+                })
+            } else {
+                .None
+            }
+        },
+        .Err(d) => .Some(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: d.code,
+            rule_id: d.rule_id,
+            field: "font.base",
+            message: d.message,
+            suggestion: if d.suggestion.is_empty() {
+                bglyph.i18n.tr(lang, "diag.base_has_attachments.fix")
+            } else {
+                d.suggestion
+            },
+        }),
+    }
+}
+
+pub fn extract_light_base_summary_with_bgat(
+    base_rel_path: str,
+    parsed: view bglyph.ttf_core.ParsedBaseFont,
+    base_bgat_diag: Option<bglyph.model.Diagnostic>,
+) -> LightBaseSummary {
     LightBaseSummary {
         base_rel_path: base_rel_path.clone(),
         metadata: parsed.metadata.clone(),
@@ -93,7 +142,12 @@ pub fn extract_light_base_summary(base_rel_path: str, parsed: view bglyph.ttf_co
         ascent: parsed.ascent,
         descent: parsed.descent,
         cmap: parsed.cmap.clone(),
+        base_bgat_diag: base_bgat_diag.clone(),
     }
+}
+
+pub fn extract_light_base_summary(base_rel_path: str, parsed: view bglyph.ttf_core.ParsedBaseFont) -> LightBaseSummary {
+    extract_light_base_summary_with_bgat(base_rel_path, parsed, .None)
 }
 
 pub fn load_light_base_summary(
@@ -103,7 +157,9 @@ pub fn load_light_base_summary(
 ) -> (Option<LightBaseSummary>, Option<Vec<u8>>, Vec<bglyph.model.Diagnostic>) needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
     if load_and_diagnose_base_font_with_bytes(project_dir, proj, lang, mut diags) is .Some(pair) {
-        let summary = extract_light_base_summary(proj.font.base, pair.0)
+        let def_limits = bglyph.attachments.AttachmentLimits.defaults()
+        let bgat_d = inspect_base_font_preexisting_bgat(proj.font.base, pair.1, def_limits, lang)
+        let summary = extract_light_base_summary_with_bgat(proj.font.base, pair.0, bgat_d)
         (.Some(summary), .Some(pair.1), move diags)
     } else {
         (.None, .None, move diags)
@@ -453,6 +509,11 @@ priv fn load_and_diagnose_base_font_with_bytes(
             message: bglyph.i18n.fmt(lang, "diag.same_family_as_base", [proj.font.family.clone()]),
             suggestion: bglyph.i18n.tr(lang, "diag.same_family_as_base.fix"),
         })
+    }
+
+    let def_limits = bglyph.attachments.AttachmentLimits.defaults()
+    if inspect_base_font_preexisting_bgat(proj.font.base, bytes, def_limits, lang) is .Some(bgat_err) {
+        diags.push(bgat_err)
     }
 
     .Some((move parsed, move bytes))
@@ -1061,6 +1122,9 @@ pub fn validate_project_light(
                 suggestion: bglyph.i18n.tr(lang, "diag.same_family_as_base.fix"),
             })
         }
+        if bs.base_bgat_diag is .Some(bd) {
+            diags.push(bd.clone())
+        }
     }
 
     let seen_ids: Set<str> = Set.new()
@@ -1317,16 +1381,227 @@ pub fn validate_project_light(
     }
 
     analyze_overlapping_triggers(active_triggers, lang, mut diags)
+    validate_project_attachments_light(proj, bglyph.attachments.DEFAULT_MAX_ATTACHMENTS, lang, mut diags)
     diags
 }
 
-pub fn validate_project(
+/// Zero-I/O structural validation of `proj.attachments` (IDs, stored filenames, NFC/case collisions,
+/// project-relative paths, and `ruleIds` links to existing enabled or disabled rules).
+pub fn validate_project_attachments_light(
+    proj: view bglyph.model.Project,
+    max_attachments: u64,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if proj.attachments.is_empty() {
+        return
+    }
+    if proj.attachments.len() > max_attachments {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_LIMIT_EXCEEDED",
+            rule_id: "",
+            field: "attachments",
+            message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["attachment count", "${proj.attachments.len()}", "$max_attachments"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        })
+    }
+
+    let known_rules: Set<str> = Set.new()
+    for r in proj.rules {
+        if !r.id.trim().is_empty() {
+            let _ = known_rules.insert(r.id.clone())
+        }
+    }
+
+    let seen_att_ids: Set<str> = Set.new()
+    let seen_names: Map<str, (str, str)> = Map.new()
+
+    for i in 0..proj.attachments.len() {
+        let .Some(att) = proj.attachments.get_view(i) else { continue }
+        let fbase = "attachments[$i]"
+
+        if bglyph.attachments.validate_attachment_id(att.id.clone(), "$fbase.id", lang) is .Err(d) {
+            diags.push(d)
+        } else if !seen_att_ids.insert(att.id.clone()) {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "DUPLICATE_ATTACHMENT_ID",
+                rule_id: att.id.clone(),
+                field: "$fbase.id",
+                message: bglyph.i18n.fmt(lang, "diag.att_dup_id", [att.id.clone()]),
+                suggestion: "",
+            })
+        }
+
+        if bglyph.attachments.validate_stored_filename(att.name.clone(), att.id.clone(), "$fbase.name", lang) is .Err(d) {
+            diags.push(d)
+        } else {
+            let nkey = bglyph.attachments.canonical_filename_collision_key(att.name)
+            if seen_names.get_view(nkey.clone()) is .Some(prev) {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "DUPLICATE_ATTACHMENT_NAME",
+                    rule_id: att.id.clone(),
+                    field: "$fbase.name",
+                    message: bglyph.i18n.fmt(lang, "diag.att_dup_name", [att.name.clone(), prev.1.clone(), prev.0.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.att_invalid_name.fix"),
+                })
+            } else {
+                seen_names.insert(nkey, (att.id.clone(), att.name.clone()))
+            }
+        }
+
+        if !bglyph.model.is_safe_relative_path(att.path) {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "UNSAFE_ASSET_PATH",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [att.path.clone()]),
+                suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+            })
+        }
+
+        for ri in 0..att.rule_ids.len() {
+            let rid = att.rule_ids[ri].clone()
+            if !known_rules.contains(rid.clone()) {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_LINKED_RULE_ID",
+                    rule_id: att.id.clone(),
+                    field: "$fbase.ruleIds[$ri]",
+                    message: bglyph.i18n.fmt(lang, "diag.att_unknown_rule_ref", [att.id.clone(), rid.clone()]),
+                    suggestion: bglyph.i18n.fmt(lang, "diag.att_unknown_rule_ref.fix", [rid]),
+                })
+            }
+        }
+    }
+}
+
+/// Validates and reads a consistent in-memory byte snapshot of every `proj.attachments` asset.
+pub fn load_and_validate_project_attachments(
     project_dir: str,
     proj: view bglyph.model.Project,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Vec<bglyph.attachments.AttachmentInput> needs { std.sys.Fs } {
+    if proj.attachments.is_empty() {
+        return []
+    }
+    let pre_err_cnt = diags.len()
+    validate_project_attachments_light(proj, limits.max_attachments, lang, mut diags)
+
+    let out: Vec<bglyph.attachments.AttachmentInput> = Vec.with_capacity(proj.attachments.len())
+    let total_bytes: u64 = 0
+
+    for i in 0..proj.attachments.len() {
+        let .Some(att) = proj.attachments.get_view(i) else { continue }
+        let fbase = "attachments[$i]"
+        if !bglyph.model.is_safe_relative_path(att.path) {
+            continue
+        }
+        let full = bglyph.model.resolve_asset_path(project_dir, att.path)
+        let .Some(st) = (try std.sys.Fs.stat_os(std.path.OsPath.from_str(full.clone()))).ok() else {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "ATTACHMENT_FILE_NOT_FOUND",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "diag.att_missing_file", [att.path.clone(), att.id.clone()]),
+                suggestion: "",
+            })
+            continue
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "SYMLINK_TRAVERSAL_REFUSED",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "diag.att_symlink_refused", [att.path.clone()]),
+                suggestion: "",
+            })
+            continue
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "INVALID_ATTACHMENT_FILE",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [att.path.clone(), "attachment path must be a regular file"]),
+                suggestion: "",
+            })
+            continue
+        }
+        if st.len > limits.max_single_bytes {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "ATTACHMENT_LIMIT_EXCEEDED",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes (${att.id})", "${st.len}", "${limits.max_single_bytes}"]),
+                suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            })
+            continue
+        }
+        let .Some(bytes) = (try std.sys.Fs.read(full)).ok() else {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "ATTACHMENT_READ_ERROR",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [att.path.clone(), "read failed"]),
+                suggestion: "",
+            })
+            continue
+        }
+        let len = bytes.len()
+        if len > limits.max_single_bytes {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "ATTACHMENT_LIMIT_EXCEEDED",
+                rule_id: att.id.clone(),
+                field: "$fbase.path",
+                message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes (${att.id})", "$len", "${limits.max_single_bytes}"]),
+                suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            })
+            continue
+        }
+        if len > limits.max_total_bytes || total_bytes > limits.max_total_bytes - len {
+            let actual_tot = if total_bytes > std.u64.MAX - len { std.u64.MAX } else { total_bytes + len }
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "ATTACHMENT_LIMIT_EXCEEDED",
+                rule_id: att.id.clone(),
+                field: "attachments",
+                message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total attachment bytes", "$actual_tot", "${limits.max_total_bytes}"]),
+                suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+            })
+            continue
+        }
+        total_bytes += len
+        out.push(bglyph.attachments.AttachmentInput {
+            id: att.id.clone(),
+            name: att.name.clone(),
+            data: move bytes,
+        })
+    }
+
+    let _ = pre_err_cnt
+    out
+}
+
+pub fn validate_project_with_limits(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    limits: view bglyph.attachments.AttachmentLimits,
     lang: bglyph.i18n.Lang,
 ) -> ValidationReport needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
-    let base_opt = load_and_diagnose_base_font(project_dir, proj, lang, mut diags)
+    let base_opt = load_and_diagnose_base_font(project_dir.clone(), proj, lang, mut diags)
     let meta_opt: Option<bglyph.ttf_core.FontLicenseMetadata> = if base_opt is .Some(b) {
         .Some(b.metadata.clone())
     } else {
@@ -1337,11 +1612,21 @@ pub fn validate_project(
     } else {
         .None
     }
-    let _ = validate_and_plan_rules(project_dir, proj, base_view, lang, mut diags)
+    let _ = validate_and_plan_rules(project_dir.clone(), proj, base_view, lang, mut diags)
+    let _ = load_and_validate_project_attachments(project_dir, proj, limits, lang, mut diags)
     ValidationReport {
         diagnostics: move diags,
         base_metadata: move meta_opt,
     }
+}
+
+pub fn validate_project(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+) -> ValidationReport needs { std.sys.Fs } {
+    let def_limits = bglyph.attachments.AttachmentLimits.defaults()
+    validate_project_with_limits(project_dir, proj, def_limits, lang)
 }
 
 /// Verifies that inside a compiled Type 4 `LigatureSubstFormat1` lookup blob, every `LigatureSet`
@@ -1626,7 +1911,9 @@ priv fn compile_project_ttf_cached_inner(
             if bglyph.model.has_errors(diags) {
                 return .Err(diags)
             }
-            let light_summary = extract_light_base_summary(proj.font.base, parsed)
+            let def_limits = bglyph.attachments.AttachmentLimits.defaults()
+            let bgat_d = inspect_base_font_preexisting_bgat(proj.font.base, base_raw, def_limits, lang)
+            let light_summary = extract_light_base_summary_with_bgat(proj.font.base, parsed, bgat_d)
             cache.base_entry = .Some(CachedBaseFontEntry {
                 full_path: base_full,
                 digest_hex: base_hash,
@@ -1886,39 +2173,217 @@ priv fn compile_project_ttf_cached_inner(
     })
 }
 
-/// Compiles `proj` into both desktop `.ttf` and web `.woff2` font binaries via the single shared core.
-pub fn compile_project_fonts(
+priv fn finalize_and_write_distribution(
     project_dir: str,
     proj: view bglyph.model.Project,
+    move compiled_ttf: CompiledTtf,
+    att_inputs: [bglyph.attachments.AttachmentInput],
+    out_dir: str,
+    want_ttf: bool,
+    want_woff2: bool,
+    limits: view bglyph.attachments.AttachmentLimits,
     lang: bglyph.i18n.Lang,
-) -> Result<CompiledFonts, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
-    let ttf_res = match compile_project_ttf(project_dir, proj, lang) {
-        .Ok(t) => t,
-        .Err(diags) => return .Err(diags),
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let diags = compiled_ttf.diagnostics
+    let att_total_bytes: u64 = 0
+    for a in att_inputs {
+        att_total_bytes += a.data.len()
     }
-    let diags = ttf_res.diagnostics
-    let woff2_bytes = bglyph.woff2.encode_woff2(ttf_res.ttf_bytes) catch {
-        err => {
+
+    // 1. Embed BGAT attachments into the compiled TTF once
+    let final_ttf: Vec<u8> = if att_inputs.is_empty() {
+        compiled_ttf.ttf_bytes
+    } else {
+        match bglyph.attachments.embed_attachments_into_ttf_bytes(compiled_ttf.ttf_bytes, att_inputs, limits, lang) {
+            .Ok(pair) => {
+                for d in move pair.1 { diags.push(move d) }
+                pair.0
+            },
+            .Err(errs) => {
+                for d in move errs { diags.push(move d) }
+                return .Err(diags)
+            },
+        }
+    }
+
+    // 2. Encode WOFF2 directly from that attachment-bearing TTF (never embedding twice!)
+    let woff2_bytes: Vec<u8> = if want_woff2 {
+        match try bglyph.woff2.encode_woff2(final_ttf) {
+            .Ok(w2) => w2,
+            .Err(err) => {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "WOFF2_ENCODE_ERROR",
+                    rule_id: "",
+                    field: "woff2",
+                    message: "Failed to encode WOFF2 container: $err",
+                    suggestion: "",
+                })
+                return .Err(diags)
+            },
+        }
+    } else {
+        []
+    }
+
+    // 3. Write requested font files & base-font license files (never copying raw attachment source files!)
+    if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "DIST_DIR_FAILED",
+            rule_id: "",
+            field: "--out",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [out_dir.clone(), "mkdir failed"]),
+            suggestion: "",
+        })
+        return .Err(diags)
+    }
+
+    let stem = output_font_stem(proj.font.family)
+    let artifacts: Vec<str> = []
+    let ttf_written_path: Option<str> = .None
+    let woff2_written_path: Option<str> = .None
+
+    if want_ttf {
+        let p = bglyph.model.host_join(out_dir.clone(), "$stem.ttf")
+        if (try std.sys.Fs.write_atomic(p.clone(), final_ttf)).is_err() {
             diags.push(bglyph.model.Diagnostic {
                 severity: .Error,
-                code: "WOFF2_ENCODE_ERROR",
+                code: "FONT_WRITE_FAILED",
                 rule_id: "",
-                field: "font",
-                message: "Failed to encode WOFF2 container: $err",
+                field: p.clone(),
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"]),
                 suggestion: "",
             })
             return .Err(diags)
-        },
+        }
+        ttf_written_path = .Some(p.clone())
+        artifacts.push(p)
     }
 
-    .Ok(CompiledFonts {
-        ttf_bytes: ttf_res.ttf_bytes,
-        woff2_bytes: move woff2_bytes,
-        base_metadata: ttf_res.base_metadata,
+    if want_woff2 {
+        let p = bglyph.model.host_join(out_dir.clone(), "$stem.woff2")
+        if (try std.sys.Fs.write_atomic(p.clone(), woff2_bytes)).is_err() {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "FONT_WRITE_FAILED",
+                rule_id: "",
+                field: p.clone(),
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"]),
+                suggestion: "",
+            })
+            return .Err(diags)
+        }
+        woff2_written_path = .Some(p.clone())
+        artifacts.push(p)
+    }
+
+    let lic_files = collect_distribution_license_files(project_dir, proj, compiled_ttf.base_metadata)
+    for lf in lic_files {
+        let lp = bglyph.model.host_join(out_dir, lf.filename)
+        if (try std.sys.Fs.write_atomic(lp.clone(), lf.contents)).is_ok() {
+            artifacts.push(lp)
+        }
+    }
+
+    // 4. Reload written font files from disk and verify every attachment's ID, stored name, length, & SHA-256!
+    if ttf_written_path is .Some(tp) {
+        if bglyph.attachments.verify_written_font_attachments_on_disk(tp, att_inputs, limits, lang) is .Err(vdiags) {
+            for vd in move vdiags { diags.push(move vd) }
+            return .Err(diags)
+        }
+    }
+    if woff2_written_path is .Some(wp) {
+        if bglyph.attachments.verify_written_font_attachments_on_disk(wp, att_inputs, limits, lang) is .Err(vdiags) {
+            for vd in move vdiags { diags.push(move vd) }
+            return .Err(diags)
+        }
+    }
+
+    .Ok(ExportDistributionOutcome {
+        ttf_path: ttf_written_path,
+        woff2_path: woff2_written_path,
+        ttf_bytes_len: if want_ttf { final_ttf.len() } else { 0u64 },
+        woff2_bytes_len: woff2_bytes.len(),
+        attachment_count: att_inputs.len(),
+        attachment_total_bytes: att_total_bytes,
+        active_rule_count: compiled_ttf.active_rule_count,
+        appended_glyph_count: compiled_ttf.appended_glyph_count,
+        base_metadata: compiled_ttf.base_metadata,
+        artifacts: move artifacts,
         diagnostics: move diags,
-        appended_glyph_count: ttf_res.appended_glyph_count,
-        active_rule_count: ttf_res.active_rule_count,
     })
+}
+
+/// Shared export core used by `bglyph build` (`--format ttf`, `--format woff2`, `--format ttf,woff2`).
+pub fn export_project_distribution(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    out_dir: str,
+    want_ttf: bool,
+    want_woff2: bool,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let att_inputs = load_and_validate_project_attachments(project_dir.clone(), proj, limits, lang, mut diags)
+    if bglyph.model.has_errors(diags) {
+        return .Err(diags)
+    }
+    let compiled_ttf = match compile_project_ttf(project_dir.clone(), proj, lang) {
+        .Ok(c) => c,
+        .Err(cdiags) => {
+            for d in move cdiags { diags.push(move d) }
+            return .Err(diags)
+        },
+    }
+    finalize_and_write_distribution(
+        project_dir,
+        proj,
+        move compiled_ttf,
+        att_inputs,
+        out_dir,
+        want_ttf,
+        want_woff2,
+        limits,
+        lang,
+    )
+}
+
+/// Shared export core variant reusing an interactive worker's `CompileCache` (used by GUI `execute_export_job`).
+pub fn export_project_distribution_cached(
+    mut cache: CompileCache,
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    out_dir: str,
+    want_ttf: bool,
+    want_woff2: bool,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let att_inputs = load_and_validate_project_attachments(project_dir.clone(), proj, limits, lang, mut diags)
+    if bglyph.model.has_errors(diags) {
+        return .Err(diags)
+    }
+    let compiled_ttf = match compile_project_ttf_cached(mut cache, project_dir.clone(), proj, lang) {
+        .Ok(c) => c,
+        .Err(cdiags) => {
+            for d in move cdiags { diags.push(move d) }
+            return .Err(diags)
+        },
+    }
+    finalize_and_write_distribution(
+        project_dir,
+        proj,
+        move compiled_ttf,
+        att_inputs,
+        out_dir,
+        want_ttf,
+        want_woff2,
+        limits,
+        lang,
+    )
 }
 
 /// Produces clean distribution license & attribution files to accompany exported `.ttf`/`.woff2`
@@ -1963,6 +2428,9 @@ pub fn collect_distribution_license_files(
     notice.push("\nModification Summary:\n")
     notice.push("- Derived from the base font above by appending custom OpenType glyphs and GSUB ligature/expansion lookups.\n")
     notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the base font's license terms above (NOT by BloodyGlyphantom's tool MIT License).\n")
+    if !proj.attachments.is_empty() {
+        notice.push("- Embedded File Attachments (BGAT table): This font embeds ${proj.attachments.len()} attached file(s). Each embedded file remains governed by its own respective copyright, license, and usage terms (attached files do NOT automatically inherit BloodyGlyphantom's MIT License or the base font's license).\n")
+    }
 
     out.push(LicenseArtifact {
         filename: "FONT_LICENSE_NOTICE.txt",

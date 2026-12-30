@@ -54,6 +54,48 @@
               "id": { "type": "string", "minLength": 1 }
             },
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["op", "attachment"],
+            "properties": {
+              "op": { "const": "add_attachment" },
+              "attachment": { "$ref": "project.schema.json#/$defs/attachment" },
+              "expectedSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["op", "id", "set"],
+            "properties": {
+              "op": { "const": "update_attachment" },
+              "id": { "type": "string", "minLength": 1 },
+              "set": {
+                "type": "object",
+                "minProperties": 1,
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+                  "ruleIds": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "additionalProperties": true
+              },
+              "expectedSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["op", "id"],
+            "properties": {
+              "op": { "const": "remove_attachment" },
+              "id": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
           }
         ]
       }

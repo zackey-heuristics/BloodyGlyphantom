@@ -8,10 +8,27 @@ pub struct RulePatch {
 }
 
 @derive(Eq, Show)
+pub struct AttachmentPatch {
+    pub path: Option<str>
+    pub name: Option<str>
+    pub rule_ids: Option<Vec<str>>
+}
+
+@derive(Eq, Show)
 pub enum ChangeOp {
     Add { rule: bglyph.model.Rule }
     Update { id: str, patch: RulePatch }
     Remove { id: str }
+    AddAttachment {
+        attachment: bglyph.model.ProjectAttachment,
+        expected_sha256: Option<str>,
+    }
+    UpdateAttachment {
+        id: str,
+        patch: AttachmentPatch,
+        expected_sha256: Option<str>,
+    }
+    RemoveAttachment { id: str }
 }
 
 pub fn ChangeOp.op_name(op: view ChangeOp) -> str {
@@ -19,6 +36,16 @@ pub fn ChangeOp.op_name(op: view ChangeOp) -> str {
         .Add { .. } => "add",
         .Update { .. } => "update",
         .Remove { .. } => "remove",
+        .AddAttachment { .. } => "add_attachment",
+        .UpdateAttachment { .. } => "update_attachment",
+        .RemoveAttachment { .. } => "remove_attachment",
+    }
+}
+
+pub fn ChangeOp.is_attachment_op(op: view ChangeOp) -> bool {
+    match op {
+        .AddAttachment { .. } | .UpdateAttachment { .. } | .RemoveAttachment { .. } => true,
+        _ => false,
     }
 }
 
@@ -27,6 +54,9 @@ pub fn ChangeOp.target_id(op: view ChangeOp) -> str {
         .Add { rule } => rule.id.clone(),
         .Update { id, .. } => id.clone(),
         .Remove { id } => id.clone(),
+        .AddAttachment { attachment, .. } => attachment.id.clone(),
+        .UpdateAttachment { id, .. } => id.clone(),
+        .RemoveAttachment { id } => id.clone(),
     }
 }
 
@@ -40,9 +70,13 @@ pub struct ChangeRequest {
 @derive(Eq, Show)
 pub struct RuleDiffEntry {
     pub op: str
+    pub target_kind: str
     pub rule_id: str
     pub before: Option<bglyph.model.Rule>
     pub after: Option<bglyph.model.Rule>
+    pub att_before: Option<bglyph.model.ProjectAttachment>
+    pub att_after: Option<bglyph.model.ProjectAttachment>
+    pub expected_sha256: Option<str>
 }
 
 @derive(Eq, Show)
@@ -69,6 +103,42 @@ pub struct ApplyOutcome {
     pub new_revision: str
     pub applied_rule_ids: Vec<str>
     pub diagnostics: Vec<bglyph.model.Diagnostic>
+}
+
+priv fn parse_optional_sha256(
+    val: view std.json.Value,
+    target_id: str,
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<Option<str>, bglyph.model.Diagnostic> {
+    let .Some(sv) = val.get_view("expectedSha256") else {
+        return .Ok(.None)
+    }
+    if sv.is_null() {
+        return .Ok(.None)
+    }
+    let .Some(s) = sv.as_str() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SCHEMA",
+            rule_id: target_id.clone(),
+            field: "$field.expectedSha256",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.expectedSha256", "expected 64-char lowercase hex SHA-256 string"]),
+            suggestion: "",
+        })
+    }
+    let lower = std.text.ascii_lower_str(s.trim())
+    if !bglyph.attachments.is_valid_sha256_lower_hex(lower) {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_ATTACHMENT_DIGEST",
+            rule_id: target_id.clone(),
+            field: "$field.expectedSha256",
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.expectedSha256", "expected 64 lowercase hexadecimal characters"]),
+            suggestion: "",
+        })
+    }
+    .Ok(.Some(lower))
 }
 
 priv fn parse_change_op(val: view std.json.Value, idx: u64, lang: bglyph.i18n.Lang) -> Result<ChangeOp, bglyph.model.Diagnostic> {
@@ -240,12 +310,190 @@ priv fn parse_change_op(val: view std.json.Value, idx: u64, lang: bglyph.i18n.La
             }
             .Ok(ChangeOp.Remove { id })
         },
+        "add_attachment" => {
+            let .Some(av) = val.get_view("attachment") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: "",
+                    field: "$field.attachment",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.attachment"]),
+                    suggestion: "",
+                })
+            }
+            let attachment = match bglyph.model.parse_attachment_value(av, "$field.attachment", lang) {
+                .Ok(a) => a,
+                .Err(d) => return .Err(d),
+            }
+            let exp_sha = match parse_optional_sha256(val, attachment.id.clone(), field, lang) {
+                .Ok(opt) => opt,
+                .Err(d) => return .Err(d),
+            }
+            .Ok(ChangeOp.AddAttachment {
+                attachment,
+                expected_sha256: exp_sha,
+            })
+        },
+        "update_attachment" => {
+            let .Some(id_v) = val.get_view("id") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.id"]),
+                    suggestion: "",
+                })
+            }
+            let .Some(id) = id_v.as_str() else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_SCHEMA",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.id", "expected string"]),
+                    suggestion: "",
+                })
+            }
+            let .Some(set_v) = val.get_view("set") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: id,
+                    field: "$field.set",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.set"]),
+                    suggestion: "",
+                })
+            }
+            if !set_v.is_object() {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_SCHEMA",
+                    rule_id: id,
+                    field: "$field.set",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "expected object"]),
+                    suggestion: "",
+                })
+            }
+            let path_opt: Option<str> = if set_v.get_view("path") is .Some(pv) {
+                let .Some(ps) = pv.as_str() else {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "INVALID_SCHEMA",
+                        rule_id: id,
+                        field: "$field.set.path",
+                        message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set.path", "expected string"]),
+                        suggestion: "",
+                    })
+                }
+                .Some(ps)
+            } else {
+                .None
+            }
+            let name_opt: Option<str> = if set_v.get_view("name") is .Some(nv) {
+                let .Some(ns) = nv.as_str() else {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "INVALID_SCHEMA",
+                        rule_id: id,
+                        field: "$field.set.name",
+                        message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set.name", "expected string"]),
+                        suggestion: "",
+                    })
+                }
+                .Some(ns)
+            } else {
+                .None
+            }
+            let rids_opt: Option<Vec<str>> = if set_v.get_view("ruleIds") is .Some(rv) {
+                if !rv.is_array() {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "INVALID_SCHEMA",
+                        rule_id: id,
+                        field: "$field.set.ruleIds",
+                        message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set.ruleIds", "expected array of strings"]),
+                        suggestion: "",
+                    })
+                }
+                let rlist: Vec<str> = []
+                for ri in 0..rv.len() {
+                    let .Some(item_v) = rv.at_view(ri) else { continue }
+                    let .Some(rs) = item_v.as_str() else {
+                        return .Err(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "INVALID_SCHEMA",
+                            rule_id: id,
+                            field: "$field.set.ruleIds[$ri]",
+                            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set.ruleIds[$ri]", "expected string"]),
+                            suggestion: "",
+                        })
+                    }
+                    if !rs.is_empty() {
+                        let dup = false
+                        for ex in rlist {
+                            if ex == rs { dup = true; break }
+                        }
+                        if !dup { rlist.push(rs) }
+                    }
+                }
+                .Some(rlist)
+            } else {
+                .None
+            }
+            if path_opt.is_none() && name_opt.is_none() && rids_opt.is_none() {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "EMPTY_UPDATE_SET",
+                    rule_id: id,
+                    field: "$field.set",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "must specify at least one of path, name, or ruleIds"]),
+                    suggestion: "",
+                })
+            }
+            let exp_sha = match parse_optional_sha256(val, id.clone(), field, lang) {
+                .Ok(opt) => opt,
+                .Err(d) => return .Err(d),
+            }
+            .Ok(ChangeOp.UpdateAttachment {
+                id,
+                patch: AttachmentPatch {
+                    path: path_opt,
+                    name: name_opt,
+                    rule_ids: rids_opt,
+                },
+                expected_sha256: exp_sha,
+            })
+        },
+        "remove_attachment" => {
+            let .Some(id_v) = val.get_view("id") else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "MISSING_FIELD",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.missing_arg", ["$field.id"]),
+                    suggestion: "",
+                })
+            }
+            let .Some(id) = id_v.as_str() else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_SCHEMA",
+                    rule_id: "",
+                    field: "$field.id",
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.id", "expected string"]),
+                    suggestion: "",
+                })
+            }
+            .Ok(ChangeOp.RemoveAttachment { id })
+        },
         _ => .Err(bglyph.model.Diagnostic {
             severity: .Error,
             code: "INVALID_OPERATION",
             rule_id: "",
             field: "$field.op",
-            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.op", "expected add, update, or remove"]),
+            message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.op", "expected add, update, remove, add_attachment, update_attachment, or remove_attachment"]),
             suggestion: "",
         }),
     }
@@ -352,14 +600,268 @@ pub fn parse_change_request(text: str, source_name: str, lang: bglyph.i18n.Lang)
     })
 }
 
-priv fn should_include_id(filter_ids: view Option<Vec<str>>, target_id: str) -> bool {
+priv fn should_include_op(filter_ids: view Option<Vec<str>>, op: view ChangeOp) -> bool {
     let .Some(ids) = filter_ids else { return true }
+    let tid = op.target_id()
+    let is_att = op.is_attachment_op()
+    let prefixed = if is_att { "attachment:$tid" } else { "rule:$tid" }
     for id in ids {
-        if id == target_id {
+        if id == tid || id == prefixed {
             return true
         }
     }
     false
+}
+
+priv fn apply_single_op_step(
+    mut next_rules: Vec<bglyph.model.Rule>,
+    mut next_attachments: Vec<bglyph.model.ProjectAttachment>,
+    mut diffs: Vec<RuleDiffEntry>,
+    op: view ChangeOp,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> {
+    match op {
+        .Add { rule } => {
+            for existing in next_rules {
+                if existing.id == rule.id {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "DUPLICATE_RULE_ID",
+                        rule_id: rule.id.clone(),
+                        field: "operations",
+                        message: bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
+                        suggestion: bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
+                    })
+                }
+            }
+            diffs.push(RuleDiffEntry {
+                op: "add",
+                target_kind: "rule",
+                rule_id: rule.id.clone(),
+                before: .None,
+                after: .Some(rule.clone()),
+                att_before: .None,
+                att_after: .None,
+                expected_sha256: .None,
+            })
+            next_rules.push(rule.clone())
+        },
+        .Update { id, patch } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..next_rules.len() {
+                if next_rules[i].id == id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ix) = found_idx else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_RULE_ID",
+                    rule_id: id.clone(),
+                    field: "operations",
+                    message: bglyph.i18n.fmt(lang, "diag.unknown_rule_id", [id.clone()]),
+                    suggestion: "",
+                })
+            }
+            let old_rule = next_rules[ix].clone()
+            let updated = bglyph.model.Rule {
+                id: old_rule.id.clone(),
+                enabled: patch.enabled ?? old_rule.enabled,
+                input: if patch.input is .Some(inp) { inp.clone() } else { old_rule.input.clone() },
+                output: if patch.output is .Some(outp) { outp.clone() } else { old_rule.output.clone() },
+                extra_json: old_rule.extra_json.clone(),
+            }
+            diffs.push(RuleDiffEntry {
+                op: "update",
+                target_kind: "rule",
+                rule_id: id.clone(),
+                before: .Some(old_rule),
+                after: .Some(updated.clone()),
+                att_before: .None,
+                att_after: .None,
+                expected_sha256: .None,
+            })
+            next_rules[ix] = move updated
+        },
+        .Remove { id } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..next_rules.len() {
+                if next_rules[i].id == id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ix) = found_idx else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_RULE_ID",
+                    rule_id: id.clone(),
+                    field: "operations",
+                    message: bglyph.i18n.fmt(lang, "diag.unknown_rule_id", [id.clone()]),
+                    suggestion: "",
+                })
+            }
+            let old_rule = next_rules[ix].clone()
+            let rebuilt: Vec<bglyph.model.Rule> = Vec.with_capacity(next_rules.len() - 1)
+            for k in 0..next_rules.len() {
+                if k != ix {
+                    rebuilt.push(next_rules[k].clone())
+                }
+            }
+            next_rules = move rebuilt
+            diffs.push(RuleDiffEntry {
+                op: "remove",
+                target_kind: "rule",
+                rule_id: id.clone(),
+                before: .Some(old_rule),
+                after: .None,
+                att_before: .None,
+                att_after: .None,
+                expected_sha256: .None,
+            })
+
+            // Unlink removed rule ID from any attachment's `ruleIds` without deleting the attachment,
+            // and explicitly record the unlinking in `diffs`!
+            for ai in 0..next_attachments.len() {
+                let had_link = false
+                for rid in next_attachments[ai].rule_ids {
+                    if rid == id {
+                        had_link = true
+                        break
+                    }
+                }
+                if had_link {
+                    let old_att = next_attachments[ai].clone()
+                    let filtered_rids: Vec<str> = []
+                    for rid in old_att.rule_ids {
+                        if rid != id {
+                            filtered_rids.push(rid.clone())
+                        }
+                    }
+                    let new_att = bglyph.model.ProjectAttachment {
+                        id: old_att.id.clone(),
+                        path: old_att.path.clone(),
+                        name: old_att.name.clone(),
+                        rule_ids: move filtered_rids,
+                        extra_json: old_att.extra_json.clone(),
+                    }
+                    diffs.push(RuleDiffEntry {
+                        op: "update_attachment",
+                        target_kind: "attachment",
+                        rule_id: old_att.id.clone(),
+                        before: .None,
+                        after: .None,
+                        att_before: .Some(old_att),
+                        att_after: .Some(new_att.clone()),
+                        expected_sha256: .None,
+                    })
+                    next_attachments[ai] = move new_att
+                }
+            }
+        },
+        .AddAttachment { attachment, expected_sha256 } => {
+            for existing in next_attachments {
+                if existing.id == attachment.id {
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "DUPLICATE_ATTACHMENT_ID",
+                        rule_id: attachment.id.clone(),
+                        field: "operations",
+                        message: bglyph.i18n.fmt(lang, "diag.att_dup_id", [attachment.id.clone()]),
+                        suggestion: "",
+                    })
+                }
+            }
+            diffs.push(RuleDiffEntry {
+                op: "add_attachment",
+                target_kind: "attachment",
+                rule_id: attachment.id.clone(),
+                before: .None,
+                after: .None,
+                att_before: .None,
+                att_after: .Some(attachment.clone()),
+                expected_sha256: expected_sha256.clone(),
+            })
+            next_attachments.push(attachment.clone())
+        },
+        .UpdateAttachment { id, patch, expected_sha256 } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..next_attachments.len() {
+                if next_attachments[i].id == id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ix) = found_idx else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_ATTACHMENT_ID",
+                    rule_id: id.clone(),
+                    field: "operations",
+                    message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id.clone()]),
+                    suggestion: "",
+                })
+            }
+            let old_att = next_attachments[ix].clone()
+            let updated = bglyph.model.ProjectAttachment {
+                id: old_att.id.clone(),
+                path: if patch.path is .Some(p) { p.clone() } else { old_att.path.clone() },
+                name: if patch.name is .Some(n) { n.clone() } else { old_att.name.clone() },
+                rule_ids: if patch.rule_ids is .Some(rids) { rids.clone() } else { old_att.rule_ids.clone() },
+                extra_json: old_att.extra_json.clone(),
+            }
+            diffs.push(RuleDiffEntry {
+                op: "update_attachment",
+                target_kind: "attachment",
+                rule_id: id.clone(),
+                before: .None,
+                after: .None,
+                att_before: .Some(old_att),
+                att_after: .Some(updated.clone()),
+                expected_sha256: expected_sha256.clone(),
+            })
+            next_attachments[ix] = move updated
+        },
+        .RemoveAttachment { id } => {
+            let found_idx: Option<u64> = .None
+            for i in 0..next_attachments.len() {
+                if next_attachments[i].id == id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ix) = found_idx else {
+                return .Err(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_ATTACHMENT_ID",
+                    rule_id: id.clone(),
+                    field: "operations",
+                    message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id.clone()]),
+                    suggestion: "",
+                })
+            }
+            let old_att = next_attachments[ix].clone()
+            let rebuilt: Vec<bglyph.model.ProjectAttachment> = Vec.with_capacity(next_attachments.len() - 1)
+            for k in 0..next_attachments.len() {
+                if k != ix {
+                    rebuilt.push(next_attachments[k].clone())
+                }
+            }
+            next_attachments = move rebuilt
+            diffs.push(RuleDiffEntry {
+                op: "remove_attachment",
+                target_kind: "attachment",
+                rule_id: id.clone(),
+                before: .None,
+                after: .None,
+                att_before: .Some(old_att),
+                att_after: .None,
+                expected_sha256: .None,
+            })
+        },
+    }
+    .Ok(())
 }
 
 /// Applies `ops` (optionally filtered to `only_ids`) onto a cloned `Project` without mutating the input.
@@ -370,102 +872,16 @@ pub fn apply_ops_in_memory(
     lang: bglyph.i18n.Lang,
 ) -> Result<(bglyph.model.Project, Vec<RuleDiffEntry>), bglyph.model.Diagnostic> {
     let next_rules = proj.rules.clone()
+    let next_attachments = proj.attachments.clone()
     let diffs: Vec<RuleDiffEntry> = []
 
     for op in ops {
-        let tid = op.target_id()
-        if !should_include_id(only_ids, tid) {
+        if !should_include_op(only_ids, op) {
             continue
         }
-        match op {
-            .Add { rule } => {
-                for existing in next_rules {
-                    if existing.id == rule.id {
-                        return .Err(bglyph.model.Diagnostic {
-                            severity: .Error,
-                            code: "DUPLICATE_RULE_ID",
-                            rule_id: rule.id.clone(),
-                            field: "operations",
-                            message: bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
-                            suggestion: bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
-                        })
-                    }
-                }
-                diffs.push(RuleDiffEntry {
-                    op: "add",
-                    rule_id: rule.id.clone(),
-                    before: .None,
-                    after: .Some(rule.clone()),
-                })
-                next_rules.push(rule.clone())
-            },
-            .Update { id, patch } => {
-                let found_idx: Option<u64> = .None
-                for i in 0..next_rules.len() {
-                    if next_rules[i].id == id {
-                        found_idx = .Some(i)
-                        break
-                    }
-                }
-                let .Some(ix) = found_idx else {
-                    return .Err(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "UNKNOWN_RULE_ID",
-                        rule_id: id.clone(),
-                        field: "operations",
-                        message: bglyph.i18n.fmt(lang, "diag.unknown_rule_id", [id.clone()]),
-                        suggestion: "",
-                    })
-                }
-                let old_rule = next_rules[ix].clone()
-                let updated = bglyph.model.Rule {
-                    id: old_rule.id.clone(),
-                    enabled: patch.enabled ?? old_rule.enabled,
-                    input: if patch.input is .Some(inp) { inp.clone() } else { old_rule.input.clone() },
-                    output: if patch.output is .Some(outp) { outp.clone() } else { old_rule.output.clone() },
-                    extra_json: old_rule.extra_json.clone(),
-                }
-                diffs.push(RuleDiffEntry {
-                    op: "update",
-                    rule_id: id.clone(),
-                    before: .Some(old_rule),
-                    after: .Some(updated.clone()),
-                })
-                next_rules[ix] = move updated
-            },
-            .Remove { id } => {
-                let found_idx: Option<u64> = .None
-                for i in 0..next_rules.len() {
-                    if next_rules[i].id == id {
-                        found_idx = .Some(i)
-                        break
-                    }
-                }
-                let .Some(ix) = found_idx else {
-                    return .Err(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "UNKNOWN_RULE_ID",
-                        rule_id: id.clone(),
-                        field: "operations",
-                        message: bglyph.i18n.fmt(lang, "diag.unknown_rule_id", [id.clone()]),
-                        suggestion: "",
-                    })
-                }
-                let old_rule = next_rules[ix].clone()
-                let rebuilt: Vec<bglyph.model.Rule> = Vec.with_capacity(next_rules.len() - 1)
-                for k in 0..next_rules.len() {
-                    if k != ix {
-                        rebuilt.push(next_rules[k].clone())
-                    }
-                }
-                next_rules = move rebuilt
-                diffs.push(RuleDiffEntry {
-                    op: "remove",
-                    rule_id: id.clone(),
-                    before: .Some(old_rule),
-                    after: .None,
-                })
-            },
+        match apply_single_op_step(mut next_rules, mut next_attachments, mut diffs, op, lang) {
+            .Ok(_) => {},
+            .Err(d) => return .Err(d),
         }
     }
 
@@ -473,9 +889,151 @@ pub fn apply_ops_in_memory(
         schema_version: proj.schema_version,
         font: proj.font.clone(),
         rules: move next_rules,
+        attachments: move next_attachments,
         extra_json: proj.extra_json.clone(),
     }
     .Ok((next_proj, diffs))
+}
+
+/// Applies `ops` selected by per-operation boolean `mask` (used by GUI selective apply/trial-build).
+pub fn apply_ops_by_mask(
+    proj: view bglyph.model.Project,
+    ops: [ChangeOp],
+    mask: [bool],
+    lang: bglyph.i18n.Lang,
+) -> Result<(bglyph.model.Project, Vec<RuleDiffEntry>), bglyph.model.Diagnostic> {
+    let next_rules = proj.rules.clone()
+    let next_attachments = proj.attachments.clone()
+    let diffs: Vec<RuleDiffEntry> = []
+
+    for i in 0..ops.len() {
+        if i >= mask.len() || !mask[i] {
+            continue
+        }
+        match apply_single_op_step(mut next_rules, mut next_attachments, mut diffs, ops[i], lang) {
+            .Ok(_) => {},
+            .Err(d) => return .Err(d),
+        }
+    }
+
+    let next_proj = bglyph.model.Project {
+        schema_version: proj.schema_version,
+        font: proj.font.clone(),
+        rules: move next_rules,
+        attachments: move next_attachments,
+        extra_json: proj.extra_json.clone(),
+    }
+    .Ok((next_proj, diffs))
+}
+
+priv fn compute_project_rel_sha256(
+    project_dir: str,
+    att_id: str,
+    rel_path: str,
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<str, bglyph.model.Diagnostic> needs { std.sys.Fs } {
+    if !bglyph.model.is_safe_relative_path(rel_path.clone()) {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSAFE_RELATIVE_PATH",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [rel_path.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+        })
+    }
+    let full = bglyph.model.resolve_asset_path(project_dir, rel_path.clone())
+    let .Some(bytes) = (try std.sys.Fs.read(full)).ok() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_FILE_NOT_FOUND",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.att_missing_file", [rel_path.clone(), att_id.clone()]),
+            suggestion: "",
+        })
+    }
+    .Ok(bglyph.attachments.sha256_hex(bytes))
+}
+
+/// Re-verifies `expectedSha256` digests of attachment files referenced by selected proposal operations
+/// against current disk contents, catching in-place modifications under the same relative path!
+pub fn verify_proposal_attachment_digests(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    ops: [ChangeOp],
+    only_ids: view Option<Vec<str>>,
+    mask_opt: Option<[bool]>,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), (u8, bglyph.model.Diagnostic)> needs { std.sys.Fs } {
+    let known_paths: Map<str, str> = Map.with_capacity(proj.attachments.len() + ops.len())
+    for a in proj.attachments {
+        known_paths.insert(a.id.clone(), a.path.clone())
+    }
+
+    for i in 0..ops.len() {
+        let include = if mask_opt is .Some(m) {
+            i < m.len() && m[i]
+        } else {
+            should_include_op(only_ids, ops[i])
+        }
+        if !include {
+            continue
+        }
+        match ops[i] {
+            .AddAttachment { attachment, expected_sha256 } => {
+                known_paths.insert(attachment.id.clone(), attachment.path.clone())
+                if expected_sha256 is .Some(exp) {
+                    let actual = match compute_project_rel_sha256(project_dir, attachment.id, attachment.path, "operations[$i].attachment.path", lang) {
+                        .Ok(s) => s,
+                        .Err(d) => return .Err((if d.code == "ATTACHMENT_FILE_NOT_FOUND" { 4 } else { 2 }, d)),
+                    }
+                    if actual != exp {
+                        return .Err((4, bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "ATTACHMENT_ASSET_CONFLICT",
+                            rule_id: attachment.id.clone(),
+                            field: "operations[$i].expectedSha256",
+                            message: bglyph.i18n.fmt(lang, "diag.att_asset_conflict", [attachment.path.clone(), attachment.id.clone(), exp.clone(), actual]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.att_asset_conflict.fix"),
+                        }))
+                    }
+                }
+            },
+            .UpdateAttachment { id, patch, expected_sha256 } => {
+                let rel_path = if patch.path is .Some(np) {
+                    known_paths.insert(id.clone(), np.clone())
+                    np.clone()
+                } else if (try known_paths.get(id.clone())).ok() is .Some(kp) {
+                    kp
+                } else {
+                    ""
+                }
+                if expected_sha256 is .Some(exp) && !rel_path.is_empty() {
+                    let actual = match compute_project_rel_sha256(project_dir, id, rel_path, "operations[$i].expectedSha256", lang) {
+                        .Ok(s) => s,
+                        .Err(d) => return .Err((if d.code == "ATTACHMENT_FILE_NOT_FOUND" { 4 } else { 2 }, d)),
+                    }
+                    if actual != exp {
+                        return .Err((4, bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "ATTACHMENT_ASSET_CONFLICT",
+                            rule_id: id.clone(),
+                            field: "operations[$i].expectedSha256",
+                            message: bglyph.i18n.fmt(lang, "diag.att_asset_conflict", [rel_path, id.clone(), exp.clone(), actual]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.att_asset_conflict.fix"),
+                        }))
+                    }
+                }
+            },
+            .RemoveAttachment { id } => {
+                let _ = known_paths.remove(id.clone())
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
 }
 
 pub fn write_change_op_json(mut w: std.json.Writer, op: view ChangeOp) {
@@ -507,6 +1065,42 @@ pub fn write_change_op_json(mut w: std.json.Writer, op: view ChangeOp) {
                 w.field_str("op", "remove")
                 w.field_str("id", id)
             },
+            .AddAttachment { attachment, expected_sha256 } => {
+                w.field_str("op", "add_attachment")
+                w.key("attachment")
+                bglyph.model.write_attachment_json(mut w, attachment)
+                if expected_sha256 is .Some(sha) {
+                    w.field_str("expectedSha256", sha)
+                }
+            },
+            .UpdateAttachment { id, patch, expected_sha256 } => {
+                w.field_str("op", "update_attachment")
+                w.field_str("id", id)
+                w.key("set")
+                w.object { mut w =>
+                    if patch.path is .Some(p) {
+                        w.field_str("path", p)
+                    }
+                    if patch.name is .Some(n) {
+                        w.field_str("name", n)
+                    }
+                    if patch.rule_ids is .Some(rids) {
+                        w.key("ruleIds")
+                        w.array { mut w =>
+                            for rid in rids {
+                                w.str(rid)
+                            }
+                        }
+                    }
+                }
+                if expected_sha256 is .Some(sha) {
+                    w.field_str("expectedSha256", sha)
+                }
+            },
+            .RemoveAttachment { id } => {
+                w.field_str("op", "remove_attachment")
+                w.field_str("id", id)
+            },
         }
     }
 }
@@ -525,18 +1119,39 @@ pub fn write_diagnostic_json(mut w: std.json.Writer, d: view bglyph.model.Diagno
 pub fn write_rule_diff_json(mut w: std.json.Writer, diff: view RuleDiffEntry) {
     w.object { mut w =>
         w.field_str("op", diff.op)
-        w.field_str("ruleId", diff.rule_id)
-        w.key("before")
-        if diff.before is .Some(b) {
-            bglyph.model.write_rule_json(mut w, b)
+        w.field_str("targetKind", diff.target_kind)
+        if diff.target_kind == "attachment" {
+            w.field_str("attachmentId", diff.rule_id)
+            w.field_str("ruleId", diff.rule_id)
+            if diff.expected_sha256 is .Some(sha) {
+                w.field_str("expectedSha256", sha)
+            }
+            w.key("before")
+            if diff.att_before is .Some(ab) {
+                bglyph.model.write_attachment_json(mut w, ab)
+            } else {
+                w.null()
+            }
+            w.key("after")
+            if diff.att_after is .Some(aa) {
+                bglyph.model.write_attachment_json(mut w, aa)
+            } else {
+                w.null()
+            }
         } else {
-            w.null()
-        }
-        w.key("after")
-        if diff.after is .Some(a) {
-            bglyph.model.write_rule_json(mut w, a)
-        } else {
-            w.null()
+            w.field_str("ruleId", diff.rule_id)
+            w.key("before")
+            if diff.before is .Some(b) {
+                bglyph.model.write_rule_json(mut w, b)
+            } else {
+                w.null()
+            }
+            w.key("after")
+            if diff.after is .Some(a) {
+                bglyph.model.write_rule_json(mut w, a)
+            } else {
+                w.null()
+            }
         }
     }
 }
@@ -603,31 +1218,77 @@ pub fn parse_proposal(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Re
             for i in 0..cv.len() {
                 if cv.at_view(i) is .Some(item) {
                     let op_s = if item.get_view("op") is .Some(ov) { ov.as_str() ?? "update" } else { "update" }
-                    let rid_s = if item.get_view("ruleId") is .Some(rv) { rv.as_str() ?? "" } else { "" }
-                    let before_opt: Option<bglyph.model.Rule> = if item.get_view("before") is .Some(bv) {
-                        if bv.is_null() {
-                            .None
-                        } else {
-                            (bglyph.model.parse_rule_value(bv, "changes[$i].before", lang)).ok()
-                        }
+                    let is_att_op = op_s == "add_attachment" || op_s == "update_attachment" || op_s == "remove_attachment"
+                    let tkind = if item.get_view("targetKind") is .Some(tv) {
+                        tv.as_str() ?? (if is_att_op { "attachment" } else { "rule" })
+                    } else if is_att_op {
+                        "attachment"
+                    } else {
+                        "rule"
+                    }
+                    let rid_s = if tkind == "attachment" && item.get_view("attachmentId") is .Some(av) {
+                        av.as_str() ?? ""
+                    } else if item.get_view("ruleId") is .Some(rv) {
+                        rv.as_str() ?? ""
+                    } else {
+                        ""
+                    }
+                    let exp_sha: Option<str> = if item.get_view("expectedSha256") is .Some(sv) {
+                        sv.as_str()
                     } else {
                         .None
                     }
-                    let after_opt: Option<bglyph.model.Rule> = if item.get_view("after") is .Some(av) {
-                        if av.is_null() {
-                            .None
+                    if tkind == "attachment" {
+                        let ab_opt: Option<bglyph.model.ProjectAttachment> = if item.get_view("before") is .Some(bv) {
+                            if bv.is_null() { .None } else { (bglyph.model.parse_attachment_value(bv, "changes[$i].before", lang)).ok() }
                         } else {
-                            (bglyph.model.parse_rule_value(av, "changes[$i].after", lang)).ok()
+                            .None
                         }
+                        let aa_opt: Option<bglyph.model.ProjectAttachment> = if item.get_view("after") is .Some(av) {
+                            if av.is_null() { .None } else { (bglyph.model.parse_attachment_value(av, "changes[$i].after", lang)).ok() }
+                        } else {
+                            .None
+                        }
+                        changes.push(RuleDiffEntry {
+                            op: op_s,
+                            target_kind: "attachment",
+                            rule_id: rid_s,
+                            before: .None,
+                            after: .None,
+                            att_before: move ab_opt,
+                            att_after: move aa_opt,
+                            expected_sha256: exp_sha,
+                        })
                     } else {
-                        .None
+                        let before_opt: Option<bglyph.model.Rule> = if item.get_view("before") is .Some(bv) {
+                            if bv.is_null() {
+                                .None
+                            } else {
+                                (bglyph.model.parse_rule_value(bv, "changes[$i].before", lang)).ok()
+                            }
+                        } else {
+                            .None
+                        }
+                        let after_opt: Option<bglyph.model.Rule> = if item.get_view("after") is .Some(av) {
+                            if av.is_null() {
+                                .None
+                            } else {
+                                (bglyph.model.parse_rule_value(av, "changes[$i].after", lang)).ok()
+                            }
+                        } else {
+                            .None
+                        }
+                        changes.push(RuleDiffEntry {
+                            op: op_s,
+                            target_kind: "rule",
+                            rule_id: rid_s,
+                            before: move before_opt,
+                            after: move after_opt,
+                            att_before: .None,
+                            att_after: .None,
+                            expected_sha256: .None,
+                        })
                     }
-                    changes.push(RuleDiffEntry {
-                        op: op_s,
-                        rule_id: rid_s,
-                        before: move before_opt,
-                        after: move after_opt,
-                    })
                 }
             }
         }
@@ -642,8 +1303,9 @@ pub fn parse_proposal(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Re
     })
 }
 
-/// Validates a `ChangeRequest` against `proj` (including `baseRevision` conflict check and full
-/// font/rule validation of the resulting state) without modifying `project.json`.
+/// Validates a `ChangeRequest` against `proj` (including `baseRevision` conflict check, attachment
+/// SHA-256 stamping/verification, and full font/rule/attachment validation of the resulting state)
+/// without modifying `project.json` or copying/extracting any external files.
 pub fn create_proposal(
     project_dir: str,
     proj: view bglyph.model.Project,
@@ -663,8 +1325,85 @@ pub fn create_proposal(
         return .Err((4, [conflict]))
     }
 
+    // Stamp & verify actual SHA-256 digests on AddAttachment / UpdateAttachment operations
+    let stamped_ops: Vec<ChangeOp> = Vec.with_capacity(req.operations.len())
+    let known_paths: Map<str, str> = Map.with_capacity(proj.attachments.len() + req.operations.len())
+    for a in proj.attachments {
+        known_paths.insert(a.id.clone(), a.path.clone())
+    }
+
+    for i in 0..req.operations.len() {
+        let op = req.operations[i].clone()
+        match move op {
+            .AddAttachment { attachment, expected_sha256 } => {
+                let actual_sha = match compute_project_rel_sha256(project_dir, attachment.id, attachment.path, "operations[$i].attachment.path", lang) {
+                    .Ok(s) => s,
+                    .Err(d) => return .Err((2, [d])),
+                }
+                if expected_sha256 is .Some(exp) {
+                    if exp != actual_sha {
+                        return .Err((4, [bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "ATTACHMENT_ASSET_CONFLICT",
+                            rule_id: attachment.id.clone(),
+                            field: "operations[$i].expectedSha256",
+                            message: bglyph.i18n.fmt(lang, "diag.att_asset_conflict", [attachment.path.clone(), attachment.id.clone(), exp, actual_sha]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.att_asset_conflict.fix"),
+                        }]))
+                    }
+                }
+                known_paths.insert(attachment.id.clone(), attachment.path.clone())
+                stamped_ops.push(ChangeOp.AddAttachment {
+                    attachment,
+                    expected_sha256: .Some(actual_sha),
+                })
+            },
+            .UpdateAttachment { id, patch, expected_sha256 } => {
+                let target_path = if patch.path is .Some(np) {
+                    np.clone()
+                } else if (try known_paths.get(id.clone())).ok() is .Some(kp) {
+                    kp
+                } else {
+                    ""
+                }
+                let stamped_sha: Option<str> = if !target_path.is_empty() {
+                    let actual_sha = match compute_project_rel_sha256(project_dir, id, target_path, "operations[$i].set.path", lang) {
+                        .Ok(s) => s,
+                        .Err(d) => return .Err((2, [d])),
+                    }
+                    if expected_sha256 is .Some(exp) {
+                        if exp != actual_sha {
+                            return .Err((4, [bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "ATTACHMENT_ASSET_CONFLICT",
+                                rule_id: id.clone(),
+                                field: "operations[$i].expectedSha256",
+                                message: bglyph.i18n.fmt(lang, "diag.att_asset_conflict", [target_path, id, exp, actual_sha]),
+                                suggestion: bglyph.i18n.tr(lang, "diag.att_asset_conflict.fix"),
+                            }]))
+                        }
+                    }
+                    known_paths.insert(id.clone(), target_path)
+                    .Some(actual_sha)
+                } else {
+                    expected_sha256
+                }
+                stamped_ops.push(ChangeOp.UpdateAttachment {
+                    id,
+                    patch,
+                    expected_sha256: stamped_sha,
+                })
+            },
+            .RemoveAttachment { id } => {
+                let _ = known_paths.remove(id.clone())
+                stamped_ops.push(ChangeOp.RemoveAttachment { id })
+            },
+            other => stamped_ops.push(move other),
+        }
+    }
+
     let no_filter: Option<Vec<str>> = .None
-    let (next_proj, diffs) = match apply_ops_in_memory(proj, req.operations, no_filter, lang) {
+    let (next_proj, diffs) = match apply_ops_in_memory(proj, stamped_ops, no_filter, lang) {
         .Ok(pair) => pair,
         .Err(d) => return .Err((2, [d])),
     }
@@ -674,13 +1413,13 @@ pub fn create_proposal(
         return .Err((2, report.diagnostics))
     }
 
-    // Deterministic proposalId from baseRevision + encoded operations
+    // Deterministic proposalId from baseRevision + encoded stamped operations
     let h = std.hash.Blake3.new()
     h.update(b"bglyph-proposal-v1:")
     h.update(std.bytes.of_str(req.base_revision))
     let w = std.json.Writer.new()
     w.array { mut w =>
-        for op in req.operations {
+        for op in stamped_ops {
             write_change_op_json(mut w, op)
         }
     }
@@ -692,7 +1431,7 @@ pub fn create_proposal(
         schema_version: 1,
         proposal_id: prop_id,
         base_revision: req.base_revision.clone(),
-        operations: req.operations.clone(),
+        operations: move stamped_ops,
         changes: move diffs,
         diagnostics: report.diagnostics,
     })
@@ -719,6 +1458,13 @@ pub fn diff_proposal(
     }
 
     let no_filter: Option<Vec<str>> = .None
+    if verify_proposal_attachment_digests(project_dir.clone(), proj, prop.operations, no_filter, .None, lang) is .Err(pair) {
+        if pair.0 == 4 {
+            is_conflict = true
+        }
+        diags.push(pair.1)
+    }
+
     let changes: Vec<RuleDiffEntry> = match apply_ops_in_memory(proj, prop.operations, no_filter, lang) {
         .Ok(pair) => {
             let vrep = bglyph.compiler.validate_project(project_dir, pair.0, lang)
@@ -743,7 +1489,8 @@ pub fn diff_proposal(
 }
 
 /// Atomically applies a proposal (or `only_ids` subset) under an exclusive advisory file lock,
-/// re-reading `project.json` and assets from disk to detect concurrent edits, and saving an undo snapshot.
+/// re-reading `project.json` and assets from disk to detect concurrent edits or replaced attachment assets,
+/// and saving an undo snapshot.
 pub fn apply_proposal_locked(
     project_path: str,
     prop: view Proposal,
@@ -780,7 +1527,7 @@ pub fn apply_proposal_locked(
         .Err(d) => return .Err((2, [d])),
     }
     let project_dir = bglyph.model.project_dir_of(project_path)
-    let current_rev = bglyph.model.compute_project_revision(project_dir, proj)
+    let current_rev = bglyph.model.compute_project_revision(project_dir.clone(), proj)
 
     if prop.base_revision != current_rev {
         return .Err((4, [bglyph.model.Diagnostic {
@@ -793,12 +1540,16 @@ pub fn apply_proposal_locked(
         }]))
     }
 
+    if verify_proposal_attachment_digests(project_dir.clone(), proj, prop.operations, only_ids, .None, lang) is .Err(pair) {
+        return .Err((pair.0, [pair.1]))
+    }
+
     let (next_proj, diffs) = match apply_ops_in_memory(proj, prop.operations, only_ids, lang) {
         .Ok(pair) => pair,
         .Err(d) => return .Err((2, [d])),
     }
 
-    let report = bglyph.compiler.validate_project(project_dir, next_proj, lang)
+    let report = bglyph.compiler.validate_project(project_dir.clone(), next_proj, lang)
     if bglyph.model.has_errors(report.diagnostics) {
         return .Err((2, report.diagnostics))
     }
@@ -807,11 +1558,11 @@ pub fn apply_proposal_locked(
     for d in diffs {
         applied_ids.push(d.rule_id.clone())
     }
-    let new_rev = bglyph.model.compute_project_revision(project_dir, next_proj)
+    let new_rev = bglyph.model.compute_project_revision(project_dir.clone(), next_proj)
 
     if !dry_run {
         let hist_dir = bglyph.model.host_join(project_dir, ".bglyph/history")
-        let _ = try std.sys.Fs.make_dir_all(hist_dir)
+        let _ = try std.sys.Fs.make_dir_all(hist_dir.clone())
         let undo_path = bglyph.model.host_join(hist_dir, "undo_latest.json")
         let uw = std.json.Writer.new()
         uw.object { mut uw =>
@@ -870,7 +1621,7 @@ pub fn save_project_locked(
         if exists {
             if (try std.sys.Fs.read_text(project_path)).ok() is .Some(disk_txt) {
                 if bglyph.model.parse_project_json(disk_txt, project_path, lang) is .Ok(disk_proj) {
-                    let disk_rev = bglyph.model.compute_project_revision(project_dir, disk_proj)
+                    let disk_rev = bglyph.model.compute_project_revision(project_dir.clone(), disk_proj)
                     if disk_rev != exp {
                         return .Err((4, [bglyph.model.Diagnostic {
                             severity: .Error,
@@ -921,8 +1672,8 @@ pub fn undo_last_apply(
     defer std.sys.Fs.Lock.release(move lock)
 
     let project_dir = bglyph.model.project_dir_of(project_path)
-    let undo_path = bglyph.model.host_join(project_dir, ".bglyph/history/undo_latest.json")
-    let exists = (try std.sys.Fs.exists(undo_path)).ok() ?? false
+    let undo_path = bglyph.model.host_join(project_dir.clone(), ".bglyph/history/undo_latest.json")
+    let exists = (try std.sys.Fs.exists(undo_path.clone())).ok() ?? false
     if !exists {
         return .Err((2, [bglyph.model.Diagnostic {
             severity: .Error,

@@ -254,6 +254,22 @@ pub fn run_cli(args: [str]) -> u8 needs {
         return EXIT_OK
     }
 
+    if help_flag && !filtered.is_empty() && filtered[0] == "attachments" {
+        let att_help = bglyph.i18n.tr(lang, "cli.help.attachments")
+        let rights = bglyph.i18n.tr(lang, "cli.att.rights_notice")
+        if json_mode {
+            let dw = std.json.Writer.new()
+            dw.object { mut dw =>
+                dw.field_str("usage", att_help)
+                dw.field_str("rightsNotice", rights)
+            }
+            emit_json_envelope(true, "attachments help", EXIT_OK, "", [], [], .Some(dw.finish()))
+        } else {
+            write_stdout("$att_help\n\n$rights\n")
+        }
+        return EXIT_OK
+    }
+
     if help_flag || filtered.is_empty() {
         let summary = bglyph.i18n.tr(lang, "cli.help.summary")
         let usage = bglyph.i18n.tr(lang, "cli.help.usage")
@@ -288,6 +304,7 @@ pub fn run_cli(args: [str]) -> u8 needs {
         "undo" => cmd_undo(sub, lang, json_mode),
         "build" => cmd_build(sub, lang, json_mode),
         "verify" => cmd_verify(sub, lang, json_mode),
+        "attachments" => cmd_attachments(sub, lang, json_mode),
         _ => fail_cli(
             json_mode,
             cmd.clone(),
@@ -381,13 +398,14 @@ priv fn cmd_gui(sub: [str], explicit_lang: Option<bglyph.i18n.Lang>) -> u8 needs
     bglyph.gui.run_desktop_gui_opts(proj_opt, explicit_lang, smoke_first_frame)
 }
 
-priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let proj_path = if sub.len() > 0 { sub[0].clone() } else { "project.json" }
     let (dir, proj, rev) = match load_project_from_disk(proj_path.clone(), lang) {
         .Ok(t) => t,
         .Err(d) => return fail_cli(json_mode, "inspect", EXIT_INPUT_ERROR, "", [d]),
     }
-    let vrep = bglyph.compiler.validate_project(dir, proj, lang)
+    let limits = bglyph.attachments.resolve_attachment_limits()
+    let vrep = bglyph.compiler.validate_project_with_limits(dir, proj, limits, lang)
     let ok = !bglyph.model.has_errors(vrep.diagnostics)
 
     if json_mode {
@@ -395,6 +413,7 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         dw.object { mut dw =>
             dw.field_str("projectPath", proj_path)
             dw.field_str("revision", rev.clone())
+            dw.field_u64("attachmentCount", proj.attachments.len())
             let _ = try dw.field_raw("project", bglyph.model.encode_project_compact(proj))
             if vrep.base_metadata is .Some(meta) {
                 dw.key("baseFont")
@@ -427,6 +446,11 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
             let st = if r.enabled { "on " } else { "off" }
             write_stdout("  - [${r.id}] ($st) '${r.input}' -> ${r.output.kind_str()}\n")
         }
+        write_stdout("Attachments (${proj.attachments.len()}):\n")
+        for a in proj.attachments {
+            let rlink = if a.rule_ids.is_empty() { "" } else { " (rules: ${std.text.join(a.rule_ids.clone(), ",")})" }
+            write_stdout("  - [${a.id}] '${a.name}' <- ${a.path}$rlink\n")
+        }
         print_human_diagnostics(vrep.diagnostics, false)
     }
     if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
@@ -453,7 +477,7 @@ priv fn parse_flag_value(args: [str], mut i: u64, flag: str, lang: bglyph.i18n.L
     .Ok(args[i].clone())
 }
 
-priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let proj_path = ""
     let proposal_path: Option<str> = .None
     let i: u64 = 0
@@ -496,6 +520,9 @@ priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 
             }])
         }
         let no_filter: Option<Vec<str>> = .None
+        if bglyph.collab.verify_proposal_attachment_digests(dir.clone(), proj, prop.operations, no_filter, .None, lang) is .Err(pair) {
+            return fail_cli(json_mode, "validate", pair.0, rev, [pair.1])
+        }
         match bglyph.collab.apply_ops_in_memory(proj, prop.operations, no_filter, lang) {
             .Ok(pair) => pair.0,
             .Err(d) => return fail_cli(json_mode, "validate", EXIT_INPUT_ERROR, rev, [d]),
@@ -504,7 +531,8 @@ priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 
         proj
     }
 
-    let rep = bglyph.compiler.validate_project(dir, target_proj, lang)
+    let limits = bglyph.attachments.resolve_attachment_limits()
+    let rep = bglyph.compiler.validate_project_with_limits(dir, target_proj, limits, lang)
     let ok = !bglyph.model.has_errors(rep.diagnostics)
     let code = if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
 
@@ -512,12 +540,13 @@ priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
             dw.field_u64("ruleCount", target_proj.rules.len())
+            dw.field_u64("attachmentCount", target_proj.attachments.len())
         }
         emit_json_envelope(ok, "validate", code, rev, rep.diagnostics, [], .Some(dw.finish()))
     } else {
         print_human_diagnostics(rep.diagnostics, !ok)
         if ok {
-            write_stdout("Validation succeeded (revision: $rev, rules: ${target_proj.rules.len()}).\n")
+            write_stdout("Validation succeeded (revision: $rev, rules: ${target_proj.rules.len()}, attachments: ${target_proj.attachments.len()}).\n")
         }
     }
     code
@@ -675,12 +704,22 @@ priv fn cmd_diff(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
     } else {
         write_stdout("Proposal '${prop.proposal_id}' against revision '$rev' (base: '${summary.proposal_base_revision}'):\n")
         for ch in summary.changes {
-            write_stdout("  [${ch.op}] rule '${ch.rule_id}'\n")
-            if ch.before is .Some(b) {
-                write_stdout("    - before: input='${b.input}', type=${b.output.kind_str()}, enabled=${b.enabled}\n")
-            }
-            if ch.after is .Some(a) {
-                write_stdout("    + after:  input='${a.input}', type=${a.output.kind_str()}, enabled=${a.enabled}\n")
+            if ch.target_kind == "attachment" {
+                write_stdout("  [${ch.op}] attachment '${ch.rule_id}'\n")
+                if ch.att_before is .Some(ab) {
+                    write_stdout("    - before: name='${ab.name}', path='${ab.path}', ruleIds=[${std.text.join(ab.rule_ids.clone(), ",")}]\n")
+                }
+                if ch.att_after is .Some(aa) {
+                    write_stdout("    + after:  name='${aa.name}', path='${aa.path}', ruleIds=[${std.text.join(aa.rule_ids.clone(), ",")}]\n")
+                }
+            } else {
+                write_stdout("  [${ch.op}] rule '${ch.rule_id}'\n")
+                if ch.before is .Some(b) {
+                    write_stdout("    - before: input='${b.input}', type=${b.output.kind_str()}, enabled=${b.enabled}\n")
+                }
+                if ch.after is .Some(a) {
+                    write_stdout("    + after:  input='${a.input}', type=${a.output.kind_str()}, enabled=${a.enabled}\n")
+                }
             }
         }
         print_human_diagnostics(summary.diagnostics, !ok)
@@ -960,7 +999,7 @@ priv fn cmd_undo(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
     }
 }
 
-priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let proj_path = ""
     let out_dir = "dist"
     let formats_raw = "ttf,woff2"
@@ -1004,67 +1043,39 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
     }
 
-    let (ttf_only, woff2_bytes): (bglyph.compiler.CompiledTtf, Vec<u8>) = if want_woff2 {
-        match bglyph.compiler.compile_project_fonts(dir.clone(), proj, lang) {
-            .Ok(cf) => (
-                bglyph.compiler.CompiledTtf {
-                    ttf_bytes: cf.ttf_bytes,
-                    base_metadata: cf.base_metadata,
-                    diagnostics: cf.diagnostics,
-                    appended_glyph_count: cf.appended_glyph_count,
-                    active_rule_count: cf.active_rule_count,
-                },
-                cf.woff2_bytes,
-            ),
-            .Err(diags) => {
-                let code = if bglyph.model.has_errors(diags) { EXIT_INPUT_ERROR } else { EXIT_BUILD_FAILED }
-                return fail_cli(json_mode, "build", code, rev, diags)
-            },
-        }
-    } else {
-        match bglyph.compiler.compile_project_ttf(dir.clone(), proj, lang) {
-            .Ok(c) => (c, []),
-            .Err(diags) => {
-                let code = if bglyph.model.has_errors(diags) { EXIT_INPUT_ERROR } else { EXIT_BUILD_FAILED }
-                return fail_cli(json_mode, "build", code, rev, diags)
-            },
-        }
+    let limits = bglyph.attachments.resolve_attachment_limits()
+    let exp = match bglyph.compiler.export_project_distribution(
+        dir,
+        proj,
+        out_dir.clone(),
+        want_ttf,
+        want_woff2,
+        limits,
+        lang,
+    ) {
+        .Ok(o) => o,
+        .Err(diags) => {
+            let is_io_or_post = false
+            for d in diags {
+                if d.code == "DIST_DIR_FAILED"
+                    || d.code == "FONT_WRITE_FAILED"
+                    || d.code == "WOFF2_ENCODE_ERROR"
+                    || d.code == "POST_WRITE_READ_FAILED"
+                    || d.code == "POST_WRITE_ATTACHMENT_MISMATCH"
+                {
+                    is_io_or_post = true
+                    break
+                }
+            }
+            let code = if is_io_or_post { EXIT_BUILD_FAILED } else { EXIT_INPUT_ERROR }
+            return fail_cli(json_mode, "build", code, rev, diags)
+        },
     }
 
-    if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
-        return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("DIST_DIR_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [out_dir, "mkdir failed"])))
-    }
-
-    let stem = bglyph.compiler.output_font_stem(proj.font.family)
-    let artifacts: Vec<str> = []
-
-    if want_ttf {
-        let p = bglyph.model.host_join(out_dir.clone(), "$stem.ttf")
-        if (try std.sys.Fs.write_atomic(p.clone(), ttf_only.ttf_bytes)).is_err() {
-            return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
-        }
-        artifacts.push(p)
-    }
-    if want_woff2 {
-        let p = bglyph.model.host_join(out_dir.clone(), "$stem.woff2")
-        if (try std.sys.Fs.write_atomic(p.clone(), woff2_bytes)).is_err() {
-            return fail_cli(json_mode, "build", EXIT_BUILD_FAILED, rev, single_error("FONT_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [p, "write failed"])))
-        }
-        artifacts.push(p)
-    }
-
-    let lic_files = bglyph.compiler.collect_distribution_license_files(dir, proj, ttf_only.base_metadata)
-    for lf in lic_files {
-        let lp = bglyph.model.host_join(out_dir.clone(), lf.filename)
-        if (try std.sys.Fs.write_atomic(lp.clone(), lf.contents)).is_ok() {
-            artifacts.push(lp)
-        }
-    }
-
-    let base_lic_summary = if ttf_only.base_metadata.license_description.is_empty() {
+    let base_lic_summary = if exp.base_metadata.license_description.is_empty() {
         bglyph.i18n.tr(lang, "cli.license.unknown")
     } else {
-        ttf_only.base_metadata.license_description.clone()
+        exp.base_metadata.license_description.clone()
     }
     let lic_banner = bglyph.i18n.fmt(lang, "cli.license.notice", [base_lic_summary.clone()])
 
@@ -1072,22 +1083,27 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
             dw.field_str("family", proj.font.family)
-            dw.field_u64("activeRules", ttf_only.active_rule_count)
-            dw.field_u64("appendedGlyphs", ttf_only.appended_glyph_count)
-            dw.field_u64("ttfBytes", if want_ttf { ttf_only.ttf_bytes.len() } else { 0u64 })
-            dw.field_u64("woff2Bytes", woff2_bytes.len())
-            dw.field_str("baseFontCopyright", ttf_only.base_metadata.copyright)
+            dw.field_u64("activeRules", exp.active_rule_count)
+            dw.field_u64("appendedGlyphs", exp.appended_glyph_count)
+            dw.field_u64("attachmentCount", exp.attachment_count)
+            dw.field_u64("attachmentTotalBytes", exp.attachment_total_bytes)
+            dw.field_u64("ttfBytes", exp.ttf_bytes_len)
+            dw.field_u64("woff2Bytes", exp.woff2_bytes_len)
+            dw.field_str("baseFontCopyright", exp.base_metadata.copyright)
             dw.field_str("baseFontLicense", base_lic_summary)
             dw.field_str("licenseNotice", lic_banner)
         }
-        emit_json_envelope(true, "build", EXIT_OK, rev, ttf_only.diagnostics, artifacts, .Some(dw.finish()))
+        emit_json_envelope(true, "build", EXIT_OK, rev, exp.diagnostics, exp.artifacts, .Some(dw.finish()))
     } else {
-        write_stdout("Built '${proj.font.family}' (${ttf_only.active_rule_count} active rules, +${ttf_only.appended_glyph_count} glyphs) -> '$out_dir':\n")
-        for a in artifacts {
+        write_stdout("Built '${proj.font.family}' (${exp.active_rule_count} active rules, +${exp.appended_glyph_count} glyphs, ${exp.attachment_count} embedded attachment(s) / ${exp.attachment_total_bytes} bytes) -> '$out_dir':\n")
+        for a in exp.artifacts {
             write_stdout("  - $a\n")
         }
         write_stdout("\n$lic_banner\n")
-        print_human_diagnostics(ttf_only.diagnostics, false)
+        if exp.attachment_count > 0 {
+            write_stdout("${bglyph.i18n.tr(lang, "cli.att.rights_notice")}\n")
+        }
+        print_human_diagnostics(exp.diagnostics, false)
     }
     EXIT_OK
 }
@@ -1133,6 +1149,9 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
             dw.field_u64("rulesVerifiedCount", rep.rules_verified_count)
             dw.field_bool("licensePreserved", rep.license_preserved)
             dw.field_bool("ttfWoff2ShapingEqual", rep.ttf_woff2_shaping_equal)
+            dw.field_bool("attachmentsVerified", rep.attachments_verified)
+            dw.field_u64("attachmentCount", rep.attachments_count)
+            dw.field_u64("attachmentTotalBytes", rep.attachments_total_bytes)
             dw.field_bool("harfbuzzChecked", rep.harfbuzz_checked)
             dw.field_u64("harfbuzzCheckedCount", rep.harfbuzz_checked_count)
             dw.field_bool("otsChecked", rep.ots_checked)
@@ -1157,6 +1176,7 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
         write_stdout("Verify '${proj.font.family}' (TTF: ${rep.ttf_path}, WOFF2: ${rep.woff2_path}):\n")
         write_stdout("  License metadata preserved: ${rep.license_preserved}\n")
         write_stdout("  TTF vs WOFF2 shaping equal: ${rep.ttf_woff2_shaping_equal}\n")
+        write_stdout("  Attachments verified:       ${rep.attachments_verified} (${rep.attachments_count} item(s), ${rep.attachments_total_bytes} bytes)\n")
         write_stdout("  HarfBuzz hb-shape checked:  ${rep.harfbuzz_checked}\n")
         for qc in rep.qr_checks {
             write_stdout("  QR [${qc.rule_id}] 64px=${qc.px_64} 128px=${qc.px_128} 256px=${qc.px_256} 512px=${qc.px_512} -> recommended >= ${qc.recommended_min_px}px\n")
@@ -1164,4 +1184,656 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
         print_human_diagnostics(rep.diagnostics, !rep.ok)
     }
     code
+}
+
+priv fn fail_att_cli(
+    json_mode: bool,
+    subcmd: str,
+    exit_code: u8,
+    diags: [bglyph.model.Diagnostic],
+    data_raw_json: Option<str>,
+) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        emit_json_envelope(false, subcmd, exit_code, "", diags, [], data_raw_json)
+    } else {
+        print_human_diagnostics(diags, true)
+    }
+    exit_code
+}
+
+priv fn read_regular_file_for_attachment(
+    path: str,
+    field: str,
+    att_id: str,
+    max_bytes: u64,
+    limit_label: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<u8>, bglyph.model.Diagnostic> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let .Some(st) = (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path.clone()))).ok() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "FILE_NOT_FOUND",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "err.file_not_found", [path.clone()]),
+            suggestion: "",
+        })
+    }
+    if (st.kind is std.sys.FileKind.Symlink) || bglyph.platform.is_symlink_or_reparse(path.clone()) {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "SYMLINK_TRAVERSAL_REFUSED",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.att_symlink_refused", [path.clone()]),
+            suggestion: "",
+        })
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "NOT_REGULAR_FILE",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [path.clone(), "path must refer to a regular file"]),
+            suggestion: "",
+        })
+    }
+    if st.len > max_bytes {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_LIMIT_EXCEEDED",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", [limit_label.clone(), "${st.len}", "$max_bytes"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        })
+    }
+    let .Some(bytes) = (try std.sys.Fs.read(path.clone())).ok() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "FILE_READ_FAILED",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [path.clone(), "read failed"]),
+            suggestion: "",
+        })
+    }
+    if bytes.len() > max_bytes {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_LIMIT_EXCEEDED",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", [limit_label.clone(), "${bytes.len()}", "$max_bytes"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        })
+    }
+    .Ok(move bytes)
+}
+
+priv fn cmd_attachments(
+    sub: [str],
+    lang: bglyph.i18n.Lang,
+    json_mode: bool,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    bglyph.platform.PlatformSys,
+} {
+    if sub.is_empty() {
+        let help_txt = bglyph.i18n.tr(lang, "cli.help.attachments")
+        if json_mode {
+            return fail_att_cli(
+                true,
+                "attachments",
+                EXIT_INPUT_ERROR,
+                single_error("MISSING_SUBCOMMAND", "attachments", bglyph.i18n.fmt(lang, "err.missing_arg", ["<add|replace|remove|list|verify|extract>"])),
+                .None,
+            )
+        } else {
+            write_stderr_line(help_txt)
+            return EXIT_INPUT_ERROR
+        }
+    }
+
+    let action = sub[0].clone()
+    let rest = sub[1..sub.len()]
+    let limits = bglyph.attachments.resolve_attachment_limits()
+
+    if action == "help" {
+        let help_txt = bglyph.i18n.tr(lang, "cli.help.attachments")
+        let rights = bglyph.i18n.tr(lang, "cli.att.rights_notice")
+        if json_mode {
+            let dw = std.json.Writer.new()
+            dw.object { mut dw =>
+                dw.field_str("usage", help_txt)
+                dw.field_str("rightsNotice", rights)
+            }
+            emit_json_envelope(true, "attachments help", EXIT_OK, "", [], [], .Some(dw.finish()))
+        } else {
+            write_stdout("$help_txt\n\n$rights\n")
+        }
+        return EXIT_OK
+    }
+
+    let cmd_label = "attachments $action"
+
+    if action == "list" {
+        let font_path = ""
+        for tok in rest {
+            if tok.starts_with("-") {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", tok.clone(), "Unknown option '$tok'"), .None)
+            } else if font_path.is_empty() {
+                font_path = tok.clone()
+            } else {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("EXTRA_OPERAND", tok.clone(), "Unexpected extra argument '$tok'"), .None)
+            }
+        }
+        if font_path.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPERAND", "font", bglyph.i18n.fmt(lang, "err.missing_arg", ["<font.ttf|font.woff2>"])), .None)
+        }
+
+        let font_bytes = match read_regular_file_for_attachment(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
+            .Ok(b) => b,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+        let rep = match bglyph.attachments.list_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang) {
+            .Ok(r) => r,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+
+        if json_mode {
+            let dw = std.json.Writer.new()
+            dw.object { mut dw =>
+                dw.field_str("fontPath", font_path)
+                dw.field_str("format", rep.format.as_str())
+                dw.field_bool("hasBgatTable", rep.has_bgat_table)
+                dw.field_bool("verified", false)
+                dw.field_u64("attachmentCount", rep.entries.len())
+                dw.field_u64("totalBytes", rep.total_bytes)
+                dw.key("attachments")
+                dw.array { mut dw =>
+                    for e in rep.entries {
+                        dw.object { mut dw =>
+                            dw.field_str("id", e.id)
+                            dw.field_str("name", e.name)
+                            dw.field_u64("length", e.length)
+                            dw.field_str("sha256", e.sha256)
+                            dw.field_bool("verified", false)
+                        }
+                    }
+                }
+            }
+            emit_json_envelope(true, cmd_label, EXIT_OK, "", [], [], .Some(dw.finish()))
+        } else {
+            if !rep.has_bgat_table {
+                write_stdout("No attachments in '$font_path' (0 items, 0 bytes, format: ${rep.format.as_str()}).\n")
+            } else {
+                write_stdout("Attachments in '$font_path' (${rep.entries.len()} item(s), ${rep.total_bytes} bytes total, format: ${rep.format.as_str()}, status: unverified index metadata):\n")
+                for e in rep.entries {
+                    write_stdout("  - id=${e.id}  name=\"${e.name}\"  bytes=${e.length}  sha256=${e.sha256} (unverified)\n")
+                }
+            }
+        }
+        return EXIT_OK
+    }
+
+    if action == "verify" {
+        let font_path = ""
+        for tok in rest {
+            if tok.starts_with("-") {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", tok.clone(), "Unknown option '$tok'"), .None)
+            } else if font_path.is_empty() {
+                font_path = tok.clone()
+            } else {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("EXTRA_OPERAND", tok.clone(), "Unexpected extra argument '$tok'"), .None)
+            }
+        }
+        if font_path.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPERAND", "font", bglyph.i18n.fmt(lang, "err.missing_arg", ["<font.ttf|font.woff2>"])), .None)
+        }
+
+        let font_bytes = match read_regular_file_for_attachment(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
+            .Ok(b) => b,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+        let rep = bglyph.attachments.verify_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang)
+        let code = if rep.ok { EXIT_OK } else { EXIT_INPUT_ERROR }
+
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_str("fontPath", font_path.clone())
+            dw.field_str("format", rep.format.as_str())
+            dw.field_bool("hasBgatTable", rep.has_bgat_table)
+            dw.field_bool("verified", rep.ok)
+            dw.field_u64("attachmentCount", rep.items.len())
+            dw.field_u64("totalBytes", rep.total_bytes)
+            dw.key("attachments")
+            dw.array { mut dw =>
+                for it in rep.items {
+                    dw.object { mut dw =>
+                        dw.field_str("id", it.id)
+                        dw.field_str("name", it.name)
+                        dw.field_u64("length", it.length)
+                        dw.field_str("sha256", it.expected_sha256)
+                        dw.field_str("actualSha256", it.actual_sha256)
+                        dw.field_bool("verified", it.verified)
+                    }
+                }
+            }
+        }
+        let data_json = dw.finish()
+
+        if json_mode {
+            emit_json_envelope(rep.ok, cmd_label, code, "", rep.diagnostics, [], .Some(data_json))
+        } else {
+            if rep.ok && !rep.has_bgat_table {
+                write_stdout("Verified '$font_path': no attachments (0 items, 0 bytes, format: ${rep.format.as_str()}).\n")
+            } else {
+                let st = if rep.ok { "VERIFIED OK" } else { "VERIFICATION FAILED" }
+                write_stdout("Verify '$font_path' (${rep.items.len()} item(s), ${rep.total_bytes} bytes total, format: ${rep.format.as_str()}): $st\n")
+                for it in rep.items {
+                    let badge = if it.verified { "OK" } else { "MISMATCH" }
+                    write_stdout("  - [$badge] id=${it.id}  name=\"${it.name}\"  bytes=${it.length}  sha256=${it.actual_sha256}\n")
+                }
+            }
+            print_human_diagnostics(rep.diagnostics, !rep.ok)
+        }
+        return code
+    }
+
+    if action == "extract" {
+        let font_path = ""
+        let out_dir = ""
+        let select_all = false
+        let req_ids: Vec<str> = []
+
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--all" {
+                select_all = true
+            } else if rest[i] == "--id" || rest[i].starts_with("--id=") {
+                match parse_flag_value(rest, mut i, "--id", lang) {
+                    .Ok(v) => req_ids.push(v),
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if rest[i] == "--out-dir" || rest[i].starts_with("--out-dir=") {
+                match parse_flag_value(rest, mut i, "--out-dir", lang) {
+                    .Ok(v) => out_dir = v,
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if rest[i].starts_with("-") {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", rest[i].clone(), "Unknown option '${rest[i]}'"), .None)
+            } else if font_path.is_empty() {
+                font_path = rest[i].clone()
+            } else {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("EXTRA_OPERAND", rest[i].clone(), "Unexpected extra argument '${rest[i]}'"), .None)
+            }
+            i += 1
+        }
+
+        if font_path.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPERAND", "font", bglyph.i18n.fmt(lang, "err.missing_arg", ["<font.ttf|font.woff2>"])), .None)
+        }
+        if out_dir.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--out-dir", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out-dir"])), .None)
+        }
+
+        let font_bytes = match read_regular_file_for_attachment(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
+            .Ok(b) => b,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+
+        let rep = bglyph.attachments.extract_font_attachments_to_dir(
+            font_bytes,
+            font_path.clone(),
+            out_dir.clone(),
+            select_all,
+            req_ids,
+            limits,
+            lang,
+            .None,
+        )
+        let code = if rep.ok { EXIT_OK } else { EXIT_INPUT_ERROR }
+
+        let arts: Vec<str> = Vec.with_capacity(rep.extracted.len())
+        for ex in rep.extracted {
+            arts.push(ex.saved_path.clone())
+        }
+        let dw = std.json.Writer.new()
+        dw.object { mut dw =>
+            dw.field_str("fontPath", font_path)
+            dw.field_str("outDir", rep.out_dir)
+            dw.field_bool("partial", rep.partial)
+            dw.field_bool("verified", rep.ok)
+            dw.field_u64("extractedCount", rep.extracted.len())
+            dw.field_u64("totalBytes", rep.total_bytes)
+            dw.key("attachments")
+            dw.array { mut dw =>
+                for ex in rep.extracted {
+                    dw.object { mut dw =>
+                        dw.field_str("id", ex.id)
+                        dw.field_str("name", ex.name)
+                        dw.field_u64("length", ex.length)
+                        dw.field_str("sha256", ex.sha256)
+                        dw.field_bool("verified", true)
+                        dw.field_str("savedPath", ex.saved_path)
+                    }
+                }
+            }
+        }
+        let data_json = dw.finish()
+
+        if json_mode {
+            emit_json_envelope(rep.ok, cmd_label, code, "", rep.diagnostics, arts, .Some(data_json))
+        } else {
+            if rep.ok {
+                write_stdout("Extracted ${rep.extracted.len()} verified attachment(s) (${rep.total_bytes} bytes) into '${rep.out_dir}':\n")
+                for ex in rep.extracted {
+                    write_stdout("  - [${ex.id}] -> ${ex.saved_path} (${ex.length} bytes, sha256=${ex.sha256})\n")
+                }
+            } else if rep.partial {
+                write_stderr_line("PARTIAL EXTRACTION (${rep.extracted.len()} item(s) committed before failure):")
+                for ex in rep.extracted {
+                    write_stderr_line("  - [${ex.id}] -> ${ex.saved_path}")
+                }
+            }
+            print_human_diagnostics(rep.diagnostics, !rep.ok)
+        }
+        return code
+    }
+
+    if action == "add" || action == "replace" || action == "remove" {
+        let is_remove = action == "remove"
+        let font_path = ""
+        let att_id = ""
+        let file_path = ""
+        let name_opt: Option<str> = .None
+        let out_path = ""
+
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--id" || rest[i].starts_with("--id=") {
+                match parse_flag_value(rest, mut i, "--id", lang) {
+                    .Ok(v) => att_id = v,
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if !is_remove && (rest[i] == "--file" || rest[i].starts_with("--file=")) {
+                match parse_flag_value(rest, mut i, "--file", lang) {
+                    .Ok(v) => file_path = v,
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if !is_remove && (rest[i] == "--name" || rest[i].starts_with("--name=")) {
+                match parse_flag_value(rest, mut i, "--name", lang) {
+                    .Ok(v) => name_opt = .Some(v),
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if rest[i] == "--out" || rest[i].starts_with("--out=") {
+                match parse_flag_value(rest, mut i, "--out", lang) {
+                    .Ok(v) => out_path = v,
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if rest[i].starts_with("-") {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", rest[i].clone(), "Unknown option '${rest[i]}'"), .None)
+            } else if font_path.is_empty() {
+                font_path = rest[i].clone()
+            } else {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("EXTRA_OPERAND", rest[i].clone(), "Unexpected extra argument '${rest[i]}'"), .None)
+            }
+            i += 1
+        }
+
+        if font_path.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPERAND", "font", bglyph.i18n.fmt(lang, "err.missing_arg", ["<font.ttf|font.woff2>"])), .None)
+        }
+        if att_id.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--id", bglyph.i18n.fmt(lang, "err.missing_arg", ["--id"])), .None)
+        }
+        if !is_remove && file_path.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--file", bglyph.i18n.fmt(lang, "err.missing_arg", ["--file"])), .None)
+        }
+        if out_path.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--out", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out"])), .None)
+        }
+
+        if bglyph.attachments.validate_attachment_id(att_id.clone(), "--id", lang) is .Err(d) {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
+        }
+
+        // Pre-check output path does not collide with input or an existing file
+        let flavor = std.path.host_flavor()
+        let norm_in = std.path.normalize_in(flavor, font_path.clone())
+        let norm_out = std.path.normalize_in(flavor, out_path.clone())
+        if norm_in == norm_out || std.text.ascii_lower_str(norm_in) == std.text.ascii_lower_str(norm_out) {
+            return fail_att_cli(
+                json_mode,
+                cmd_label,
+                EXIT_INPUT_ERROR,
+                [bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "OUTPUT_EQUALS_INPUT",
+                    rule_id: att_id,
+                    field: "--out",
+                    message: bglyph.i18n.fmt(lang, "diag.att_out_equals_in", [out_path]),
+                    suggestion: "",
+                }],
+                .None,
+            )
+        }
+        if bglyph.platform.is_symlink_or_reparse(out_path.clone())
+            || (try std.sys.Fs.stat_os(std.path.OsPath.from_str(out_path.clone()))).is_ok()
+            || ((try std.sys.Fs.exists(out_path.clone())).ok() ?? false)
+        {
+            return fail_att_cli(
+                json_mode,
+                cmd_label,
+                EXIT_INPUT_ERROR,
+                [bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "OUTPUT_ALREADY_EXISTS",
+                    rule_id: att_id,
+                    field: "--out",
+                    message: bglyph.i18n.fmt(lang, "diag.att_out_exists", [out_path]),
+                    suggestion: "",
+                }],
+                .None,
+            )
+        }
+
+        let font_bytes = match read_regular_file_for_attachment(font_path.clone(), font_path.clone(), att_id.clone(), limits.max_font_bytes, "font file bytes", lang) {
+            .Ok(b) => b,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+        let container = match bglyph.attachments.parse_font_container_untrusted(font_bytes, font_path.clone(), limits, lang) {
+            .Ok(c) => c,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+        let current_atts = match bglyph.attachments.read_verified_attachment_inputs_from_container(container, limits, lang) {
+            .Ok(list) => list,
+            .Err(diags) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, diags, .None),
+        }
+
+        let next_atts: Vec<bglyph.attachments.AttachmentInput> = []
+        if action == "add" {
+            for existing in current_atts {
+                if existing.id == att_id {
+                    return fail_att_cli(
+                        json_mode,
+                        cmd_label,
+                        EXIT_INPUT_ERROR,
+                        [bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "DUPLICATE_ATTACHMENT_ID",
+                            rule_id: att_id.clone(),
+                            field: "--id",
+                            message: bglyph.i18n.fmt(lang, "diag.att_dup_id", [att_id]),
+                            suggestion: "",
+                        }],
+                        .None,
+                    )
+                }
+            }
+            let payload = match read_regular_file_for_attachment(file_path.clone(), "--file", att_id.clone(), limits.max_single_bytes, "single attachment bytes ($att_id)", lang) {
+                .Ok(b) => b,
+                .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+            }
+            let stored_name = match name_opt {
+                .Some(n) => n,
+                .None => bglyph.attachments.default_stored_name_from_path(file_path),
+            }
+            if bglyph.attachments.validate_stored_filename(stored_name.clone(), att_id.clone(), "--name", lang) is .Err(d) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
+            }
+            next_atts = move current_atts
+            next_atts.push(bglyph.attachments.AttachmentInput {
+                id: att_id.clone(),
+                name: stored_name,
+                data: move payload,
+            })
+        } else if action == "replace" {
+            let found_ix: Option<u64> = .None
+            for ix in 0..current_atts.len() {
+                if current_atts[ix].id == att_id {
+                    found_ix = .Some(ix)
+                    break
+                }
+            }
+            let .Some(target_ix) = found_ix else {
+                return fail_att_cli(
+                    json_mode,
+                    cmd_label,
+                    EXIT_INPUT_ERROR,
+                    [bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "UNKNOWN_ATTACHMENT_ID",
+                        rule_id: att_id.clone(),
+                        field: "--id",
+                        message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [att_id]),
+                        suggestion: "",
+                    }],
+                    .None,
+                )
+            }
+            let payload = match read_regular_file_for_attachment(file_path, "--file", att_id.clone(), limits.max_single_bytes, "single attachment bytes ($att_id)", lang) {
+                .Ok(b) => b,
+                .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+            }
+            let stored_name = match name_opt {
+                .Some(n) => n,
+                .None => current_atts[target_ix].name.clone(),
+            }
+            if bglyph.attachments.validate_stored_filename(stored_name.clone(), att_id.clone(), "--name", lang) is .Err(d) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
+            }
+            next_atts = move current_atts
+            next_atts[target_ix] = bglyph.attachments.AttachmentInput {
+                id: att_id.clone(),
+                name: stored_name,
+                data: move payload,
+            }
+        } else {
+            // remove
+            let found = false
+            for item in move current_atts {
+                if item.id == att_id {
+                    found = true
+                } else {
+                    next_atts.push(move item)
+                }
+            }
+            if !found {
+                return fail_att_cli(
+                    json_mode,
+                    cmd_label,
+                    EXIT_INPUT_ERROR,
+                    [bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "UNKNOWN_ATTACHMENT_ID",
+                        rule_id: att_id.clone(),
+                        field: "--id",
+                        message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [att_id]),
+                        suggestion: "",
+                    }],
+                    .None,
+                )
+            }
+        }
+
+        let (out_bytes, mut_diags) = match bglyph.attachments.rebuild_container_with_attachments(
+            container,
+            next_atts,
+            container.format,
+            limits,
+            lang,
+        ) {
+            .Ok(pair) => pair,
+            .Err(errs) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, errs, .None),
+        }
+
+        if bglyph.attachments.write_new_file_no_overwrite(
+            out_path.clone(),
+            .Some(font_path.clone()),
+            out_bytes,
+            "--out",
+            lang,
+        ) is .Err(d) {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
+        }
+
+        if bglyph.attachments.verify_written_font_attachments_on_disk(out_path.clone(), next_atts, limits, lang) is .Err(vdiags) {
+            let _ = try std.sys.Fs.remove(out_path)
+            return fail_att_cli(json_mode, cmd_label, EXIT_BUILD_FAILED, vdiags, .None)
+        }
+
+        // Sort attachment metadata deterministically by ID for consistent JSON/human output
+        next_atts.sort_by { a, b => a.id.cmp(b.id) }
+        let total_att_bytes: u64 = 0
+        for a in next_atts {
+            total_att_bytes += a.data.len()
+        }
+
+        if json_mode {
+            let dw = std.json.Writer.new()
+            dw.object { mut dw =>
+                dw.field_str("inputFont", font_path)
+                dw.field_str("outputFont", out_path.clone())
+                dw.field_str("format", container.format.as_str())
+                dw.field_u64("outputFontBytes", out_bytes.len())
+                dw.field_bool("hasBgatTable", !next_atts.is_empty())
+                dw.field_bool("verified", true)
+                dw.field_u64("attachmentCount", next_atts.len())
+                dw.field_u64("totalBytes", total_att_bytes)
+                dw.key("attachments")
+                dw.array { mut dw =>
+                    for a in next_atts {
+                        dw.object { mut dw =>
+                            dw.field_str("id", a.id)
+                            dw.field_str("name", a.name)
+                            dw.field_u64("length", a.data.len())
+                            dw.field_str("sha256", bglyph.attachments.sha256_hex(a.data))
+                            dw.field_bool("verified", true)
+                        }
+                    }
+                }
+            }
+            emit_json_envelope(true, cmd_label, EXIT_OK, "", mut_diags, [out_path], .Some(dw.finish()))
+        } else {
+            write_stdout("Wrote '$out_path' (format: ${container.format.as_str()}, ${out_bytes.len()} bytes, ${next_atts.len()} verified attachment(s), $total_att_bytes payload bytes).\n")
+            if !next_atts.is_empty() {
+                write_stdout("${bglyph.i18n.tr(lang, "cli.att.rights_notice")}\n")
+            }
+            print_human_diagnostics(mut_diags, false)
+        }
+        return EXIT_OK
+    }
+
+    fail_att_cli(
+        json_mode,
+        "attachments",
+        EXIT_INPUT_ERROR,
+        single_error("UNKNOWN_SUBCOMMAND", action.clone(), "Unknown attachments subcommand '$action' (expected add, replace, remove, list, verify, or extract)."),
+        .None,
+    )
 }

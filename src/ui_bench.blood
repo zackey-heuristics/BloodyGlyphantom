@@ -91,6 +91,232 @@ priv fn print_stats_row(st: view LatencyStats) needs { std.sys.Stdio } {
     )
 }
 
+/// Generates a benchmark project comparing 0 attachments, multiple attachments (`12` files),
+/// and a large attachment (`8 MiB` binary) on the exact same rule set (`25` rules) to verify
+/// that attachment presence/size adds zero blocking latency to interactive UI editing & tab switches.
+priv fn generate_attachment_bench_project(base_dir: str, label_slug: str, att_count: u64, large_bytes: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    let proj_dir = bglyph.model.host_join(base_dir, "att_bench_$label_slug")
+    let proj_path = generate_benchmark_project(proj_dir.clone(), 25)
+    if att_count == 0 && large_bytes == 0 {
+        return proj_path
+    }
+    let real_dir = bglyph.model.project_dir_of(proj_path.clone())
+    let txt = (try std.sys.Fs.read_text(proj_path.clone())).ok() ?? ""
+    let .Ok(proj) = bglyph.model.parse_project_json(txt, proj_path.clone(), .En) else {
+        return proj_path
+    }
+    let att_dir = bglyph.model.host_join(real_dir, "assets/attachments")
+    let _ = try std.sys.Fs.make_dir_all(att_dir.clone())
+
+    for i in 0..att_count {
+        let fname = "evidence_${i + 1}.bin"
+        let rel = "assets/attachments/$fname"
+        let full = bglyph.model.host_join(att_dir, fname)
+        let sz: u64 = 16384 + i * 2048
+        let buf: Vec<u8> = Vec.with_capacity(sz)
+        for bi in 0..sz {
+            buf.push(((bi * 31 + i * 17) & 0xFF).to_u8())
+        }
+        let _ = try std.sys.Fs.write(full, buf)
+        let linked: Vec<str> = if i % 2 == 0 { ["basement"] } else { [] }
+        proj.attachments.push(bglyph.model.ProjectAttachment {
+            id: "ev_${i + 1}",
+            path: rel,
+            name: fname,
+            rule_ids: move linked,
+            extra_json: [],
+        })
+    }
+
+    if large_bytes > 0 {
+        let lfname = "large_recording.wav"
+        let lrel = "assets/attachments/$lfname"
+        let lfull = bglyph.model.host_join(att_dir, lfname)
+        let lbuf: Vec<u8> = Vec.filled(large_bytes, 0x5A)
+        let _ = try std.sys.Fs.write(lfull, lbuf)
+        proj.attachments.push(bglyph.model.ProjectAttachment {
+            id: "large_rec",
+            path: lrel,
+            name: lfname,
+            rule_ids: ["basement", "plan"],
+            extra_json: [],
+        })
+    }
+
+    let _ = try std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(proj)))
+    proj_path
+}
+
+priv fn run_attachment_comparison_suite(proj_path: str, label: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bglyph.platform.PlatformSys,
+} {
+    write_out_str("\n=== ATTACHMENT UI RESPONSIVENESS COMPARISON: $label ===\n")
+
+    scope {
+        let mailbox = std.sync.Shared.new_mutex(bglyph.gui.WorkerMailbox.new())
+        let wake_ch = std.sync.Channel.new<u8>(1)
+        let wake_sink = wake_ch.sink()
+        let done_ch = std.sync.Channel.new<u8>(1)
+        let done_sink = done_ch.sink()
+
+        let shaper_cfg = bglyph.verify_font.resolve_shaper_env_config()
+        let worker_task = fork {
+            let mb_w = std.sync.Shared.share(mailbox)
+            defer std.sync.Shared.release_mutex(move mb_w)
+            bglyph.gui.run_worker_loop(shaper_cfg, mb_w, wake_ch, done_sink)
+        }
+
+        let s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        s.async_worker_active = true
+        let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        scene.prefer(.Instant)
+        let fake_shell = ui.FakeShell {}
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+
+        // Drain initial preview + initial async attachment stat job
+        let drain_turns: u64 = 0
+        while s.preview_computing && drain_turns < 32 {
+            let _ = done_ch.recv_timeout(10_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            s.pending_main_bitmap = .None
+            s.pending_base_bitmap = .None
+            drain_turns += 1
+        }
+        // Drain one extra worker notification if initial ProjectAttStatJob completed
+        if !s.project.attachments.is_empty() && s.proj_att_stats_map.is_empty() {
+            let _ = done_ch.recv_timeout(5_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+
+        let iters: u64 = 32
+        let rule_n = s.project.rules.len()
+
+        // A. Rule selection, rule text typing, & workspace tab switching (`Rules <-> Attachments`)
+        //    Verify ZERO attachment payload reads & ZERO SHA-256 computations during interactive UI operations!
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        {
+            let sel_ui: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .SelectRule { index: (i + 1) % rule_n }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                sel_ui.push(u_ns)
+            }
+            print_stats_row(summarize_samples("A1. SelectRule [UI frame]   ", sel_ui[0], move sel_ui, s.perf_stats))
+        }
+        {
+            let _ = step_async_turn_and_settle(mut s, .SelectRule { index: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let edit_ui: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .SetRuleTextValue { text: "添付比較入力テスト_${i + 1}" }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                edit_ui.push(u_ns)
+            }
+            print_stats_row(summarize_samples("A2. Rule typing [UI frame]  ", edit_ui[0], move edit_ui, s.perf_stats))
+        }
+        {
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let tab_ui: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let (u_ns, _) = step_async_turn_and_settle(mut s, .SetWorkspaceTab { idx: (i + 1) % 2 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                tab_ui.push(u_ns)
+            }
+            let _ = step_async_turn_and_settle(mut s, .SetWorkspaceTab { idx: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            print_stats_row(summarize_samples("A3. WorkspaceTab switch [UI]", tab_ui[0], move tab_ui, s.perf_stats))
+            write_out_str(
+                "  -> Interactive attachment I/O check: payload_reads=${s.perf_stats.attachment_payload_reads}, sha256_hashes=${s.perf_stats.attachment_sha256_computations}, woff2_builds=${s.perf_stats.woff2_builds}\n",
+            )
+        }
+
+        // B. Separate measurement of background attachment Export (TTF + WOFF2 + post-write verify)
+        //    and Standalone WOFF2 Open + Extract All: UI enqueue latency vs background completion latency!
+        let out_dist = bglyph.model.host_join(bglyph.model.project_dir_of(proj_path), "bench_dist")
+        let t_exp0 = std.perf.now_ns()
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        bglyph.gui.gui_update(mut s, .ExportFontsToPath { out_dir: out_dist.clone() }, mut cmds)
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        let exp_ui_enqueue_ns = std.perf.now_ns() - t_exp0
+
+        while s.export_in_flight_count > 0 {
+            let _ = done_ch.recv_timeout(30_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+        let exp_total_ns = std.perf.now_ns() - t_exp0
+        write_out_str(
+            "  B1. Async Export (TTF+WOFF2+verify): UI frame=${fmt_ms(ns_to_ms(exp_ui_enqueue_ns))} ms | Background completion=${fmt_ms(ns_to_ms(exp_total_ns))} ms\n",
+        )
+
+        if !s.project.attachments.is_empty() {
+            let built_w2 = bglyph.model.host_join(out_dist.clone(), "ArchiveSeven.woff2")
+            let ext_out = bglyph.model.host_join(out_dist, "bench_extracted")
+            bglyph.gui.gui_update(mut s, .SetWorkspaceTab { idx: 1 }, mut cmds)
+            bglyph.gui.gui_update(mut s, .SetAttachmentSubmode { idx: 1 }, mut cmds)
+
+            let t_op0 = std.perf.now_ns()
+            bglyph.gui.open_standalone_font_in_state(mut s, built_w2)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+            let open_ui_ns = std.perf.now_ns() - t_op0
+            while s.standalone_busy {
+                let _ = done_ch.recv_timeout(30_000_000_000)
+                let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            }
+            let open_done_ns = std.perf.now_ns() - t_op0
+
+            bglyph.gui.gui_update(mut s, .SetStandaloneExtractDirInput { text: ext_out }, mut cmds)
+            bglyph.gui.gui_update(mut s, .PlanStandaloneExtract { select_all: true }, mut cmds)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            while s.standalone_busy {
+                let _ = done_ch.recv_timeout(30_000_000_000)
+                let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            }
+
+            let t_ex0 = std.perf.now_ns()
+            bglyph.gui.gui_update(mut s, .ConfirmStandaloneExtract, mut cmds)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+            let ext_ui_ns = std.perf.now_ns() - t_ex0
+            while s.standalone_busy {
+                let _ = done_ch.recv_timeout(30_000_000_000)
+                let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            }
+            let ext_done_ns = std.perf.now_ns() - t_ex0
+
+            write_out_str(
+                "  B2. Standalone WOFF2 Open+Verify:   UI frame=${fmt_ms(ns_to_ms(open_ui_ns))} ms | Background completion=${fmt_ms(ns_to_ms(open_done_ns))} ms\n",
+            )
+            write_out_str(
+                "  B3. Standalone WOFF2 Extract All:   UI frame=${fmt_ms(ns_to_ms(ext_ui_ns))} ms | Background completion=${fmt_ms(ns_to_ms(ext_done_ns))} ms\n",
+            )
+        }
+
+        std.sync.Shared.with_mutex(mailbox) { mut mb =>
+            mb.shutdown = true
+            mb.pending_preview = .None
+            mb.pending_exports.clear()
+            mb.pending_disk_check = .None
+            mb.pending_att_stat = .None
+            mb.pending_standalone_jobs.clear()
+        }
+        wake_sink.close()
+        std.sync.Sink.release(move wake_sink)
+        let _ = worker_task.join_ok()
+        std.sync.Sink.release(move done_sink)
+        std.sync.Channel.release(move wake_ch)
+        std.sync.Channel.release(move done_ch)
+        std.sync.Shared.release_mutex(move mailbox)
+    }
+}
+
 priv fn bench_temp_root() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows {
         if std.sys.Env.var("TEMP") is .Some(t) {
@@ -556,11 +782,19 @@ pub fn main() -> u8 {
 
         let p5 = generate_benchmark_project(bench_root.clone(), 5)
         let p100 = generate_benchmark_project(bench_root.clone(), 100)
-        let p1000 = generate_benchmark_project(bench_root, 1000)
+        let p1000 = generate_benchmark_project(bench_root.clone(), 1000)
 
         run_suite_for_dataset(p5, "Archive Seven (5 rules)")
         run_suite_for_dataset(p100, "Medium Project (100 rules)")
         run_suite_for_dataset(p1000, "Large Project (1000 rules)")
+
+        let att_none = generate_attachment_bench_project(bench_root.clone(), "none", 0, 0)
+        let att_multi = generate_attachment_bench_project(bench_root.clone(), "multi12", 12, 0)
+        let att_large = generate_attachment_bench_project(bench_root, "large8mb", 3, 8_388_608)
+
+        run_attachment_comparison_suite(att_none, "25 Rules / No Attachments (0 files)")
+        run_attachment_comparison_suite(att_multi, "25 Rules / Multiple Attachments (12 files)")
+        run_attachment_comparison_suite(att_large, "25 Rules / Large Attachment (3 files + 8 MiB WAV)")
         0
     }
 }

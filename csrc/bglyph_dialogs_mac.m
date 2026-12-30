@@ -179,3 +179,36 @@ int32_t bglyph_dialog_save_path(
         return (int32_t)n;
     }
 }
+
+int32_t bglyph_copy_clipboard_utf8(const uint8_t *ptr, size_t len) {
+    if (!ptr && len > 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        if (NSApp == nil) {
+            return 0;
+        }
+        NSString *str = (len == 0)
+            ? @""
+            : [[NSString alloc] initWithBytes:ptr length:len encoding:NSUTF8StringEncoding];
+        if (str == nil) {
+            return 0;
+        }
+        __block BOOL ok = NO;
+        dispatch_block_t copyBlock = ^{
+            @autoreleasepool {
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                if (pb != nil) {
+                    [pb clearContents];
+                    ok = [pb setString:str forType:NSPasteboardTypeString];
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            copyBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), copyBlock);
+        }
+        return ok ? 1 : 0;
+    }
+}
