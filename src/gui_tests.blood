@@ -557,7 +557,7 @@ test "instant_segments switches output kind on primary Mouse-Down without double
     }
 }
 
-test "rasterizes brand mark RGBA and PNG app icons from Logo Kit geometry" {
+test "rasterizes brand mark RGBA, full wordmark Dark/Light RGBA, and PNG app icons from Logo Kit geometry" {
     let (mw, mh, mrgba) = bglyph.brand_icon.render_topbar_mark_rgba(56)
     assert mw == 56 && mh == 56 && mrgba.len() == 56 * 56 * 4
     let non_transparent: u64 = 0
@@ -568,8 +568,176 @@ test "rasterizes brand mark RGBA and PNG app icons from Logo Kit geometry" {
     }
     assert non_transparent > 600 && non_transparent < 2600
 
+    let (lw, lh, lrgba) = bglyph.brand_icon.render_topbar_mark_themed_rgba(56, true)
+    assert lw == 56 && lh == 56 && lrgba.len() == 56 * 56 * 4
+
+    // Full wordmark ("BloodyGlyphantom"): verify 1300:153 aspect ratio, crimson B on left, and serif lettering across full width
+    let (wd_w, wd_h, wd_rgba) = bglyph.brand_icon.render_full_wordmark_rgba(650, false)
+    let (wl_w, wl_h, wl_rgba) = bglyph.brand_icon.render_full_wordmark_rgba(650, true)
+    assert wd_w == 650 && wd_h >= 75 && wd_h <= 78
+    assert wl_w == wd_w && wl_h == wd_h
+    let left_b_opaque: u64 = 0
+    let right_text_opaque: u64 = 0
+    let saw_dark_crimson = false
+    let saw_light_plum = false
+    for r in 0..wd_h {
+        let row_off = r.to_u64() * wd_w.to_u64()
+        for c in 0..wd_w {
+            let idx = (row_off + c.to_u64()) * 4
+            if wd_rgba[idx + 3] > 128 {
+                if c < 55 {
+                    left_b_opaque += 1
+                    if wd_rgba[idx] == 255 && wd_rgba[idx + 1] == 69 && wd_rgba[idx + 2] == 97 {
+                        saw_dark_crimson = true
+                    }
+                } else if c > 450 {
+                    right_text_opaque += 1
+                }
+            }
+            if c > 450 && wl_rgba[idx + 3] > 200 {
+                if wl_rgba[idx] == 32 && wl_rgba[idx + 1] == 25 && wl_rgba[idx + 2] == 34 {
+                    saw_light_plum = true
+                }
+            }
+        }
+    }
+    assert left_b_opaque > 200
+    assert right_text_opaque > 300
+    assert saw_dark_crimson
+    assert saw_light_plum
+
     let png128 = bglyph.brand_icon.render_app_tile_png(128, false)
     let png32 = bglyph.brand_icon.render_app_tile_png(32, true)
     assert png128.len() > 200 && png128[0] == 0x89 && png128[1] == 0x50 && png128[2] == 0x4E && png128[3] == 0x47
     assert png32.len() > 100 && png32[0] == 0x89 && png32[1] == 0x50 && png32[2] == 0x4E && png32[3] == 0x47
+}
+
+test "Pattern 06 4-step guided flow, Dark/Light theme switching without font rebuilds, and startup full-logo splash screen" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-p06")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("p06_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        // Fresh launch without project path starts on Step 1 (guided_step == 0)
+        let s_fresh = init_gui_state(.None, .Some(.Ja))
+        assert s_fresh.guided_step == 0
+        assert s_fresh.top_view_mode == 0
+
+        // Opening an existing project lands on Step 2 (guided_step == 1) with Step 1..4 freely clickable
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        assert s.guided_step == 1
+        assert s.top_view_mode == 0
+        let _ = refresh_compiled_preview(mut s)
+
+        let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)
+        scene.prefer(.Instant)
+        let fake_shell = ui.FakeShell {}
+
+        // 1. Startup full-logo splash renders in both Dark and Light modes and skips immediately on click/message
+        s.splash_active = true
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        let .Some(splash_rect) = scene.rect_of(ui.key("root_splash").child("splash_card")) else {
+            assert false
+            return
+        }
+        assert splash_rect.w > 300.0 && splash_rect.h > 80.0
+
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetThemeMode { light: true }, mut cmds)
+        assert s.light_mode
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        // Click splash card to dismiss immediately
+        scene.input_with(
+            mut s,
+            .Down { x: splash_rect.x + 20.0, y: splash_rect.y + 20.0 },
+            gui_draw,
+            { mut st, move m, move c =>
+                gui_update(mut st, move m, mut c)
+                c
+            },
+        )
+        scene.input_with(
+            mut s,
+            .Up { x: splash_rect.x + 20.0, y: splash_rect.y + 20.0 },
+            gui_draw,
+            { mut st, move m, move c =>
+                gui_update(mut st, move m, mut c)
+                c
+            },
+        )
+        assert !s.splash_active
+
+        // 2. Navigate all 4 guided steps + Standalone + Proposals in both Light and Dark modes with ZERO TTF/WOFF2 rebuilds!
+        reset_gui_perf_stats(mut s)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        for step_idx in [0u64, 1u64, 2u64, 3u64] {
+            let step_key = ui.key("root").child("guided_stepper").child("step_card_$step_idx")
+            let .Some(sr) = scene.rect_of(step_key) else { assert false; return }
+            // Mouse-Down switches guided_step immediately (0 ms latency)
+            scene.input_with(
+                mut s,
+                .Down { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 },
+                gui_draw,
+                { mut st, move m, move c =>
+                    gui_update(mut st, move m, mut c)
+                    c
+                },
+            )
+            assert s.guided_step == step_idx
+            scene.input_with(
+                mut s,
+                .Up { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 },
+                gui_draw,
+                { mut st, move m, move c =>
+                    gui_update(mut st, move m, mut c)
+                    c
+                },
+            )
+            // Toggle Light <-> Dark on every step and render full scene
+            gui_update(mut s, .ToggleThemeMode, mut cmds)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        }
+
+        // Auxiliary views (Standalone Unlocker & AI Proposals) render cleanly and return to 4-step studio
+        gui_update(mut s, .SetTopViewMode { mode: 1 }, mut cmds)
+        assert s.top_view_mode == 1 && !is_preview_visible(s)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        gui_update(mut s, .SetTopViewMode { mode: 2 }, mut cmds)
+        assert s.top_view_mode == 2 && is_preview_visible(s)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        // Jump from Step 4 diagnostic directly back to offending rule in Step 2
+        gui_update(mut s, .SetGuidedStep { step: 3 }, mut cmds)
+        assert s.guided_step == 3
+        let target_id = s.project.rules[2].id.clone()
+        gui_update(mut s, .JumpToDiagnosticRule { rule_id: target_id }, mut cmds)
+        assert s.top_view_mode == 0 && s.guided_step == 1 && s.selected_rule_idx == 2
+
+        // 1-click "Test Phrase" sets preview_word to selected rule's trigger
+        gui_update(mut s, .SetPreviewMode { mode_idx: 1 }, mut cmds)
+        gui_update(mut s, .TestSelectedRuleInPreview, mut cmds)
+        assert s.preview_mode == 0
+        assert s.preview_word == s.project.rules[2].input
+
+        assert s.perf_stats.ttf_builds == 0
+        assert s.perf_stats.woff2_builds == 0
+    }
 }

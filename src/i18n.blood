@@ -1220,6 +1220,246 @@ pub fn catalog() -> Vec<Entry> {
             en: "Built font attachment '{0}' protection mode ('{2}') does not match project setting ('{1}').",
             ja: "書き出し済みフォント内の添付 '{0}' の保護モード（'{2}'）がプロジェクト設定（'{1}'）と一致しません。",
         },
+        Entry {
+            key: "gui.splash.tagline",
+            en: "Reactive OpenType Font & Sealed Archive Studio",
+            ja: "特定の言葉に反応する OpenType フォント＆保護添付スタジオ",
+        },
+        Entry {
+            key: "gui.splash.loading",
+            en: "Preparing typeface shaper & live preview... (Click or press Space to skip)",
+            ja: "ベース書体と組版プレビューを準備中...（クリックまたは Space でスキップ）",
+        },
+        Entry {
+            key: "gui.splash.ready",
+            en: "Studio ready — entering workspace (Click to continue)",
+            ja: "準備完了 — ワークスペースを開きます（クリックで開始）",
+        },
+        Entry {
+            key: "gui.theme.to_light",
+            en: "☀ Light",
+            ja: "☀ ライト",
+        },
+        Entry {
+            key: "gui.theme.to_dark",
+            en: "☾ Dark",
+            ja: "☾ ダーク",
+        },
+        Entry {
+            key: "gui.top.standalone_btn",
+            en: "Font Unlocker",
+            ja: "単体フォント解錠",
+        },
+        Entry {
+            key: "gui.top.proposals_btn",
+            en: "AI Proposals",
+            ja: "AI提案",
+        },
+        Entry {
+            key: "gui.top.back_studio",
+            en: "← 4-Step Studio",
+            ja: "← 4ステップ制作に戻る",
+        },
+        Entry {
+            key: "gui.top.stepper_hint",
+            en: "Click any step freely (⌘1–⌘4)",
+            ja: "どのステップへもクリックで自由に戻れます（⌘1〜⌘4）",
+        },
+        Entry {
+            key: "gui.step1.title",
+            en: "Base Typeface",
+            ja: "ベース書体を選ぶ",
+        },
+        Entry {
+            key: "gui.step2.title",
+            en: "Trigger Rules",
+            ja: "反応する言葉を仕込む",
+        },
+        Entry {
+            key: "gui.step3.title",
+            en: "Sealed Attachments",
+            ja: "隠しファイルを封入 (任意)",
+        },
+        Entry {
+            key: "gui.step4.title",
+            en: "Verify & Export",
+            ja: "自動検証して書き出す",
+        },
+        Entry {
+            key: "gui.step1.heading",
+            en: "Step 1: Choose Your Static TrueType (.ttf) Base Font",
+            ja: "ステップ 1：土台にする静的 TrueType フォント（.ttf）を選びます",
+        },
+        Entry {
+            key: "gui.step1.family_label",
+            en: "Derivative Font Family Name",
+            ja: "派生フォント名（書き出されるフォント名）",
+        },
+        Entry {
+            key: "gui.step1.family_hint",
+            en: "Give your generated font a distinct family name from the base font to satisfy Reserved Font Name clauses (such as SIL OFL) and avoid OS font cache collisions.",
+            ja: "SIL OFL 等の予約フォント名条項や OS キャッシュ衝突を避けるため、元のベース書体とは区別できる派生フォント名を設定します。",
+        },
+        Entry {
+            key: "gui.step1.base_label",
+            en: "Base TrueType Font (.ttf)",
+            ja: "土台にするベース書体ファイル（静的 .ttf）",
+        },
+        Entry {
+            key: "gui.step1.pick_ttf",
+            en: "Choose Another TTF...",
+            ja: "別の TTF を選ぶ...",
+        },
+        Entry {
+            key: "gui.step1.specimen_hd",
+            en: "Live Typeface Specimen & License Inheritance",
+            ja: "現在の書体プレビュー＆ライセンス自動継承",
+        },
+        Entry {
+            key: "gui.step1.next",
+            en: "Next: Author Trigger Rules →",
+            ja: "次へ：反応する言葉を仕込む →",
+        },
+        Entry {
+            key: "gui.step2.triggers_hd",
+            en: "Registered Triggers",
+            ja: "登録済みの言葉",
+        },
+        Entry {
+            key: "gui.step2.add_word",
+            en: "+ Add Trigger",
+            ja: "+ 言葉を追加",
+        },
+        Entry {
+            key: "gui.step2.cause_label",
+            en: "When the reader types this literal phrase...",
+            ja: "何を打ったら反応する？（きっかけの言葉）",
+        },
+        Entry {
+            key: "gui.step2.try_btn",
+            en: "Test Phrase",
+            ja: "この語句を試写",
+        },
+        Entry {
+            key: "gui.step2.effect_label",
+            en: "Transform glyphs into...",
+            ja: "何に変える？（出現する内容）",
+        },
+        Entry {
+            key: "gui.step2.kind_text",
+            en: "Text",
+            ja: "文章",
+        },
+        Entry {
+            key: "gui.step2.kind_url",
+            en: "URL",
+            ja: "URL",
+        },
+        Entry {
+            key: "gui.step2.kind_image",
+            en: "Image",
+            ja: "図版",
+        },
+        Entry {
+            key: "gui.step2.kind_qr",
+            en: "QR",
+            ja: "QR",
+        },
+        Entry {
+            key: "gui.step2.rule_ok",
+            en: "✓ Trigger & output glyphs verified against base font (single shaping run)",
+            ja: "✓ この語句と出力字形はベース書体上で正常に発火・収録確認済みです",
+        },
+        Entry {
+            key: "gui.step2.shaper_tip",
+            en: "Web Tip: Bundle examples/browser-unlocker/bglyph-shaper.js to unify Kanji+Kana and CJK+ASCII triggers into a single run across Chrome, Safari, and Firefox.",
+            ja: "Web 掲載ヒント：漢字＋かな混在や日英混在トリガーも、同梱の bglyph-shaper.js を使えば Chrome / Safari / Firefox すべてで単一 run として発火させられます。",
+        },
+        Entry {
+            key: "gui.step2.prev",
+            en: "← 1. Base Typeface",
+            ja: "← ① ベース書体",
+        },
+        Entry {
+            key: "gui.step2.next",
+            en: "Next: Sealed Attachments (Optional) →",
+            ja: "次へ：隠しファイルの封入へ →",
+        },
+        Entry {
+            key: "gui.step2.skip_to_export",
+            en: "Skip to 4. Export →",
+            ja: "④ 書き出しへ進む →",
+        },
+        Entry {
+            key: "gui.step3.banner",
+            en: "Embed hidden audio, PDF, or text files inside the font (BGAT). Display triggers (Step 2) and decryption passphrases are completely independent — or skip straight to Step 4 if no attachments are needed.",
+            ja: "フォント内に秘密の音声・PDF・テキストを封入できます（BGAT）。表示トリガー（ステップ②）と復号パスフレーズは完全に独立しています。添付不要ならそのままステップ④へ進めます。",
+        },
+        Entry {
+            key: "gui.step3.prev",
+            en: "← 2. Trigger Rules",
+            ja: "← ② 反応する言葉",
+        },
+        Entry {
+            key: "gui.step3.next",
+            en: "Next: Auto-Verify & Export →",
+            ja: "次へ：最終チェック＆書き出し →",
+        },
+        Entry {
+            key: "gui.step4.heading",
+            en: "Step 4: Pre-Flight Automated Health Check & Distribution Export",
+            ja: "ステップ 4：書き出し前の自動ヘルスチェック＆配布フォント出力",
+        },
+        Entry {
+            key: "gui.step4.recheck",
+            en: "Re-Validate Now",
+            ja: "詳細再検証を実行",
+        },
+        Entry {
+            key: "gui.step4.jump_edit",
+            en: "Edit Item →",
+            ja: "該当箇所を編集 →",
+        },
+        Entry {
+            key: "gui.step4.export_cta",
+            en: "Choose Folder & Export TTF + WOFF2 (⌘E)",
+            ja: "保存先を選んで TTF + WOFF2 を書き出す (⌘E)",
+        },
+        Entry {
+            key: "gui.step4.export_cta_locked",
+            en: "Enter Passphrases & Export TTF + WOFF2 (⌘E)",
+            ja: "保護パスフレーズを入力して TTF + WOFF2 を書き出す (⌘E)",
+        },
+        Entry {
+            key: "gui.step4.export_quick",
+            en: "Export to This Folder",
+            ja: "この出力先に書き出す",
+        },
+        Entry {
+            key: "gui.step4.prev",
+            en: "← 3. Sealed Attachments",
+            ja: "← ③ 隠しファイルの封入",
+        },
+        Entry {
+            key: "gui.preview.reset_sample",
+            en: "Reset Sample",
+            ja: "サンプル原稿に戻す",
+        },
+        Entry {
+            key: "gui.proposals.refresh",
+            en: "Rescan Folder",
+            ja: "フォルダ再スキャン",
+        },
+        Entry {
+            key: "gui.sa.extract_hd",
+            en: "Extract Embedded Files (No Project or Source Files Required)",
+            ja: "埋め込み添付ファイルの復号・抽出（プロジェクト不要）",
+        },
+        Entry {
+            key: "gui.sa.edit_hd",
+            en: "Modify Standalone Font Attachments & Save As New Font",
+            ja: "単体フォントへの添付追加・変更・新規フォントとして保存",
+        },
     ]
 }
 

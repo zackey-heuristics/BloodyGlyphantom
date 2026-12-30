@@ -1011,17 +1011,52 @@ pub fn load_user_lang_pref() -> Option<bglyph.i18n.Lang> needs { std.sys.Env, st
     bglyph.i18n.Lang.parse_strict(ls)
 }
 
-pub fn save_user_lang_pref(lang: bglyph.i18n.Lang) -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn load_user_light_mode_pref() -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = user_settings_path() else { return .None }
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return .None }
+    let .Some(tv) = root.get_view("theme") else { return .None }
+    let .Some(ts) = tv.as_str() else { return .None }
+    match std.text.ascii_lower_str(ts.trim()) {
+        "light" => .Some(true),
+        "dark" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn write_user_prefs_file(
+    lang_opt: Option<bglyph.i18n.Lang>,
+    light_mode_opt: Option<bool>,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(path) = user_settings_path() else { return false }
-    let parent = host_parent(path)
+    let existing_lang = load_user_lang_pref()
+    let existing_light = load_user_light_mode_pref()
+    let final_lang: Option<bglyph.i18n.Lang> = if lang_opt is .Some(l) { .Some(l) } else { existing_lang }
+    let final_light: Option<bool> = if light_mode_opt is .Some(lm) { .Some(lm) } else { existing_light }
+    let parent = host_parent(path.clone())
     if !parent.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(parent)
     }
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_u64("schemaVersion", 1)
-        w.field_str("lang", lang.code())
+        if final_lang is .Some(fl) {
+            w.field_str("lang", fl.code())
+        }
+        if final_light is .Some(is_light) {
+            w.field_str("theme", if is_light { "light" } else { "dark" })
+        }
     }
     let json = "${w.finish()}\n"
     (try std.sys.Fs.write_atomic(path, std.bytes.of_str(json))).is_ok()
+}
+
+pub fn save_user_lang_pref(lang: bglyph.i18n.Lang) -> bool needs { std.sys.Env, std.sys.Fs } {
+    write_user_prefs_file(.Some(lang), .None)
+}
+
+pub fn save_user_theme_pref(light_mode: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    write_user_prefs_file(.None, .Some(light_mode))
 }

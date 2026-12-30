@@ -107,6 +107,49 @@ priv fn push_ellipse_arc(
     }
 }
 
+priv fn push_initial_b_contours(
+    off_x: f64,
+    off_y: f64,
+    vb_x: f64,
+    vb_y: f64,
+    scale: f64,
+    mut segs: Vec<SegF64>,
+) {
+    let pi: f64 = 3.14159265358979323846
+    // Outer serif capital B
+    push_line(0.0, 0.0, 54.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(54.0, 0.0, 76.0, 0.0, 89.0, 9.0, 89.0, 25.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(89.0, 25.0, 89.0, 36.0, 83.0, 43.0, 74.0, 46.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(74.0, 46.0, 88.0, 49.0, 96.0, 58.0, 96.0, 72.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(96.0, 72.0, 96.0, 90.0, 81.0, 100.0, 59.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(59.0, 100.0, 0.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(0.0, 100.0, 0.0, 94.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(0.0, 94.0, 8.0, 93.0, 10.0, 91.0, 10.0, 84.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(10.0, 84.0, 10.0, 16.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(10.0, 16.0, 10.0, 9.0, 8.0, 7.0, 0.0, 6.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(0.0, 6.0, 0.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+    // Ghost upper counter cutout
+    push_line(32.0, 59.0, 32.0, 35.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(32.0, 35.0, 32.0, 23.0, 40.0, 15.0, 51.0, 15.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(51.0, 15.0, 62.0, 15.0, 70.0, 23.0, 70.0, 35.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(70.0, 35.0, 70.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(70.0, 59.0, 60.5, 52.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(60.5, 52.0, 51.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(51.0, 59.0, 41.5, 52.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_line(41.5, 52.0, 32.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+    // Ghost elliptical eyes
+    push_ellipse_arc(44.0, 35.0, 4.2, 7.5, 0.0, 2.0 * pi, 24, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_ellipse_arc(58.0, 35.0, 4.2, 7.5, 0.0, 2.0 * pi, 24, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+    // Blood drop lower counter cutout
+    push_cubic(51.0, 65.0, 54.0, 70.0, 60.0, 75.0, 60.0, 80.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(60.0, 80.0, 60.0, 85.5, 56.0, 89.0, 51.0, 89.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(51.0, 89.0, 46.0, 89.0, 42.0, 85.5, 42.0, 80.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    push_cubic(42.0, 80.0, 42.0, 75.0, 48.0, 70.0, 51.0, 65.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+}
+
 /// Builds pixel-space line segments for `BloodyGlyphantom-Mark-Dark.svg` (`optical_small == false`)
 /// or `BloodyGlyphantom-Favicon.svg` (`optical_small == true`).
 priv fn build_mark_segments(off_x: f64, off_y: f64, span: f64, optical_small: bool) -> Vec<SegF64> {
@@ -115,40 +158,7 @@ priv fn build_mark_segments(off_x: f64, off_y: f64, span: f64, optical_small: bo
     let scale = span / 112.0
 
     if !optical_small {
-        let vb_x = -8.0
-        let vb_y = -6.0
-        // Outer serif capital B
-        push_line(0.0, 0.0, 54.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(54.0, 0.0, 76.0, 0.0, 89.0, 9.0, 89.0, 25.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(89.0, 25.0, 89.0, 36.0, 83.0, 43.0, 74.0, 46.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(74.0, 46.0, 88.0, 49.0, 96.0, 58.0, 96.0, 72.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(96.0, 72.0, 96.0, 90.0, 81.0, 100.0, 59.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(59.0, 100.0, 0.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(0.0, 100.0, 0.0, 94.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(0.0, 94.0, 8.0, 93.0, 10.0, 91.0, 10.0, 84.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(10.0, 84.0, 10.0, 16.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(10.0, 16.0, 10.0, 9.0, 8.0, 7.0, 0.0, 6.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(0.0, 6.0, 0.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-
-        // Ghost upper counter cutout
-        push_line(32.0, 59.0, 32.0, 35.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(32.0, 35.0, 32.0, 23.0, 40.0, 15.0, 51.0, 15.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(51.0, 15.0, 62.0, 15.0, 70.0, 23.0, 70.0, 35.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(70.0, 35.0, 70.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(70.0, 59.0, 60.5, 52.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(60.5, 52.0, 51.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(51.0, 59.0, 41.5, 52.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_line(41.5, 52.0, 32.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-
-        // Ghost elliptical eyes
-        push_ellipse_arc(44.0, 35.0, 4.2, 7.5, 0.0, 2.0 * pi, 24, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_ellipse_arc(58.0, 35.0, 4.2, 7.5, 0.0, 2.0 * pi, 24, off_x, off_y, vb_x, vb_y, scale, mut segs)
-
-        // Blood drop lower counter cutout
-        push_cubic(51.0, 65.0, 54.0, 70.0, 60.0, 75.0, 60.0, 80.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(60.0, 80.0, 60.0, 85.5, 56.0, 89.0, 51.0, 89.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(51.0, 89.0, 46.0, 89.0, 42.0, 85.5, 42.0, 80.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
-        push_cubic(42.0, 80.0, 42.0, 75.0, 48.0, 70.0, 51.0, 65.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_initial_b_contours(off_x, off_y, -8.0, -6.0, scale, mut segs)
     } else {
         let vb_x = -7.0
         let vb_y = -6.0
@@ -185,6 +195,139 @@ priv fn build_mark_segments(off_x: f64, off_y: f64, span: f64, optical_small: bo
     segs
 }
 
+priv fn skip_svg_seps(d: str, mut pos: u64) {
+    let n = d.len()
+    while pos < n {
+        let b = d.byte(pos)
+        if b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_svg_num_start(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.'
+}
+
+priv fn read_svg_number(d: str, mut pos: u64) -> f64 {
+    skip_svg_seps(d, mut pos)
+    let n = d.len()
+    let neg = false
+    if pos < n && (d.byte(pos) == '-' || d.byte(pos) == '+') {
+        neg = d.byte(pos) == '-'
+        pos += 1
+    }
+    let val: f64 = 0.0
+    while pos < n {
+        let b = d.byte(pos)
+        if b >= '0' && b <= '9' {
+            val = val * 10.0 + (b - '0').to_f64()
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos < n && d.byte(pos) == '.' {
+        pos += 1
+        let place: f64 = 0.1
+        while pos < n {
+            let b = d.byte(pos)
+            if b >= '0' && b <= '9' {
+                val += (b - '0').to_f64() * place
+                place *= 0.1
+                pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    if neg { -val } else { val }
+}
+
+/// Parses an SVG `<path d="...">` string supporting `M`, `L`, `H`, `V`, `Q`, `C`, `Z`
+/// with translation `(tx, ty)` and viewBox transform `(vb_x, vb_y, scale)`.
+priv fn append_svg_path_segments(
+    d: str,
+    tx: f64,
+    ty: f64,
+    off_x: f64,
+    off_y: f64,
+    vb_x: f64,
+    vb_y: f64,
+    scale: f64,
+    mut out: Vec<SegF64>,
+) {
+    let n = d.len()
+    let pos: u64 = 0
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let sub_x: f64 = 0.0
+    let sub_y: f64 = 0.0
+    let cmd: u8 = 0
+
+    while pos < n {
+        skip_svg_seps(d, mut pos)
+        if pos >= n { break }
+        let b = d.byte(pos)
+        if !is_svg_num_start(b) {
+            cmd = b
+            pos += 1
+        }
+        if cmd == 'Z' || cmd == 'z' {
+            push_line(cur_x + tx, cur_y + ty, sub_x + tx, sub_y + ty, off_x, off_y, vb_x, vb_y, scale, mut out)
+            cur_x = sub_x
+            cur_y = sub_y
+            cmd = 0
+            continue
+        }
+        if cmd == 'M' {
+            let nx = read_svg_number(d, mut pos)
+            let ny = read_svg_number(d, mut pos)
+            cur_x = nx
+            cur_y = ny
+            sub_x = nx
+            sub_y = ny
+            cmd = 'L'
+        } else if cmd == 'L' {
+            let nx = read_svg_number(d, mut pos)
+            let ny = read_svg_number(d, mut pos)
+            push_line(cur_x + tx, cur_y + ty, nx + tx, ny + ty, off_x, off_y, vb_x, vb_y, scale, mut out)
+            cur_x = nx
+            cur_y = ny
+        } else if cmd == 'H' {
+            let nx = read_svg_number(d, mut pos)
+            push_line(cur_x + tx, cur_y + ty, nx + tx, cur_y + ty, off_x, off_y, vb_x, vb_y, scale, mut out)
+            cur_x = nx
+        } else if cmd == 'V' {
+            let ny = read_svg_number(d, mut pos)
+            push_line(cur_x + tx, cur_y + ty, cur_x + tx, ny + ty, off_x, off_y, vb_x, vb_y, scale, mut out)
+            cur_y = ny
+        } else if cmd == 'Q' {
+            let cx = read_svg_number(d, mut pos)
+            let cy = read_svg_number(d, mut pos)
+            let nx = read_svg_number(d, mut pos)
+            let ny = read_svg_number(d, mut pos)
+            push_quad(cur_x + tx, cur_y + ty, cx + tx, cy + ty, nx + tx, ny + ty, off_x, off_y, vb_x, vb_y, scale, mut out)
+            cur_x = nx
+            cur_y = ny
+        } else if cmd == 'C' {
+            let c1x = read_svg_number(d, mut pos)
+            let c1y = read_svg_number(d, mut pos)
+            let c2x = read_svg_number(d, mut pos)
+            let c2y = read_svg_number(d, mut pos)
+            let nx = read_svg_number(d, mut pos)
+            let ny = read_svg_number(d, mut pos)
+            push_cubic(cur_x + tx, cur_y + ty, c1x + tx, c1y + ty, c2x + tx, c2y + ty, nx + tx, ny + ty, off_x, off_y, vb_x, vb_y, scale, mut out)
+            cur_x = nx
+            cur_y = ny
+        } else {
+            pos += 1
+        }
+    }
+}
+
 priv fn rasterize_evenodd_hits(size: u32, ss: u32, segs: [SegF64]) -> Vec<u32> {
     let sz = size.to_u64()
     let hits: Vec<u32> = Vec.filled(sz * sz, 0)
@@ -201,7 +344,6 @@ priv fn rasterize_evenodd_hits(size: u32, ss: u32, segs: [SegF64]) -> Vec<u32> {
                 }
             }
             if xs.len() < 2 { continue }
-            // Insertion sort on small scanline intersection array (typically 2..8 crossings)
             for i in 1..xs.len() {
                 let key = xs[i]
                 let j = i
@@ -236,6 +378,88 @@ priv fn rasterize_evenodd_hits(size: u32, ss: u32, segs: [SegF64]) -> Vec<u32> {
     hits
 }
 
+/// Rasterizes a single `<path fill-rule="evenodd">` into a `4x4` subpixel sample bitmask (`u16` per pixel),
+/// bounded tightly to the path's vertical `[y_min, y_max)` span so multi-glyph wordmarks rasterize in `< 1 ms`.
+priv fn rasterize_path_into_mask_4x4(
+    w: u32,
+    h: u32,
+    segs: [SegF64],
+    mut mask_out: [u16],
+) {
+    if segs.is_empty() || w == 0 || h == 0 { return }
+    let min_y = segs[0].y_min
+    let max_y = segs[0].y_max
+    for sg in segs {
+        if sg.y_min < min_y { min_y = sg.y_min }
+        if sg.y_max > max_y { max_y = sg.y_max }
+    }
+    let r0_f = std.f64.max(0.0, std.f64.floor(min_y))
+    let r1_f = std.f64.min(h.to_f64(), std.f64.ceil(max_y))
+    if r0_f >= r1_f { return }
+    let r0 = r0_f.to_u32()
+    let r1 = r1_f.to_u32()
+    let w64 = w.to_u64()
+    let max_x = (w - 1).to_f64()
+    let xs: Vec<f64> = Vec.with_capacity(16)
+
+    for r in r0..r1 {
+        let row_off = r.to_u64() * w64
+        for sy in 0..4u32 {
+            let y_s = r.to_f64() + (sy.to_f64() + 0.5) * 0.25
+            xs.clear()
+            for sg in segs {
+                if sg.y_min <= y_s && y_s < sg.y_max {
+                    xs.push(sg.x_at_min + (y_s - sg.y_min) * sg.slope)
+                }
+            }
+            if xs.len() < 2 { continue }
+            for i in 1..xs.len() {
+                let key = xs[i]
+                let j = i
+                while j > 0 && xs[j - 1] > key {
+                    xs[j] = xs[j - 1]
+                    j -= 1
+                }
+                xs[j] = key
+            }
+            let pairs = xs.len() / 2
+            let row_bit_base = sy * 4
+            for p in 0..pairs {
+                let xa = xs[p * 2]
+                let xb = xs[p * 2 + 1]
+                let c0_f = std.f64.max(0.0, std.f64.floor(xa))
+                let c1_f = std.f64.min(max_x, std.f64.ceil(xb))
+                if c0_f <= c1_f {
+                    let c0 = c0_f.to_u32()
+                    let c1 = c1_f.to_u32()
+                    for c in c0..=c1 {
+                        let bits: u16 = 0
+                        for sx in 0..4u32 {
+                            let x_s = c.to_f64() + (sx.to_f64() + 0.5) * 0.25
+                            if xa <= x_s && x_s < xb {
+                                bits |= 1u16 << (row_bit_base + sx).to_u16()
+                            }
+                        }
+                        if bits != 0 {
+                            mask_out[row_off + c.to_u64()] |= bits
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn popcount_u16(val: u16) -> u32 {
+    let v = val
+    let cnt: u32 = 0
+    while v != 0 {
+        v &= v - 1
+        cnt += 1
+    }
+    cnt
+}
+
 priv fn rounded_rect_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64) -> f64 {
     let cx = (x0 + x1) * 0.5
     let cy = (y0 + y1) * 0.5
@@ -250,8 +474,9 @@ priv fn rounded_rect_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r
     outside + inside - radius
 }
 
-/// Renders a crisp transparent-background `#FF4561` brand mark RGBA bitmap for the native GUI topbar.
-pub fn render_topbar_mark_rgba(size: u32) -> (u32, u32, Vec<u8>) {
+/// Renders a crisp transparent-background brand mark RGBA bitmap for the native GUI topbar
+/// (`#D31338` in Light Mode matching `BloodyGlyphantom-Mark.svg`, `#FF4561` in Dark Mode matching `BloodyGlyphantom-Mark-Dark.svg`).
+pub fn render_topbar_mark_themed_rgba(size: u32, light_mode: bool) -> (u32, u32, Vec<u8>) {
     let eff = if size < 16 { 16u32 } else { size }
     let segs = build_mark_segments(0.0, 0.0, eff.to_f64(), eff <= 32)
     let ss: u32 = 4
@@ -260,6 +485,11 @@ pub fn render_topbar_mark_rgba(size: u32) -> (u32, u32, Vec<u8>) {
     let total = (eff.to_u64() * eff.to_u64()) * 4
     let rgba: Vec<u8> = Vec.filled(total, 0)
     let out = rgba.slice_mut(0, total)
+    let (cr, cg, cb): (u8, u8, u8) = if light_mode {
+        (0xD3u8, 0x13u8, 0x38u8)
+    } else {
+        (0xFFu8, 0x45u8, 0x61u8)
+    }
 
     for i in 0..(eff.to_u64() * eff.to_u64()) {
         let h = hits[i]
@@ -267,13 +497,115 @@ pub fn render_topbar_mark_rgba(size: u32) -> (u32, u32, Vec<u8>) {
             let cov = h.to_f64() / denom
             let a = std.f64.min(255.0, std.f64.round(cov * 255.0)).to_u8()
             let base = i * 4
-            out[base] = 0xFF
-            out[base + 1] = 0x45
-            out[base + 2] = 0x61
+            out[base] = cr
+            out[base + 1] = cg
+            out[base + 2] = cb
             out[base + 3] = a
         }
     }
     (eff, eff, move rgba)
+}
+
+/// Renders the Dark-mode `#FF4561` topbar brand mark RGBA bitmap.
+pub fn render_topbar_mark_rgba(size: u32) -> (u32, u32, Vec<u8>) {
+    render_topbar_mark_themed_rgba(size, false)
+}
+
+/// Renders the complete `BloodyGlyphantom` full wordmark logo (`viewBox="-9 -12 1300 153"`)
+/// from `BloodyGlyphantom.svg` (`light_mode == true`: `#D31338` `B` + `#201922` serif lettering)
+/// or `BloodyGlyphantom-Dark.svg` (`light_mode == false`: `#FF4561` `B` + `#FFF9F0` serif lettering)
+/// with 4x4 supersampled anti-aliasing on a transparent RGBA canvas.
+pub fn render_full_wordmark_rgba(target_w: u32, light_mode: bool) -> (u32, u32, Vec<u8>) {
+    let w = if target_w < 260 { 260u32 } else { target_w }
+    let h = std.f64.max(24.0, std.f64.round(w.to_f64() * 153.0 / 1300.0)).to_u32()
+    let vb_x = -9.0
+    let vb_y = -12.0
+    let scale = w.to_f64() / 1300.0
+    let px_count = w.to_u64() * h.to_u64()
+
+    // Layer 1: Capital B with ghost and blood-drop cutouts
+    let b_mask_vec: Vec<u16> = Vec.filled(px_count, 0)
+    {
+        let b_segs: Vec<SegF64> = Vec.with_capacity(256)
+        push_initial_b_contours(0.0, 0.0, vb_x, vb_y, scale, mut b_segs)
+        let b_mut = b_mask_vec.slice_mut(0, px_count)
+        rasterize_path_into_mask_4x4(w, h, b_segs, mut b_mut)
+    }
+
+    // Layer 2: 15 custom serif letters ("loodyGlyphantom", group translate(100, 0))
+    let letters: [(f64, str); 15] = [
+        (0.0, "M0 100V94Q9 93 9 85V17L0 12V7L28 -3H31V85Q31 93 41 94V100Z"),
+        (44.0, "M37 26C59 26 74 41 74 64C74 87 59 102 37 102C15 102 0 87 0 64C0 41 15 26 37 26ZM36 34C27 34 24 44 24 60C24 81 28 94 38 94C47 94 50 84 50 68C50 47 46 34 36 34Z"),
+        (123.0, "M37 26C59 26 74 41 74 64C74 87 59 102 37 102C15 102 0 87 0 64C0 41 15 26 37 26ZM36 34C27 34 24 44 24 60C24 81 28 94 38 94C47 94 50 84 50 68C50 47 46 34 36 34Z"),
+        (202.0, "M49 33V17L39 12V7L68 -3H71V83Q71 90 80 91V96L53 102H50L49 93C44 99 37 102 29 102C12 102 0 88 0 66C0 42 15 26 35 26Q44 26 49 33ZM49 43Q45 36 38 36C28 36 24 47 24 64C24 81 29 90 38 90Q44 90 49 84Z"),
+        (280.5, "M0 28H42V34C35 35 34 37 36 43L49 77L61 43C63 37 61 35 54 34V28H82V34C77 35 75 37 72 44L47 107C40 125 33 132 20 132C10 132 4 127 4 120C4 114 8 110 14 110C21 110 23 116 29 117Q33 116 38 103L11 43C8 36 6 35 0 34Z"),
+        (368.5, "M92 33H85C80 15 71 7 58 7C39 7 28 22 28 51C28 80 39 93 57 93Q65 93 70 89V65C70 58 68 56 55 55V48H101V55Q93 56 93 64V94C84 98 69 102 54 102C20 102 0 82 0 51C0 21 22 -2 55 -2C69 -2 83 1 91 5Z"),
+        (473.5, "M0 100V94Q9 93 9 85V17L0 12V7L28 -3H31V85Q31 93 41 94V100Z"),
+        (511.5, "M0 28H42V34C35 35 34 37 36 43L49 77L61 43C63 37 61 35 54 34V28H82V34C77 35 75 37 72 44L47 107C40 125 33 132 20 132C10 132 4 127 4 120C4 114 8 110 14 110C21 110 23 116 29 117Q33 116 38 103L11 43C8 36 6 35 0 34Z"),
+        (597.5, "M0 130V124Q9 123 9 115V46L0 41V36L28 26H31V37C36 30 44 26 53 26C70 26 80 41 80 62C80 86 66 102 46 102Q36 102 31 97V115Q31 123 43 124V130ZM31 88Q35 94 42 94C51 94 56 83 56 66C56 49 52 39 43 39Q37 39 31 46Z"),
+        (681.0, "M0 100V94Q9 93 9 85V17L0 12V7L28 -3H31V38C37 31 45 26 55 26C69 26 75 35 75 51V85Q75 93 83 94V100H45V94Q53 93 53 85V54Q53 40 44 40Q37 40 31 47V85Q31 93 39 94V100Z"),
+        (766.0, "M68 89L72 94C68 99 62 102 54 102Q41 102 39 91C34 98 27 102 18 102C7 102 0 95 0 84C0 68 16 62 39 56V48C39 38 37 34 31 34C26 34 24 37 23 44C22 51 19 54 13 54C7 54 3 50 3 44C3 34 16 26 34 26C53 26 61 33 61 50V82Q61 94 68 89ZM39 64C27 67 22 72 22 81Q22 91 29 91Q34 91 39 84Z"),
+        (841.0, "M0 100V94Q9 93 9 85V46L0 41V36L28 26H31V38C37 31 45 26 55 26C69 26 75 35 75 51V85Q75 93 83 94V100H45V94Q53 93 53 85V54Q53 40 44 40Q37 40 31 47V85Q31 93 39 94V100Z"),
+        (924.0, "M9 37H0V30C10 26 18 19 25 8H31V28H49V37H31V79C31 89 37 92 48 86L51 92C45 99 38 102 28 102C15 102 9 95 9 81Z"),
+        (977.0, "M37 26C59 26 74 41 74 64C74 87 59 102 37 102C15 102 0 87 0 64C0 41 15 26 37 26ZM36 34C27 34 24 44 24 60C24 81 28 94 38 94C47 94 50 84 50 68C50 47 46 34 36 34Z"),
+        (1056.0, "M0 100V94Q9 93 9 85V46L0 41V36L28 26H31V38C37 31 45 26 55 26Q69 26 73 39C80 31 88 26 98 26C112 26 118 35 118 51V85Q118 93 126 94V100H88V94Q96 93 96 85V54Q96 40 87 40Q80 40 75 47V85Q75 93 82 94V100H45V94Q53 93 53 85V54Q53 40 44 40Q37 40 31 47V85Q31 93 39 94V100Z"),
+    ]
+    let t_mask_vec: Vec<u16> = Vec.filled(px_count, 0)
+    {
+        let t_mut = t_mask_vec.slice_mut(0, px_count)
+        let l_segs: Vec<SegF64> = Vec.with_capacity(256)
+        for pair in letters {
+            l_segs.clear()
+            append_svg_path_segments(pair.1, 100.0 + pair.0, 0.0, 0.0, 0.0, vb_x, vb_y, scale, mut l_segs)
+            rasterize_path_into_mask_4x4(w, h, l_segs, mut t_mut)
+        }
+    }
+
+    let (br, bg, bb): (f64, f64, f64) = if light_mode {
+        (211.0, 19.0, 56.0) // #D31338
+    } else {
+        (255.0, 69.0, 97.0) // #FF4561
+    }
+    let (tr_c, tg_c, tb_c): (f64, f64, f64) = if light_mode {
+        (32.0, 25.0, 34.0) // #201922
+    } else {
+        (255.0, 249.0, 240.0) // #FFF9F0
+    }
+
+    let rgba: Vec<u8> = Vec.filled(px_count * 4, 0)
+    let out = rgba.slice_mut(0, px_count * 4)
+    for i in 0..px_count {
+        let bm = b_mask_vec[i]
+        let tm = t_mask_vec[i]
+        if bm == 0 && tm == 0 { continue }
+        let base = i * 4
+        if tm == 0 {
+            let cov = popcount_u16(bm).to_f64() / 16.0
+            out[base] = br.to_u8()
+            out[base + 1] = bg.to_u8()
+            out[base + 2] = bb.to_u8()
+            out[base + 3] = std.f64.min(255.0, std.f64.round(cov * 255.0)).to_u8()
+        } else if bm == 0 {
+            let cov = popcount_u16(tm).to_f64() / 16.0
+            out[base] = tr_c.to_u8()
+            out[base + 1] = tg_c.to_u8()
+            out[base + 2] = tb_c.to_u8()
+            out[base + 3] = std.f64.min(255.0, std.f64.round(cov * 255.0)).to_u8()
+        } else {
+            let union_cnt = popcount_u16(bm | tm).to_f64()
+            let t_cnt = popcount_u16(tm).to_f64()
+            let b_only_cnt = popcount_u16(bm & (tm ^ 0xFFFFu16)).to_f64()
+            let w_sum = t_cnt + b_only_cnt
+            let mix_r = (tr_c * t_cnt + br * b_only_cnt) / w_sum
+            let mix_g = (tg_c * t_cnt + bg * b_only_cnt) / w_sum
+            let mix_b = (tb_c * t_cnt + bb * b_only_cnt) / w_sum
+            out[base] = std.f64.round(mix_r).to_u8()
+            out[base + 1] = std.f64.round(mix_g).to_u8()
+            out[base + 2] = std.f64.round(mix_b).to_u8()
+            out[base + 3] = std.f64.min(255.0, std.f64.round((union_cnt / 16.0) * 255.0)).to_u8()
+        }
+    }
+    (w, h, move rgba)
 }
 
 /// Renders the `#201922` rounded-square app icon tile (`#FF4561` mark) into an in-memory PNG
