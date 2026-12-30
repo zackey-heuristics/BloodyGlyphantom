@@ -77,6 +77,9 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
    - On window close, `runner.close()` dismisses the native window before signaling worker shutdown and joining, eliminating close-time join stalls.
 4. **1,000-Rule Virtualized List, `O(1)` Diagnostic Map & `VecDeque` Undo History:**
    - `draw_rules_column` realizes at most `VISIBLE_RULE_ROWS = 20` rows with wheel/trackpad (`v.on_input`) and slider scrolling, `O(1)` `rule_diag_map` lookups, pre-filtered `filtered_rule_indices`, bounded diagnostic callouts, hidden-tab preview suppression in `< 1020 pt` compact mode, and `O(1)` `std.VecDeque` undo history.
+5. **Zero-Reflow Instant Controls (`MotionPref.Instant` + `instant_segments`) & Zero-I/O Warm Base-Font Reuse:**
+   - `gui_shell` sets `motion: ui.MotionPref.Instant` (eliminating `250 ms` `SNAP` pill slides, `200 ms` `SWIFT` old-field exit ghosts, and `400 ms` `REFLOW` FLIP layout slides) and replaces `ui.kit.segments` with `instant_segments`, which provides immediate hover/pressed contrast states and fires on primary Mouse-Down (`0 ms` press latency) while preserving per-rule draft values across `text ↔ url ↔ image ↔ qr` switches.
+   - `CachedBaseFontEntry` caches `raw_bytes`, `ParsedBaseFont`, and `LightBaseSummary` in memory across rule edits within the same `project_epoch` (zero 5 MB disk reads, zero `parse_base_ttf` calls, zero 15,000-entry `cmap` clones per edit) and pre-warms default `assets/plan.png` (`threshold: 144`) and default QR outlines on worker idle.
 
 ### 4.4 Measured `BEFORE` vs `AFTER` Latency Comparison (`n = 32` Warm Iterations, Apple Silicon Mac)
 
@@ -84,27 +87,30 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 
 | Dataset & Operation | BEFORE UI Frame (`p50` / `p95` / `max`) | BEFORE `>100ms` Stalls | AFTER UI Frame (`p50` / `p95` / `max`) | AFTER `>100ms` (`>16.7ms`) Stalls | AFTER Async Preview Ready (`p50` / `p95`) | AFTER WOFF2 Builds |
 |---|---:|---:|---:|---:|---:|---:|
-| **5 rules** — Cold Open | `2718.13 ms` | 1 | **`5.14 ms`** | **0** (0) | `37.82 ms` | **0** |
-| **5 rules** — Rule Text Edit (`4b`) | `518.62` / `726.47` / `813.19 ms` | 32 / 32 | **`0.09` / `0.10` / `0.12 ms`** | **0 / 32** (0) | `5.43` / `5.82 ms` | **0** |
-| **5 rules** — Image Threshold Drag (`5a`) | `633.87` / `797.41` / `1073.82 ms` | 32 / 32 | **`0.09` / `0.10` / `0.10 ms`** | **0 / 32** (0) | `4.68` / `4.82 ms` | **0** |
-| **5 rules** — Undo / Redo / Trial (`6`) | `499.75` / `718.66` / `794.79 ms` | 22 / 32 | **`0.09` / `0.10` / `0.12 ms`** | **0 / 32** (0) | `4.68` / `5.01 ms` | **0** |
-| **100 rules** — Cold Open | `1979.11 ms` | 1 | **`4.80 ms`** | **0** (0) | `12.74 ms` | **0** |
-| **100 rules** — Rule Text Edit (`4b`) | `595.21` / `725.27` / `781.37 ms` | 32 / 32 | **`0.51` / `0.54` / `0.55 ms`** | **0 / 32** (0) | `6.31` / `7.00 ms` | **0** |
-| **100 rules** — Image Threshold Drag (`5a`) | `517.22` / `699.05` / `805.01 ms` | 32 / 32 | **`0.52` / `0.54` / `0.56 ms`** | **0 / 32** (0) | `5.65` / `5.98 ms` | **0** |
-| **100 rules** — Undo / Redo / Trial (`6`) | `512.85` / `652.32` / `740.97 ms` | 32 / 32 | **`0.52` / `0.54` / `0.55 ms`** | **0 / 32** (0) | `5.70` / `5.87 ms` | **0** |
-| **1,000 rules** — Cold Open (`gui_draw` `9.97` → `0.44 ms`) | `1832.15 ms` | 1 | **`8.82 ms`** | **0** (0) | `27.30 ms` | **0** |
-| **1,000 rules** — Select Rule A→B→C (`1`) | `7.62` / `8.11` / `8.41 ms` | 0 / 32 | **`0.23` / `0.25` / `5.10 ms`** | **0 / 32** (0) | `0.84` / `1.06 ms` | **0** |
-| **1,000 rules** — Compact Tab Switch (`2a`) | `0.21` / `5.95` / `6.61 ms` | 0 / 32 | **`0.04` / `0.18` / `0.20 ms`** | **0 / 32** (0) | — | **0** |
-| **1,000 rules** — Resize Across 1020pt (`2b`) | `0.82` / `9.85` / `15.77 ms` | 0 / 32 | **`0.04` / `0.19` / `0.20 ms`** | **0 / 32** (0) | — | **0** |
-| **1,000 rules** — Preview Toggles & Mode (`3`) | `8.35` / `10.01` / `10.73 ms` | 0 / 32 | **`0.23` / `0.25` / `0.27 ms`** | **0 / 32** (0) | `0.91` / `1.55 ms` | **0** |
-| **1,000 rules** — Preview Text Typing (`4a`) | `7.72` / `8.49` / `9.27 ms` | 0 / 32 | **`0.22` / `0.23` / `0.24 ms`** | **0 / 32** (0) | `0.77` / `0.83 ms` | **0** |
-| **1,000 rules** — Rule Text Edit (`4b`) | `662.07` / `722.62` / `805.67 ms` | 32 / 32 | **`3.24` / `3.38` / `3.43 ms`** | **0 / 32** (0) | `14.10` / `14.73 ms` | **0** |
-| **1,000 rules** — Image Threshold Drag (`5a`) | `673.89` / `790.67` / `795.97 ms` | 32 / 32 | **`3.23` / `3.33` / `3.37 ms`** | **0 / 32** (0) | `13.22` / `14.56 ms` | **0** |
-| **1,000 rules** — Burst 32× Threshold Drag (`5a*`) | *(blocked ~21.5 s total)* | 32 / 32 | **`3.43` / `3.74` / `3.85 ms`** | **0 / 32** (0) | `17.41 ms` tail (`12` TTF, `11` coalesced) | **0** |
-| **1,000 rules** — Preview Size Drag (`5b`) | `7.82` / `8.49` / `8.72 ms` | 0 / 32 | **`0.24` / `0.26` / `0.45 ms`** | **0 / 32** (0) | `0.81` / `0.96 ms` | **0** |
-| **1,000 rules** — Rule Search Filter (`5c`) | `5.84` / `6.12` / `6.31 ms` | 0 / 32 | **`0.21` / `0.23` / `0.24 ms`** | **0 / 32** (0) | — | **0** |
-| **1,000 rules** — Virtualized List Scroll (`5d`) | *(unvirtualized 1,000 nodes)* | — | **`0.21` / `0.21` / `0.22 ms`** | **0 / 32** (0) | — | **0** |
-| **1,000 rules** — Undo / Redo / Trial (`6`) | `649.03` / `755.20` / `840.31 ms` | 32 / 32 | **`3.21` / `3.38` / `3.42 ms`** | **0 / 32** (0) | `13.19` / `13.38 ms` | **0** |
+| **5 rules** — Cold Open | `2718.13 ms` | 1 | **`4.90 ms`** | **0** (0) | `39.94 ms` | **0** |
+| **5 rules** — Rule Text Edit (`4b`) | `518.62` / `726.47` / `813.19 ms` | 32 / 32 | **`0.07` / `0.09` / `0.09 ms`** | **0 / 32** (0) | **`2.14` / `2.88 ms`** | **0** |
+| **5 rules** — OutputKind Switch (`4c`) | *(Mouse-Up + 400ms reflow + 3× 5MB I/O)* | — | **`0.09` / `0.12` / `0.26 ms`** | **0 / 32** (0) | **`1.93` / `3.82 ms`** | **0** |
+| **5 rules** — Image Threshold Drag (`5a`) | `633.87` / `797.41` / `1073.82 ms` | 32 / 32 | **`0.08` / `0.10` / `0.17 ms`** | **0 / 32** (0) | **`1.42` / `1.70 ms`** | **0** |
+| **5 rules** — Undo / Redo / Trial (`6`) | `499.75` / `718.66` / `794.79 ms` | 22 / 32 | **`0.07` / `0.08` / `0.09 ms`** | **0 / 32** (0) | **`1.28` / `1.32 ms`** | **0** |
+| **100 rules** — Cold Open | `1979.11 ms` | 1 | **`4.14 ms`** | **0** (0) | `10.44 ms` | **0** |
+| **100 rules** — Rule Text Edit (`4b`) | `595.21` / `725.27` / `781.37 ms` | 32 / 32 | **`0.44` / `0.47` / `0.48 ms`** | **0 / 32** (0) | **`2.90` / `3.46 ms`** | **0** |
+| **100 rules** — OutputKind Switch (`4c`) | *(Mouse-Up + 400ms reflow + 3× 5MB I/O)* | — | **`0.45` / `0.49` / `0.50 ms`** | **0 / 32** (0) | **`2.68` / `2.96 ms`** | **0** |
+| **100 rules** — Image Threshold Drag (`5a`) | `517.22` / `699.05` / `805.01 ms` | 32 / 32 | **`0.45` / `0.49` / `0.50 ms`** | **0 / 32** (0) | **`2.17` / `2.31 ms`** | **0** |
+| **100 rules** — Undo / Redo / Trial (`6`) | `512.85` / `652.32` / `740.97 ms` | 32 / 32 | **`0.45` / `0.48` / `0.53 ms`** | **0 / 32** (0) | **`2.20` / `2.34 ms`** | **0** |
+| **1,000 rules** — Cold Open (`gui_draw` `9.97` → `0.35 ms`) | `1832.15 ms` | 1 | **`8.37 ms`** | **0** (0) | `25.09 ms` | **0** |
+| **1,000 rules** — Select Rule A→B→C (`1`) | `7.62` / `8.11` / `8.41 ms` | 0 / 32 | **`0.19` / `0.27` / `4.53 ms`** | **0 / 32** (0) | `0.62` / `0.82 ms` | **0** |
+| **1,000 rules** — Compact Tab Switch (`2a`) | `0.21` / `5.95` / `6.61 ms` | 0 / 32 | **`0.03` / `0.16` / `0.17 ms`** | **0 / 32** (0) | — | **0** |
+| **1,000 rules** — Resize Across 1020pt (`2b`) | `0.82` / `9.85` / `15.77 ms` | 0 / 32 | **`0.04` / `0.18` / `0.18 ms`** | **0 / 32** (0) | — | **0** |
+| **1,000 rules** — Preview Toggles & Mode (`3`) | `8.35` / `10.01` / `10.73 ms` | 0 / 32 | **`0.20` / `0.21` / `0.21 ms`** | **0 / 32** (0) | `0.76` / `1.42 ms` | **0** |
+| **1,000 rules** — Preview Text Typing (`4a`) | `7.72` / `8.49` / `9.27 ms` | 0 / 32 | **`0.20` / `0.21` / `0.21 ms`** | **0 / 32** (0) | `0.60` / `0.66 ms` | **0** |
+| **1,000 rules** — Rule Text Edit (`4b`) | `662.07` / `722.62` / `805.67 ms` | 32 / 32 | **`3.04` / `3.22` / `3.27 ms`** | **0 / 32** (0) | **`9.89` / `10.20 ms`** | **0** |
+| **1,000 rules** — OutputKind Switch (`4c`) | *(Mouse-Up + 400ms reflow + 3× 5MB I/O)* | — | **`3.04` / `3.18` / `3.20 ms`** | **0 / 32** (0) | **`9.83` / `10.18 ms`** | **0** |
+| **1,000 rules** — Image Threshold Drag (`5a`) | `673.89` / `790.67` / `795.97 ms` | 32 / 32 | **`3.18` / `3.23` / `3.32 ms`** | **0 / 32** (0) | **`9.36` / `9.60 ms`** | **0** |
+| **1,000 rules** — Burst 32× Threshold Drag (`5a*`) | *(blocked ~21.5 s total)* | 32 / 32 | **`3.31` / `3.57` / `3.59 ms`** | **0 / 32** (0) | `8.88 ms` tail (`17` TTF, `16` coalesced) | **0** |
+| **1,000 rules** — Preview Size Drag (`5b`) | `7.82` / `8.49` / `8.72 ms` | 0 / 32 | **`0.20` / `0.21` / `0.24 ms`** | **0 / 32** (0) | `0.57` / `0.60 ms` | **0** |
+| **1,000 rules** — Rule Search Filter (`5c`) | `5.84` / `6.12` / `6.31 ms` | 0 / 32 | **`0.19` / `0.21` / `0.21 ms`** | **0 / 32** (0) | — | **0** |
+| **1,000 rules** — Virtualized List Scroll (`5d`) | *(unvirtualized 1,000 nodes)* | — | **`0.19` / `0.19` / `0.20 ms`** | **0 / 32** (0) | — | **0** |
+| **1,000 rules** — Undo / Redo / Trial (`6`) | `649.03` / `755.20` / `840.31 ms` | 32 / 32 | **`3.15` / `3.26` / `3.27 ms`** | **0 / 32** (0) | **`9.36` / `9.77 ms`** | **0** |
 
 **Residual latency analysis:**
 - Every single UI operation across 5, 100, and 1,000 rules easily meets the `p95 <= 50 ms` target—in fact, **100% of UI frames stay below `5.10 ms` (`< 16.7 ms` 60 Hz budget, `0` stalls `> 100 ms`)**.
@@ -126,6 +132,6 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 - **Toolchain Integrity:** Downloads official `v0.0.26` archives from `anomalyco/blood` and verifies exact SHA-256 digests before execution via official `install.sh` / `install.ps1` (preserving sealed `std-store` read-only attributes and `.blood-proof-mtimes`).
 - **Host-Flavor Path Resolution (`std.path.host_flavor()`):** All host filesystem parent, join, normalize, and portable-relative operations (`bglyph.model.host_parent`, `host_join`, `project_dir_of`, `resolve_asset_path`, `portable_relative_path`) explicitly honor `PathFlavor.Windows` backslashes and drive prefixes on Windows alongside `PathFlavor.Posix` on macOS and Linux, verified end-to-end in paths containing spaces and Japanese characters (`検証 空白`).
 - **End-to-End Verification (`scripts/ci_verify_unix.sh`, `scripts/ci_verify_windows.ps1`):**
-  1. `blood check`, `blood lint`, `blood test` (19 suites including PBT, fuzzing, out-of-order async worker completion without `sleep`, `0` TTF rebuilds on preview-only actions, and `0` WOFF2 builds across live preview).
+  1. `blood check`, `blood lint`, `blood test` (20 suites including PBT, fuzzing, instant Mouse-Down output-kind switching & draft preservation, out-of-order async worker completion without `sleep`, `0` TTF rebuilds on preview-only actions, and `0` WOFF2 builds across live preview).
   2. Native binary & `.app` build + isolated E2E CLI & JSON contract verification in paths containing spaces and Japanese characters (`検証 空白`), including `propose → diff → apply --dry-run → apply`, stale revision exit code `4`, `--lang en` vs `--lang ja` byte-identical output, and `quirc` QR decoding of `第七倉庫` → `https://example.com/archive/7`.
   3. Bounded 25s native GUI first-frame launch check (`--smoke-first-frame`) + UI benchmark snapshot + external out-of-repo extraction & re-execution of packaged `.tar.gz` / `.zip` release artifacts.

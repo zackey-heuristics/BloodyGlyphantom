@@ -168,17 +168,40 @@ pub struct DiskCheckResult {
     pub changed_disk_revision: Option<str>
 }
 
+@derive(Eq, Show)
+pub struct RuleOutputDraft {
+    pub text_val: Option<str>
+    pub url_val: Option<str>
+    pub image_path: Option<str>
+    pub image_threshold: Option<u8>
+    pub qr_val: Option<str>
+    pub qr_ecc: Option<bglyph.qr.QrEcc>
+}
+
+pub fn RuleOutputDraft.empty() -> RuleOutputDraft {
+    RuleOutputDraft {
+        text_val: .None,
+        url_val: .None,
+        image_path: .None,
+        image_threshold: .None,
+        qr_val: .None,
+        qr_ecc: .None,
+    }
+}
+
 pub struct PreviewWorkerCtx {
     pub shaper_cfg: bglyph.verify_font.ShaperEnvConfig
     pub compile_cache: bglyph.compiler.CompileCache
     pub cached_epoch: u64
     pub cached_rules_gen: u64
+    pub prewarmed_epoch: u64
+    pub last_project_dir: str
+    pub sent_base_epoch: u64
+    pub sent_base_digest: str
     pub cached_compile_ok: bool
     pub cached_error_msg: str
     pub cached_diagnostics: Vec<bglyph.model.Diagnostic>
-    pub cached_light_base: Option<bglyph.compiler.LightBaseSummary>
     pub cached_ttf_bytes: Option<Vec<u8>>
-    pub cached_base_ttf_bytes: Option<Vec<u8>>
 }
 
 pub fn PreviewWorkerCtx.new_with_cfg(move shaper_cfg: bglyph.verify_font.ShaperEnvConfig) -> PreviewWorkerCtx {
@@ -187,12 +210,14 @@ pub fn PreviewWorkerCtx.new_with_cfg(move shaper_cfg: bglyph.verify_font.ShaperE
         compile_cache: bglyph.compiler.new_compile_cache(),
         cached_epoch: 0,
         cached_rules_gen: 0,
+        prewarmed_epoch: 0,
+        last_project_dir: "",
+        sent_base_epoch: 0,
+        sent_base_digest: "",
         cached_compile_ok: false,
         cached_error_msg: "",
         cached_diagnostics: [],
-        cached_light_base: .None,
         cached_ttf_bytes: .None,
-        cached_base_ttf_bytes: .None,
     }
 }
 
@@ -234,9 +259,10 @@ pub struct GuiState {
     pub external_conflict_revision: Option<str>
     pub unsaved: bool
 
-    // O(1) bounded Undo / Redo snapshots of `Project`
+    // O(1) bounded Undo / Redo snapshots of `Project` & per-rule output-kind draft preservation
     pub undo_stack: std.VecDeque<bglyph.model.Project>
     pub redo_stack: Vec<bglyph.model.Project>
+    pub rule_output_drafts: Map<str, RuleOutputDraft>
 
     // UI navigation, virtualized rule list & responsive layout
     pub viewport_w: f32
@@ -535,6 +561,7 @@ pub fn init_gui_state(
         unsaved: false,
         undo_stack: std.VecDeque.with_capacity<bglyph.model.Project>(MAX_UNDO_HISTORY),
         redo_stack: [],
+        rule_output_drafts: Map.new(),
         viewport_w: 1280.0,
         viewport_h: 820.0,
         compact_tab: 0,
@@ -636,6 +663,7 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs } 
             s.unsaved = false
             s.undo_stack.clear()
             s.redo_stack.clear()
+            s.rule_output_drafts.clear()
             s.selected_rule_idx = 0
             s.rule_scroll_row = 0
             s.rule_scroll_px_accum = 0.0
@@ -776,7 +804,7 @@ pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
     })
 }
 
-/// Executes `PreviewJob` off the UI thread (zero WOFF2 builds, cached base TTF & image/QR outlines).
+/// Executes `PreviewJob` off the UI thread (zero WOFF2 builds, in-memory base TTF reuse, & cached image/QR outlines).
 pub fn execute_preview_job(
     mut ctx: PreviewWorkerCtx,
     job: view PreviewJob,
@@ -786,24 +814,20 @@ pub fn execute_preview_job(
     bglyph.platform.PlatformSys,
 } {
     let did_ttf_build = false
+    let send_base_payload = false
     if ctx.cached_epoch != job.project_epoch || ctx.cached_rules_gen != job.rules_generation {
         did_ttf_build = true
+        let same_epoch = ctx.cached_epoch == job.project_epoch
         ctx.cached_epoch = job.project_epoch
         ctx.cached_rules_gen = job.rules_generation
+        ctx.last_project_dir = job.project_dir.clone()
 
-        let (lb_opt, base_bytes_opt, _bdiags) = bglyph.compiler.load_light_base_summary(
-            job.project_dir.clone(),
-            job.effective_project,
-            job.lang,
-        )
-        ctx.cached_base_ttf_bytes = base_bytes_opt
-        ctx.cached_light_base = lb_opt
-
-        match bglyph.compiler.compile_project_ttf_cached(
+        match bglyph.compiler.compile_project_ttf_preview_cached(
             mut ctx.compile_cache,
             job.project_dir.clone(),
             job.effective_project,
             job.lang,
+            same_epoch,
         ) {
             .Ok(compiled) => {
                 ctx.cached_compile_ok = true
@@ -821,6 +845,13 @@ pub fn execute_preview_job(
                     "Build failed"
                 }
             },
+        }
+
+        let cur_digest = bglyph.compiler.cached_base_digest_hex(ctx.compile_cache)
+        if !cur_digest.is_empty() && (ctx.sent_base_epoch != job.project_epoch || ctx.sent_base_digest != cur_digest) {
+            ctx.sent_base_epoch = job.project_epoch
+            ctx.sent_base_digest = cur_digest
+            send_base_payload = true
         }
     }
 
@@ -858,7 +889,7 @@ pub fn execute_preview_job(
             }
         }
         if job.preview_compare_base {
-            if ctx.cached_base_ttf_bytes is .Some(bttf) {
+            if bglyph.compiler.cached_base_raw_bytes(ctx.compile_cache) is .Some(bttf) {
                 if bglyph.verify_font.render_font_any_rgba_with_cfg(
                     ctx.shaper_cfg,
                     bttf,
@@ -875,6 +906,17 @@ pub fn execute_preview_job(
         }
     }
 
+    let out_light_base: Option<bglyph.compiler.LightBaseSummary> = if send_base_payload {
+        bglyph.compiler.cached_light_base_summary(ctx.compile_cache)
+    } else {
+        .None
+    }
+    let out_base_bytes: Option<Vec<u8>> = if send_base_payload {
+        bglyph.compiler.cached_base_raw_bytes(ctx.compile_cache)
+    } else {
+        .None
+    }
+
     PreviewResult {
         project_epoch: job.project_epoch,
         rules_generation: job.rules_generation,
@@ -885,9 +927,9 @@ pub fn execute_preview_job(
         compile_ok: ctx.cached_compile_ok,
         compile_error_msg: ctx.cached_error_msg.clone(),
         diagnostics: ctx.cached_diagnostics.clone(),
-        light_base: ctx.cached_light_base.clone(),
+        light_base: move out_light_base,
         compiled_ttf_bytes: ctx.cached_ttf_bytes.clone(),
-        base_ttf_bytes: ctx.cached_base_ttf_bytes.clone(),
+        base_ttf_bytes: move out_base_bytes,
         shaped_gid_summary: gid_summary,
         main_bitmap: move main_bmp,
         base_bitmap: move base_bmp,
@@ -916,25 +958,29 @@ pub fn apply_preview_result(mut s: GuiState, move res: PreviewResult) -> bool {
     s.cached_font_gen = res.rules_generation
     s.preview_computing = false
 
-    if res.light_base is .Some(lb) {
-        s.light_base = .Some(lb.clone())
+    let next_lb = move res.light_base
+    if move next_lb is .Some(lb) {
         s.base_license_summary = if lb.metadata.license_description.is_empty() {
             bglyph.i18n.tr(s.lang, "cli.license.unknown")
         } else {
             "${lb.metadata.family}: ${lb.metadata.license_description}"
         }
+        s.light_base = .Some(move lb)
     }
 
     if res.lang == s.lang {
-        s.diagnostics = res.diagnostics
+        s.diagnostics = move res.diagnostics
         rebuild_rule_diag_map(mut s)
     } else {
         refresh_light_validation_in_state(mut s)
     }
 
     if res.compile_ok {
-        s.cached_ttf_bytes = res.compiled_ttf_bytes
-        s.cached_base_ttf_bytes = res.base_ttf_bytes
+        s.cached_ttf_bytes = move res.compiled_ttf_bytes
+        let next_bttf = move res.base_ttf_bytes
+        if move next_bttf is .Some(bttf) {
+            s.cached_base_ttf_bytes = .Some(move bttf)
+        }
         s.compile_error_msg = ""
         if !res.shaped_gid_summary.is_empty() {
             s.shaped_gid_summary = res.shaped_gid_summary
@@ -1139,6 +1185,39 @@ pub fn apply_disk_check_result(mut s: GuiState, move res: DiskCheckResult) needs
     } else {
         s.loaded_project_json_hash = res.new_json_hash
     }
+}
+
+priv fn rule_output_kind_index(out: view bglyph.model.RuleOutput) -> u64 {
+    match out {
+        .Text { .. } => 0,
+        .Url { .. } => 1,
+        .Image { .. } => 2,
+        .Qr { .. } => 3,
+    }
+}
+
+priv fn record_rule_output_draft(
+    mut drafts: Map<str, RuleOutputDraft>,
+    rule_id: str,
+    out: view bglyph.model.RuleOutput,
+) {
+    if rule_id.is_empty() {
+        return
+    }
+    let d = (try drafts.get(rule_id.clone())).ok() ?? RuleOutputDraft.empty()
+    match out {
+        .Text { value, .. } => { d.text_val = .Some(value.clone()) },
+        .Url { value, .. } => { d.url_val = .Some(value.clone()) },
+        .Image { path, threshold, .. } => {
+            d.image_path = .Some(path.clone())
+            d.image_threshold = .Some(threshold)
+        },
+        .Qr { value, ecc, .. } => {
+            d.qr_val = .Some(value.clone())
+            d.qr_ecc = .Some(ecc)
+        },
+    }
+    drafts.insert(rule_id.clone(), move d)
 }
 
 priv fn next_unique_rule_id(rules: [bglyph.model.Rule], prefix: str) -> str {
@@ -1428,6 +1507,7 @@ pub fn gui_update(
                     let _ = try std.sys.Fs.copy_file(chosen, dst)
                     s.project.font.base = "assets/base.ttf"
                 }
+                s.project_epoch += 1
                 s.light_base_path_key = ""
                 ensure_light_base_loaded(mut s)
                 mark_project_edited_fast(mut s, false)
@@ -1544,6 +1624,12 @@ pub fn gui_update(
         },
         .SetRuleId { text } => {
             if s.selected_rule_idx < s.project.rules.len() && s.project.rules[s.selected_rule_idx].id != text {
+                let old_id = s.project.rules[s.selected_rule_idx].id.clone()
+                if !old_id.is_empty() && !text.is_empty() {
+                    if (try s.rule_output_drafts.get(old_id)).ok() is .Some(d) {
+                        s.rule_output_drafts.insert(text.clone(), d)
+                    }
+                }
                 push_undo_snapshot(mut s)
                 s.project.rules[s.selected_rule_idx].id = text
                 let filter_active = !s.search_query.trim().is_empty()
@@ -1571,14 +1657,57 @@ pub fn gui_update(
         },
         .SetRuleOutputKind { kind_idx } => {
             if s.selected_rule_idx < s.project.rules.len() {
-                push_undo_snapshot(mut s)
-                let new_out: bglyph.model.RuleOutput = match kind_idx {
-                    0 => .Text { value: "テキスト出力", extra_json: [] },
-                    1 => .Url { value: "https://example.com/archive/7", extra_json: [] },
-                    2 => .Image { path: "assets/plan.png", threshold: 144, extra_json: [] },
-                    _ => .Qr { value: "https://example.com/archive/7", ecc: .M, extra_json: [] },
+                let ix = s.selected_rule_idx
+                let target_kind: u64 = if kind_idx >= 3 { 3 } else { kind_idx }
+                let cur_kind = rule_output_kind_index(s.project.rules[ix].output)
+                if cur_kind == target_kind {
+                    return
                 }
-                s.project.rules[s.selected_rule_idx].output = move new_out
+                let rule_id = s.project.rules[ix].id.clone()
+                let cur_out = s.project.rules[ix].output.clone()
+                record_rule_output_draft(mut s.rule_output_drafts, rule_id.clone(), cur_out)
+                let draft = (try s.rule_output_drafts.get(rule_id.clone())).ok() ?? RuleOutputDraft.empty()
+                let cur_http_url: Option<str> = match cur_out {
+                    .Url { value, .. } => if !value.is_empty() { .Some(value.clone()) } else { .None },
+                    .Qr { value, .. } => if value.starts_with("https://") || value.starts_with("http://") { .Some(value.clone()) } else { .None },
+                    .Text { value, .. } => if value.starts_with("https://") || value.starts_with("http://") { .Some(value.clone()) } else { .None },
+                    _ => .None,
+                }
+                let new_out: bglyph.model.RuleOutput = match target_kind {
+                    0 => {
+                        let tv = draft.text_val ?? "テキスト出力"
+                        .Text { value: tv, extra_json: [] }
+                    },
+                    1 => {
+                        let uv = if draft.url_val is .Some(v) {
+                            v
+                        } else if cur_http_url.clone() is .Some(hu) {
+                            hu
+                        } else {
+                            "https://example.com/archive/7"
+                        }
+                        .Url { value: uv, extra_json: [] }
+                    },
+                    2 => {
+                        let ip = draft.image_path ?? "assets/plan.png"
+                        let ith = draft.image_threshold ?? 144u8
+                        .Image { path: ip, threshold: ith, extra_json: [] }
+                    },
+                    _ => {
+                        let qv = if draft.qr_val is .Some(v) {
+                            v
+                        } else if cur_http_url is .Some(hu) {
+                            hu
+                        } else {
+                            "https://example.com/archive/7"
+                        }
+                        let qecc = draft.qr_ecc ?? bglyph.qr.QrEcc.M
+                        .Qr { value: qv, ecc: qecc, extra_json: [] }
+                    },
+                }
+                push_undo_snapshot(mut s)
+                s.project.rules[ix].output = move new_out
+                record_rule_output_draft(mut s.rule_output_drafts, rule_id, s.project.rules[ix].output)
                 mark_project_edited_fast(mut s, false)
             }
         },
@@ -1590,16 +1719,19 @@ pub fn gui_update(
                     .Text { value, extra_json } => if value != text {
                         push_undo_snapshot(mut s)
                         s.project.rules[ix].output = .Text { value: text, extra_json }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     },
                     .Url { value, extra_json } => if value != text {
                         push_undo_snapshot(mut s)
                         s.project.rules[ix].output = .Url { value: text, extra_json }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     },
                     .Qr { value, ecc, extra_json } => if value != text {
                         push_undo_snapshot(mut s)
                         s.project.rules[ix].output = .Qr { value: text, ecc, extra_json }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     },
                     _ => {},
@@ -1615,6 +1747,7 @@ pub fn gui_update(
                         let ex = extra_json.clone()
                         push_undo_snapshot(mut s)
                         s.project.rules[ix].output = .Image { path: norm_txt, threshold, extra_json: ex }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     }
                 }
@@ -1654,6 +1787,7 @@ pub fn gui_update(
                         let ex = extra_json.clone()
                         push_undo_snapshot(mut s)
                         s.project.rules[ix].output = .Image { path: p, threshold: clamped, extra_json: ex }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     }
                 }
@@ -1674,6 +1808,7 @@ pub fn gui_update(
                         let ex = extra_json.clone()
                         push_undo_snapshot(mut s)
                         s.project.rules[ix].output = .Qr { value: v, ecc: next_ecc, extra_json: ex }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     }
                 }
@@ -1885,10 +2020,94 @@ pub fn apply_selected_proposal_in_state(mut s: GuiState) needs { std.sys.Fs } {
     }
 }
 
+/// Zero-animation segmented picker with crisp hover/pressed states and immediate
+/// primary Mouse-Down activation (`0 ms` press latency) plus keyboard Enter/Space support.
+priv fn instant_segments(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    choice: u64,
+    width: f32,
+    pal: ui.Theme,
+    pick: |u64| -> Msg,
+) {
+    let count = labels.len()
+    if count == 0 || !std.f32.is_finite(width) || width <= 8.0 {
+        return
+    }
+    let gap: f32 = 2.0
+    let inner_w = width - 4.0 - gap * (count - 1).to_f32()
+    let item_w = std.num.max<f32>(12.0, inner_w / count.to_f32())
+    let rail_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0, specified: true },
+        transition: .Snap,
+    })
+    let active_bg = ui.Color.over_srgb(pal.surface, pal.accent, 0.24)
+    let active_hover = ui.Color.over_srgb(active_bg, pal.text, 0.06)
+    let idle_hover = ui.Color.over_srgb(pal.bg, pal.text, 0.08)
+    let idle_press = ui.Color.over_srgb(pal.bg, pal.accent, 0.18)
+
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 30.0 }, align: .Center, gap, style: rail_st }) { mut v =>
+        for i in 0..count {
+            let lbl = labels[i]
+            let selected = i == choice
+            let id = v.scope_id().child(lbl)
+            let item_st = if selected {
+                v.style(ui.Style {
+                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+                    focus_for: id,
+                    radius: 6.0,
+                    bg: .Some(active_bg),
+                    hover_bg: .Some(active_hover),
+                    pressed_bg: .Some(active_bg),
+                    border: .Some(pal.accent),
+                    border_w: 1.0,
+                    color: .Some(pal.text),
+                    transition: .Snap,
+                })
+            } else {
+                v.style(ui.Style {
+                    font: ui.Font.aligned(12.0, 0u8, .Center),
+                    focus_for: id,
+                    radius: 6.0,
+                    bg: .Some(ui.Color.clear()),
+                    hover_bg: .Some(idle_hover),
+                    pressed_bg: .Some(idle_press),
+                    color: .Some(pal.muted),
+                    transition: .Snap,
+                })
+            }
+            v.button_box(lbl, lbl, .Fixed { pt: item_w }, .Fill, item_st, pick(i))
+            v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            let down_msg = pick(i)
+            v.on_input_masked(ui.InputMask.of(.Down), |move ev| {
+                if ev.kind is .Down { button: .Left, .. } {
+                    return .Send(move down_msg)
+                }
+                .Pass
+            })
+        }
+    }
+}
+
 priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
     let title_dirty = if s.unsaved { " *" } else { "" }
     let title_base = bglyph.i18n.tr(s.lang, "gui.title")
-    sh.window(.Main, "$title_base - ${s.project.font.family}$title_dirty", 1280.0, 820.0)
+    sh.window_with(
+        .Main,
+        "$title_base - ${s.project.font.family}$title_dirty",
+        ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size { w: 1280.0, h: 820.0 },
+                min: .Some(ui.Size { w: 720.0, h: 520.0 }),
+            },
+            motion: ui.MotionPref.Instant,
+        },
+    )
     sh.on_close(.Quit)
     sh.on_quit(.Quit)
     sh.on_change { info => .ViewportChanged { w: info.w, h: info.h } }
@@ -1948,13 +2167,13 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
                     .Dark,
                     .ExportFontsDialog,
                 )
-                ui.kit.segments(
+                instant_segments(
                     mut v,
                     "lang_seg",
                     ["English", "日本語"],
                     if lang == .Ja { 1 } else { 0 },
                     156.0,
-                    .Dark,
+                    pal,
                     { idx => .SetLang { idx } },
                 )
             }
@@ -1985,7 +2204,7 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
 
         let is_compact = s.viewport_w < 1020.0
         if is_compact {
-            ui.kit.segments(
+            instant_segments(
                 mut v,
                 "compact_tabs",
                 [
@@ -1995,7 +2214,7 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
                 ],
                 s.compact_tab,
                 420.0,
-                .Dark,
+                pal,
                 { ix => .SetCompactTab { idx: ix } },
             )
             v.row("compact_body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
@@ -2144,7 +2363,7 @@ priv fn draw_rules_column(
 priv fn draw_editor_column(
     s: view GuiState,
     mut v: ui.View<Msg>,
-    _pal: ui.Theme,
+    pal: ui.Theme,
     card_st: ui.StyleId,
     muted_st: ui.StyleId,
 ) {
@@ -2179,13 +2398,13 @@ priv fn draw_editor_column(
                     .Image { .. } => 2,
                     .Qr { .. } => 3,
                 }
-                ui.kit.segments(
+                instant_segments(
                     mut v,
                     "out_kind_seg",
                     ["text", "url", "image", "qr"],
                     kind_choice,
                     300.0,
-                    .Dark,
+                    pal,
                     { k => .SetRuleOutputKind { kind_idx: k } },
                 )
 
@@ -2224,13 +2443,13 @@ priv fn draw_editor_column(
                             .Q => 2,
                             .H => 3,
                         }
-                        ui.kit.segments(
+                        instant_segments(
                             mut v,
                             "qr_ecc_seg",
                             ["L (7%)", "M (15%)", "Q (25%)", "H (30%)"],
                             ecc_ix,
                             280.0,
-                            .Dark,
+                            pal,
                             { ix => .SetRuleQrEcc { ecc_idx: ix } },
                         )
                     },
@@ -2338,7 +2557,7 @@ priv fn draw_proposals_panel(
 priv fn draw_preview_column(
     s: view GuiState,
     mut v: ui.View<Msg>,
-    _pal: ui.Theme,
+    pal: ui.Theme,
     card_st: ui.StyleId,
     muted_st: ui.StyleId,
 ) {
@@ -2351,7 +2570,7 @@ priv fn draw_preview_column(
             }
         }
 
-        ui.kit.segments(
+        instant_segments(
             mut v,
             "pv_mode_seg",
             [
@@ -2360,7 +2579,7 @@ priv fn draw_preview_column(
             ],
             s.preview_mode,
             280.0,
-            .Dark,
+            pal,
             { m => .SetPreviewMode { mode_idx: m } },
         )
 
@@ -2524,6 +2743,15 @@ pub fn run_worker_loop(
             if notify_ui && win_h != 0 {
                 let _ = bglyph.platform.PlatformSys.post_ui_event(win_h, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
             }
+            continue
+        }
+
+        // Idle pre-warm: once the initial preview frame has been delivered and the mailbox is empty,
+        // pre-compile default `assets/plan.png` (threshold 144) and default QR outlines so the first
+        // switch to `image` or `qr` hits warm memory immediately with zero cold lag.
+        if ctx.cached_compile_ok && ctx.prewarmed_epoch != ctx.cached_epoch && !ctx.last_project_dir.is_empty() {
+            ctx.prewarmed_epoch = ctx.cached_epoch
+            bglyph.compiler.prewarm_compile_cache_defaults(mut ctx.compile_cache, ctx.last_project_dir.clone())
             continue
         }
 

@@ -443,3 +443,113 @@ test "multi-threaded PoolTasks worker coalesces burst edits while running concur
         assert s.perf_stats.woff2_builds == 1
     }
 }
+
+test "instant_segments switches output kind on primary Mouse-Down without double-firing on Mouse-Up, ignores same-kind clicks, and preserves per-kind draft values" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-seg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj_dir = tmp.join("seg_proj")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        let _ = refresh_compiled_preview(mut s)
+        assert !s.unsaved
+        assert s.selected_rule_idx == 0
+
+        let scene = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+        scene.prefer(.Instant)
+        let fake_shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        // 1. Clicking the already-active "text" segment must be a complete no-op (0 undo pushes, 0 generation bumps)!
+        let gen0 = s.rules_generation
+        let seg_base = ui.key("root").child("wide_body").child("center_scroll").child("out_kind_seg")
+        let .Some(txt_rect) = scene.rect_of(seg_base.child("text")) else { assert false; return }
+        scene.input_with(
+            mut s,
+            .Down { x: txt_rect.x + txt_rect.w * 0.5, y: txt_rect.y + txt_rect.h * 0.5 },
+            gui_draw,
+            { mut st, move m, move cmds =>
+                gui_update(mut st, move m, mut cmds)
+                cmds
+            },
+        )
+        scene.input_with(
+            mut s,
+            .Up { x: txt_rect.x + txt_rect.w * 0.5, y: txt_rect.y + txt_rect.h * 0.5 },
+            gui_draw,
+            { mut st, move m, move cmds =>
+                gui_update(mut st, move m, mut cmds)
+                cmds
+            },
+        )
+        assert !s.unsaved
+        assert s.undo_stack.is_empty()
+        assert s.rules_generation == gen0
+
+        // 2. Customize rule 0's text value, then press Mouse-Down on "image": must switch IMMEDIATELY before Mouse-Up!
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetRuleTextValue { text: "秘密の地下保管庫を確認せよ。" }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        let undo_before_img = s.undo_stack.len()
+        let gen_before_img = s.rules_generation
+
+        let .Some(img_rect) = scene.rect_of(seg_base.child("image")) else { assert false; return }
+        scene.input_with(
+            mut s,
+            .Down { x: img_rect.x + img_rect.w * 0.5, y: img_rect.y + img_rect.h * 0.5 },
+            gui_draw,
+            { mut st, move m, move cmds =>
+                gui_update(mut st, move m, mut cmds)
+                cmds
+            },
+        )
+        // Must ALREADY be .Image on Mouse-Down!
+        assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 144, extra_json: [] }
+        assert s.undo_stack.len() == undo_before_img + 1
+        assert s.rules_generation == gen_before_img + 1
+
+        // Releasing Mouse-Up must NOT double-fire or push another undo entry!
+        scene.input_with(
+            mut s,
+            .Up { x: img_rect.x + img_rect.w * 0.5, y: img_rect.y + img_rect.h * 0.5 },
+            gui_draw,
+            { mut st, move m, move cmds =>
+                gui_update(mut st, move m, mut cmds)
+                cmds
+            },
+        )
+        assert s.undo_stack.len() == undo_before_img + 1
+        assert s.rules_generation == gen_before_img + 1
+
+        // 3. Customize image threshold -> switch to URL -> customize URL -> switch to QR (carries HTTP URL!)
+        //    -> customize QR ECC -> switch back to image and text: every customized value must be preserved!
+        gui_update(mut s, .SetRuleThreshold { val: 196.0 }, mut cmds)
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 1 }, mut cmds)
+        assert s.project.rules[0].output == .Url { value: "https://example.com/archive/7", extra_json: [] }
+        gui_update(mut s, .SetRuleTextValue { text: "https://archive.example/room-b2" }, mut cmds)
+
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 3 }, mut cmds)
+        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .M, extra_json: [] }
+        gui_update(mut s, .SetRuleQrEcc { ecc_idx: 3 }, mut cmds)
+        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, extra_json: [] }
+
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 2 }, mut cmds)
+        assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 196, extra_json: [] }
+
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 0 }, mut cmds)
+        assert s.project.rules[0].output == .Text { value: "秘密の地下保管庫を確認せよ。", extra_json: [] }
+
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 3 }, mut cmds)
+        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, extra_json: [] }
+    }
+}

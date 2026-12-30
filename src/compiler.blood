@@ -38,12 +38,14 @@ pub struct LightBaseSummary {
 priv struct CachedBaseFontEntry {
     full_path: str
     digest_hex: str
+    raw_bytes: Vec<u8>
     parsed: bglyph.ttf_core.ParsedBaseFont
+    light_summary: LightBaseSummary
 }
 
-/// Reusable incremental compilation cache for background workers: avoids re-parsing unchanged
-/// base `.ttf` tables and re-compiling unchanged QR and PNG/JPEG glyph contours across edits,
-/// while invalidating immediately whenever an asset's byte digest changes on disk.
+/// Reusable incremental compilation cache for background workers: avoids re-reading or re-parsing
+/// unchanged base `.ttf` tables and re-compiling unchanged QR and PNG/JPEG glyph contours across edits,
+/// while invalidating whenever the project epoch reloads or an asset's byte digest changes on disk.
 pub struct CompileCache {
     priv base_entry: Option<CachedBaseFontEntry>
     priv qr_cache: Map<str, bglyph.contour.GlyphOutline>
@@ -55,6 +57,30 @@ pub fn new_compile_cache() -> CompileCache {
         base_entry: .None,
         qr_cache: Map.new(),
         image_cache: Map.new(),
+    }
+}
+
+pub fn cached_base_digest_hex(cache: view CompileCache) -> str {
+    if cache.base_entry is .Some(ent) {
+        ent.digest_hex.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn cached_base_raw_bytes(cache: view CompileCache) -> Option<Vec<u8>> {
+    if cache.base_entry is .Some(ent) {
+        .Some(ent.raw_bytes.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn cached_light_base_summary(cache: view CompileCache) -> Option<LightBaseSummary> {
+    if cache.base_entry is .Some(ent) {
+        .Some(ent.light_summary.clone())
+    } else {
+        .None
     }
 }
 
@@ -76,17 +102,58 @@ pub fn load_light_base_summary(
     lang: bglyph.i18n.Lang,
 ) -> (Option<LightBaseSummary>, Option<Vec<u8>>, Vec<bglyph.model.Diagnostic>) needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
-    if !bglyph.model.is_safe_relative_path(proj.font.base) {
-        let _ = load_and_diagnose_base_font(project_dir, proj, lang, mut diags)
-        return (.None, .None, diags)
-    }
-    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
-    let raw_opt = (try std.sys.Fs.read(base_full)).ok()
-    if load_and_diagnose_base_font(project_dir, proj, lang, mut diags) is .Some(parsed) {
-        let summary = extract_light_base_summary(proj.font.base, parsed)
-        (.Some(summary), move raw_opt, move diags)
+    if load_and_diagnose_base_font_with_bytes(project_dir, proj, lang, mut diags) is .Some(pair) {
+        let summary = extract_light_base_summary(proj.font.base, pair.0)
+        (.Some(summary), .Some(pair.1), move diags)
     } else {
         (.None, .None, move diags)
+    }
+}
+
+/// Pre-populates default `image` (`assets/plan.png`, threshold `144`) and `qr`
+/// (`https://example.com/archive/7`, ECC `L/M/Q/H`) glyph outlines on an idle worker
+/// so switching a rule's output type to `image` or `qr` hits warm memory immediately.
+pub fn prewarm_compile_cache_defaults(
+    mut cache: CompileCache,
+    project_dir: str,
+) needs { std.sys.Fs } {
+    let (upem, ascent, descent) = if cache.base_entry is .Some(ent) {
+        (ent.parsed.upem, ent.parsed.ascent, ent.parsed.descent)
+    } else {
+        return
+    }
+
+    let default_url = "https://example.com/archive/7"
+    for ecc in [bglyph.qr.QrEcc.L, bglyph.qr.QrEcc.M, bglyph.qr.QrEcc.Q, bglyph.qr.QrEcc.H] {
+        let qkey = "${ecc.as_str()}:$upem:$ascent:$descent:$default_url"
+        if !cache.qr_cache.contains(qkey) {
+            let qpair: Option<(bglyph.qr.QrMatrix, bglyph.contour.GlyphOutline)> =
+                try bglyph.qr.qr_to_glyph(default_url, ecc, 4, upem, ascent, descent)
+            if qpair is .Some(qp) {
+                cache.qr_cache.insert(qkey, qp.1)
+            }
+        }
+    }
+
+    let plan_full = bglyph.model.resolve_asset_path(project_dir, "assets/plan.png")
+    if ((try std.sys.Fs.exists(plan_full.clone())).ok() ?? false) {
+        if (try std.sys.Fs.read(plan_full)).ok() is .Some(img_bytes) {
+            let img_hash = std.enc.hex_str(std.hash.blake3(img_bytes)[0..16])
+            let threshold: u8 = 144
+            let ikey = "$img_hash:$threshold:$upem:$ascent:$descent"
+            if !cache.image_cache.contains(ikey) {
+                if (try bglyph.image_glyph.compile_image_to_glyph(
+                    img_bytes,
+                    threshold,
+                    bglyph.image_glyph.DEFAULT_MAX_GRID_DIM,
+                    upem,
+                    ascent,
+                    descent,
+                )) is .Ok(fresh) {
+                    cache.image_cache.insert(ikey, fresh)
+                }
+            }
+        }
     }
 }
 
@@ -262,12 +329,68 @@ priv fn map_string_gids_checked(
     map_string_gids_with_cmap(base.cmap, text, rule_id, field, is_input, lang, mut diags)
 }
 
-priv fn load_and_diagnose_base_font(
+priv fn parse_base_font_bytes_diagnosed(
+    base_rel_path: str,
+    bytes: [u8],
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<bglyph.ttf_core.ParsedBaseFont> {
+    let parsed = bglyph.ttf_core.parse_base_ttf(bytes) catch {
+        err => {
+            match err {
+                .UnsupportedTtc => diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNSUPPORTED_TTC",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_ttc", [base_rel_path.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                }),
+                .UnsupportedCff => diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNSUPPORTED_CFF",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_cff", [base_rel_path.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                }),
+                .UnsupportedVariableFont => diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNSUPPORTED_VARIABLE_FONT",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_variable", [base_rel_path.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                }),
+                .UnsupportedWebContainer => diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNSUPPORTED_WEB_CONTAINER",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_web", [base_rel_path.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                }),
+                _ => diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "CORRUPT_BASE_FONT",
+                    rule_id: "",
+                    field: "font.base",
+                    message: bglyph.i18n.fmt(lang, "diag.base_corrupt", [base_rel_path.clone(), "$err"]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+                }),
+            }
+            return .None
+        },
+    }
+    .Some(parsed)
+}
+
+priv fn load_and_diagnose_base_font_with_bytes(
     project_dir: str,
     proj: view bglyph.model.Project,
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
-) -> Option<bglyph.ttf_core.ParsedBaseFont> needs { std.sys.Fs } {
+) -> Option<(bglyph.ttf_core.ParsedBaseFont, Vec<u8>)> needs { std.sys.Fs } {
     if proj.font.family.trim().is_empty() {
         diags.push(bglyph.model.Diagnostic {
             severity: .Error,
@@ -317,52 +440,8 @@ priv fn load_and_diagnose_base_font(
         return .None
     }
 
-    let parsed = bglyph.ttf_core.parse_base_ttf(bytes) catch {
-        err => {
-            match err {
-                .UnsupportedTtc => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_TTC",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_ttc", [proj.font.base.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                .UnsupportedCff => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_CFF",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_cff", [proj.font.base.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                .UnsupportedVariableFont => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_VARIABLE_FONT",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_variable", [proj.font.base.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                .UnsupportedWebContainer => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_WEB_CONTAINER",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_web", [proj.font.base.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                _ => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "CORRUPT_BASE_FONT",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_corrupt", [proj.font.base.clone(), "$err"]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-            }
-            return .None
-        },
+    let .Some(parsed) = parse_base_font_bytes_diagnosed(proj.font.base, bytes, lang, mut diags) else {
+        return .None
     }
 
     if !proj.font.family.trim().is_empty() && proj.font.family.trim() == parsed.metadata.family.trim() {
@@ -376,7 +455,20 @@ priv fn load_and_diagnose_base_font(
         })
     }
 
-    .Some(parsed)
+    .Some((move parsed, move bytes))
+}
+
+priv fn load_and_diagnose_base_font(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<bglyph.ttf_core.ParsedBaseFont> needs { std.sys.Fs } {
+    if load_and_diagnose_base_font_with_bytes(project_dir, proj, lang, mut diags) is .Some(pair) {
+        .Some(pair.0)
+    } else {
+        .None
+    }
 }
 
 @derive(Eq)
@@ -1439,6 +1531,29 @@ pub fn compile_project_ttf_cached(
     proj: view bglyph.model.Project,
     lang: bglyph.i18n.Lang,
 ) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    compile_project_ttf_cached_inner(mut cache, project_dir, proj, lang, false)
+}
+
+/// Live-preview variant of `compile_project_ttf_cached`: when `trust_cached_base` is `true`
+/// (same `project_epoch` and same resolved `font.base` path), reuses the already-parsed base font
+/// and `LightBaseSummary` directly from memory without re-reading or re-hashing the 5 MB base `.ttf`.
+pub fn compile_project_ttf_preview_cached(
+    mut cache: CompileCache,
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+    trust_cached_base: bool,
+) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+    compile_project_ttf_cached_inner(mut cache, project_dir, proj, lang, trust_cached_base)
+}
+
+priv fn compile_project_ttf_cached_inner(
+    mut cache: CompileCache,
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+    trust_cached_base: bool,
+) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
     if proj.font.family.trim().is_empty() {
         diags.push(bglyph.model.Diagnostic {
@@ -1463,68 +1578,61 @@ pub fn compile_project_ttf_cached(
     }
 
     let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
-    let exists = (try std.sys.Fs.exists(base_full)).ok() ?? false
-    if !exists {
-        diags.push(bglyph.model.Diagnostic {
-            severity: .Error,
-            code: "BASE_FONT_NOT_FOUND",
-            rule_id: "",
-            field: "font.base",
-            message: bglyph.i18n.fmt(lang, "diag.base_not_found", [proj.font.base.clone()]),
-            suggestion: bglyph.i18n.fmt(lang, "diag.base_not_found.fix", [proj.font.base.clone()]),
-        })
-        return .Err(diags)
-    }
-    let .Some(base_raw) = (try std.sys.Fs.read(base_full)).ok() else {
-        diags.push(bglyph.model.Diagnostic {
-            severity: .Error,
-            code: "BASE_FONT_IO_ERROR",
-            rule_id: "",
-            field: "font.base",
-            message: bglyph.i18n.fmt(lang, "err.io_failed", [proj.font.base.clone(), "read failed"]),
-            suggestion: "",
-        })
-        return .Err(diags)
-    }
-    let base_hash = std.enc.hex_str(std.hash.blake3(base_raw)[0..16])
-    let cache_hit = if cache.base_entry is .Some(ent) {
-        ent.full_path == base_full && ent.digest_hex == base_hash
+    let trusted_hit = if trust_cached_base {
+        if cache.base_entry is .Some(ent) {
+            ent.full_path == base_full
+        } else {
+            false
+        }
     } else {
         false
     }
-    if !cache_hit {
-        cache.base_entry = .None
-        let _ = load_and_diagnose_base_font(project_dir, proj, lang, mut diags)
-        if bglyph.model.has_errors(diags) {
+
+    if !trusted_hit {
+        let exists = (try std.sys.Fs.exists(base_full)).ok() ?? false
+        if !exists {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "BASE_FONT_NOT_FOUND",
+                rule_id: "",
+                field: "font.base",
+                message: bglyph.i18n.fmt(lang, "diag.base_not_found", [proj.font.base.clone()]),
+                suggestion: bglyph.i18n.fmt(lang, "diag.base_not_found.fix", [proj.font.base.clone()]),
+            })
             return .Err(diags)
         }
-        let parsed = bglyph.ttf_core.parse_base_ttf(base_raw) catch {
-            err => {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "CORRUPT_BASE_FONT",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_corrupt", [proj.font.base.clone(), "$err"]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                })
-                return .Err(diags)
-            },
-        }
-        cache.base_entry = .Some(CachedBaseFontEntry {
-            full_path: base_full,
-            digest_hex: base_hash,
-            parsed: move parsed,
-        })
-    } else if cache.base_entry is .Some(ent) {
-        if !proj.font.family.trim().is_empty() && proj.font.family.trim() == ent.parsed.metadata.family.trim() {
+        let .Some(base_raw) = (try std.sys.Fs.read(base_full)).ok() else {
             diags.push(bglyph.model.Diagnostic {
-                severity: .Warning,
-                code: "SAME_FAMILY_AS_BASE",
+                severity: .Error,
+                code: "BASE_FONT_IO_ERROR",
                 rule_id: "",
-                field: "font.family",
-                message: bglyph.i18n.fmt(lang, "diag.same_family_as_base", [proj.font.family.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.same_family_as_base.fix"),
+                field: "font.base",
+                message: bglyph.i18n.fmt(lang, "err.io_failed", [proj.font.base.clone(), "read failed"]),
+                suggestion: "",
+            })
+            return .Err(diags)
+        }
+        let base_hash = std.enc.hex_str(std.hash.blake3(base_raw)[0..16])
+        let cache_hit = if cache.base_entry is .Some(ent) {
+            ent.full_path == base_full && ent.digest_hex == base_hash
+        } else {
+            false
+        }
+        if !cache_hit {
+            cache.base_entry = .None
+            let .Some(parsed) = parse_base_font_bytes_diagnosed(proj.font.base, base_raw, lang, mut diags) else {
+                return .Err(diags)
+            }
+            if bglyph.model.has_errors(diags) {
+                return .Err(diags)
+            }
+            let light_summary = extract_light_base_summary(proj.font.base, parsed)
+            cache.base_entry = .Some(CachedBaseFontEntry {
+                full_path: base_full,
+                digest_hex: base_hash,
+                raw_bytes: move base_raw,
+                parsed: move parsed,
+                light_summary: move light_summary,
             })
         }
     }
@@ -1533,9 +1641,19 @@ pub fn compile_project_ttf_cached(
         return .Err(diags)
     }
 
-    // Plan rules using cached QR & content-hashed image contours
-    let light_summary = extract_light_base_summary(proj.font.base, base_ent.parsed)
-    let structural_diags = validate_project_light(proj, .Some(light_summary), lang)
+    if !proj.font.family.trim().is_empty() && proj.font.family.trim() == base_ent.parsed.metadata.family.trim() {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Warning,
+            code: "SAME_FAMILY_AS_BASE",
+            rule_id: "",
+            field: "font.family",
+            message: bglyph.i18n.fmt(lang, "diag.same_family_as_base", [proj.font.family.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.same_family_as_base.fix"),
+        })
+    }
+
+    // Plan rules using cached LightBaseSummary view (zero 15,000-entry cmap clone!), cached QR, & content-hashed image contours
+    let structural_diags = validate_project_light(proj, .Some(base_ent.light_summary), lang)
     for sd in move structural_diags {
         // Avoid duplicating EMPTY_FAMILY_NAME / SAME_FAMILY_AS_BASE already checked above
         if sd.code != "EMPTY_FAMILY_NAME" && sd.code != "SAME_FAMILY_AS_BASE" {

@@ -242,6 +242,7 @@ priv fn run_suite_for_dataset(proj_path: str, label: str) needs {
         let s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
         s.async_worker_active = true
         let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        scene.prefer(.Instant)
         let fake_shell = ui.FakeShell {}
         let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
         scene.invalidate()
@@ -291,6 +292,7 @@ priv fn run_suite_for_dataset(proj_path: str, label: str) needs {
         // 2a. Compact tab switching (Editor -> Preview -> Proposals) at narrow width 760pt
         {
             let scene_narrow = ui.Scene.open<bglyph.gui.Msg>(256, 760.0, 700.0)
+            scene_narrow.prefer(.Instant)
             let (cold_ui, _) = step_async_turn_and_settle(mut s, .ViewportChanged { w: 760.0, h: 700.0 }, mut scene_narrow, mut fake_shell, mailbox, wake_sink, done_ch, true)
             bglyph.gui.reset_gui_perf_stats(mut s)
             let ui_samples: Vec<u64> = Vec.with_capacity(iters)
@@ -391,6 +393,34 @@ priv fn run_suite_for_dataset(proj_path: str, label: str) needs {
             }
             print_stats_row(summarize_samples("4b. Rule text edit [UI]     ", cold_ui, move ui_samples, s.perf_stats))
             print_stats_row(summarize_samples("    Rule text edit [Preview]", cold_pv, move pv_samples, s.perf_stats))
+        }
+
+        // 4c. Rule OutputKind switch (text -> url -> image -> qr -> text)
+        {
+            let _ = step_async_turn_and_settle(mut s, .SelectRule { index: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            let (cold_ui, cold_pv) = step_async_turn_and_settle(mut s, .SetRuleOutputKind { kind_idx: 1 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            bglyph.gui.reset_gui_perf_stats(mut s)
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let next_k = (i + 2) % 4
+                let (u_ns, p_ns) = step_async_turn_and_settle(
+                    mut s,
+                    .SetRuleOutputKind { kind_idx: next_k },
+                    mut scene,
+                    mut fake_shell,
+                    mailbox,
+                    wake_sink,
+                    done_ch,
+                    true,
+                )
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            let st_snap = s.perf_stats
+            let _ = step_async_turn_and_settle(mut s, .SetRuleOutputKind { kind_idx: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            print_stats_row(summarize_samples("4c. OutputKind switch [UI]  ", cold_ui, move ui_samples, st_snap))
+            print_stats_row(summarize_samples("    OutputKind [Preview]    ", cold_pv, move pv_samples, st_snap))
         }
 
         // 5a-1. Image threshold drag (per-step settled preview)
