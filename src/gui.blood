@@ -6842,10 +6842,11 @@ priv fn draw_startup_splash(
     v.key(ui.KeyIn.Enter, ui.Mods {}, .FinishStartupSplash)
     v.key(ui.KeyIn.Char { ch: ' ' }, ui.Mods {}, .FinishStartupSplash)
 
+    let splash_top_pad: f32 = if std.os.target() is .MacOs { 38.0 } else { 24.0 }
     let splash_bg_st = v.style(ui.Style {
         bg: .Some(th.bg),
         color: .Some(th.text),
-        pad: ui.Insets.all(24.0),
+        pad: ui.Insets { left: 24.0, top: splash_top_pad, right: 24.0, bottom: 24.0, specified: true },
     })
     let stage_w = std.num.min<f32>(740.0, std.num.max<f32>(340.0, s.viewport_w - 80.0))
     let wm_w = std.num.min<f32>(580.0, std.num.max<f32>(260.0, stage_w - 96.0))
@@ -6931,10 +6932,12 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelStandalonePassphraseModal)
     }
 
+    // Reserve unobstructed clearance below macOS's 28pt traffic-light titlebar overlay (`🔴 🟡 🟢`).
+    let root_top_pad: f32 = if std.os.target() is .MacOs { 36.0 } else { 14.0 }
     let root_st = v.style(ui.Style {
         bg: .Some(th.bg),
         color: .Some(th.text),
-        pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 18.0, specified: true },
+        pad: ui.Insets { left: 20.0, top: root_top_pad, right: 20.0, bottom: 18.0, specified: true },
     })
     let muted_st = v.style(ui.Style {
         font: ui.Font.sized(12.5, 0u8),

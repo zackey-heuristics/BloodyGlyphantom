@@ -684,6 +684,14 @@ test "Pattern 06 4-step guided flow, Dark/Light theme switching without font reb
         scene.invalidate()
         let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
 
+        // Verify topbar clears the macOS traffic-light titlebar overlay (`y >= 32 pt` on macOS)
+        let .Some(topbar_rect) = scene.rect_of(ui.key("root").child("topbar")) else { assert false; return }
+        if std.os.target() is .MacOs {
+            assert topbar_rect.y >= 32.0
+        } else {
+            assert topbar_rect.y >= 12.0
+        }
+
         for step_idx in [0u64, 1u64, 2u64, 3u64] {
             let step_key = ui.key("root").child("guided_stepper").child("step_card_$step_idx")
             let .Some(sr) = scene.rect_of(step_key) else { assert false; return }
