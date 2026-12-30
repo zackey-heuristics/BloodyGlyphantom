@@ -2,6 +2,7 @@ namespace bglyph.attachments
 
 pub const BGAT_TAG: [u8; 4] = b"BGAT"
 pub const BGAT_VERSION_V1: u16 = 1
+pub const BGAT_VERSION_V2: u16 = 2
 
 pub const DEFAULT_MAX_FONT_TABLES: u64 = 256
 pub const DEFAULT_MAX_ATTACHMENTS: u64 = 256
@@ -12,6 +13,29 @@ pub const DEFAULT_MAX_FONT_BYTES: u64 = 268_435_456
 pub const DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES: u64 = 268_435_456
 
 @derive(Copy, Eq, Show)
+pub enum AttachmentProtectionMode {
+    None
+    Passphrase
+}
+
+pub fn AttachmentProtectionMode.as_str(m: AttachmentProtectionMode) -> str {
+    match m {
+        .None => "none",
+        .Passphrase => "passphrase",
+    }
+}
+
+pub fn AttachmentProtectionMode.parse_opt(s: str) -> Option<AttachmentProtectionMode> {
+    if s == "none" {
+        .Some(.None)
+    } else if s == "passphrase" {
+        .Some(.Passphrase)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub struct AttachmentLimits {
     pub max_font_tables: u64
     pub max_attachments: u64
@@ -20,6 +44,8 @@ pub struct AttachmentLimits {
     pub max_total_bytes: u64
     pub max_font_bytes: u64
     pub max_woff2_decompressed_bytes: u64
+    pub max_kdf_ops: u32
+    pub max_kdf_mem_kib: u32
 }
 
 pub fn AttachmentLimits.defaults() -> AttachmentLimits {
@@ -31,6 +57,15 @@ pub fn AttachmentLimits.defaults() -> AttachmentLimits {
         max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         max_font_bytes: DEFAULT_MAX_FONT_BYTES,
         max_woff2_decompressed_bytes: DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES,
+        max_kdf_ops: bglyph.crypto_ffi.DEFAULT_MAX_ALLOWED_KDF_OPS,
+        max_kdf_mem_kib: bglyph.crypto_ffi.DEFAULT_MAX_ALLOWED_KDF_MEM_KIB,
+    }
+}
+
+pub fn AttachmentLimits.kdf_policy(lim: view AttachmentLimits) -> bglyph.crypto_ffi.KdfPolicyLimits {
+    bglyph.crypto_ffi.KdfPolicyLimits {
+        max_ops: lim.max_kdf_ops,
+        max_mem_kib: lim.max_kdf_mem_kib,
     }
 }
 
@@ -49,6 +84,18 @@ priv fn env_limit_or(key: str, default_val: u64) -> u64 needs { std.sys.Env } {
 }
 
 pub fn resolve_attachment_limits() -> AttachmentLimits needs { std.sys.Env } {
+    let raw_ops = env_limit_or("BGLYPH_MAX_KDF_OPS", bglyph.crypto_ffi.DEFAULT_MAX_ALLOWED_KDF_OPS.to_u64())
+    let clamped_ops: u32 = if raw_ops > bglyph.crypto_ffi.HARD_CAP_KDF_OPS.to_u64() {
+        bglyph.crypto_ffi.HARD_CAP_KDF_OPS
+    } else {
+        raw_ops.to_u32()
+    }
+    let raw_mem = env_limit_or("BGLYPH_MAX_KDF_MEM_KIB", bglyph.crypto_ffi.DEFAULT_MAX_ALLOWED_KDF_MEM_KIB.to_u64())
+    let clamped_mem: u32 = if raw_mem > bglyph.crypto_ffi.HARD_CAP_KDF_MEM_KIB.to_u64() {
+        bglyph.crypto_ffi.HARD_CAP_KDF_MEM_KIB
+    } else {
+        raw_mem.to_u32()
+    }
     AttachmentLimits {
         max_font_tables: env_limit_or("BGLYPH_MAX_FONT_TABLES", DEFAULT_MAX_FONT_TABLES),
         max_attachments: env_limit_or("BGLYPH_MAX_ATTACHMENTS", DEFAULT_MAX_ATTACHMENTS),
@@ -57,6 +104,8 @@ pub fn resolve_attachment_limits() -> AttachmentLimits needs { std.sys.Env } {
         max_total_bytes: env_limit_or("BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES", DEFAULT_MAX_TOTAL_BYTES),
         max_font_bytes: env_limit_or("BGLYPH_MAX_FONT_BYTES", DEFAULT_MAX_FONT_BYTES),
         max_woff2_decompressed_bytes: env_limit_or("BGLYPH_MAX_WOFF2_DECOMPRESSED_BYTES", DEFAULT_MAX_WOFF2_DECOMPRESSED_BYTES),
+        max_kdf_ops: clamped_ops,
+        max_kdf_mem_kib: clamped_mem,
     }
 }
 
@@ -83,16 +132,23 @@ pub struct AttachmentInput {
 @derive(Eq, Show)
 pub struct AttachmentIndexEntry {
     pub id: str
+    pub protection: AttachmentProtectionMode
+    /// Stored filename for unprotected items; empty `""` for locked passphrase-protected items.
     pub name: str
     pub offset: u64
+    /// Raw byte length for unprotected items; ciphertext byte length (`>= 63`) for protected items.
     pub length: u64
+    /// Lowercase 64-hex SHA-256 for unprotected items; empty `""` for locked passphrase-protected items.
     pub sha256: str
+    pub kdf: Option<bglyph.crypto_ffi.PublicKdfParams>
+    pub aead: Option<bglyph.crypto_ffi.PublicAeadParams>
 }
 
 @derive(Eq, Show)
 pub struct AttachmentListReport {
     pub format: FontContainerFormat
     pub has_bgat_table: bool
+    pub bgat_version: u16
     pub has_dsig_table: bool
     pub total_bytes: u64
     pub entries: Vec<AttachmentIndexEntry>
@@ -101,9 +157,13 @@ pub struct AttachmentListReport {
 @derive(Eq, Show)
 pub struct AttachmentVerifyItem {
     pub id: str
+    pub protection: AttachmentProtectionMode
+    pub locked: bool
+    pub ciphertext_intact: bool
     pub name: str
     pub offset: u64
     pub length: u64
+    pub plain_length: u64
     pub expected_sha256: str
     pub actual_sha256: str
     pub verified: bool
@@ -114,6 +174,7 @@ pub struct AttachmentVerifyReport {
     pub ok: bool
     pub format: FontContainerFormat
     pub has_bgat_table: bool
+    pub bgat_version: u16
     pub has_dsig_table: bool
     pub total_bytes: u64
     pub items: Vec<AttachmentVerifyItem>
@@ -123,12 +184,273 @@ pub struct AttachmentVerifyReport {
 @derive(Eq, Show)
 pub struct PlannedExtractionItem {
     pub id: str
+    pub protection: AttachmentProtectionMode
+    pub locked: bool
     pub name: str
     pub length: u64
     pub sha256: str
     pub dest_path: str
     pub collision: bool
     pub error_detail: str
+}
+
+/// Non-Show, non-Json passphrase holder for a single attachment ID (`current` and/or `new`).
+pub struct PassphraseEntry {
+    pub has_current: bool
+    pub current: bglyph.crypto_ffi.SecretBuf
+    pub has_new: bool
+    pub new_pass: bglyph.crypto_ffi.SecretBuf
+}
+
+pub fn PassphraseEntry.only_current(move cur: bglyph.crypto_ffi.SecretBuf) -> PassphraseEntry {
+    PassphraseEntry {
+        has_current: true,
+        current: move cur,
+        has_new: false,
+        new_pass: bglyph.crypto_ffi.SecretBuf.empty(),
+    }
+}
+
+pub fn PassphraseEntry.only_new(move np: bglyph.crypto_ffi.SecretBuf) -> PassphraseEntry {
+    PassphraseEntry {
+        has_current: false,
+        current: bglyph.crypto_ffi.SecretBuf.empty(),
+        has_new: true,
+        new_pass: move np,
+    }
+}
+
+pub fn PassphraseEntry.both(
+    move cur: bglyph.crypto_ffi.SecretBuf,
+    move np: bglyph.crypto_ffi.SecretBuf,
+) -> PassphraseEntry {
+    PassphraseEntry {
+        has_current: true,
+        current: move cur,
+        has_new: true,
+        new_pass: move np,
+    }
+}
+
+pub fn PassphraseEntry.wipe(mut e: PassphraseEntry) needs { bglyph.platform.PlatformSys } {
+    e.current.wipe()
+    e.has_current = false
+    e.new_pass.wipe()
+    e.has_new = false
+}
+
+/// Non-Show, non-Json map of attachment passphrases keyed by explicit attachment ID.
+/// Never tries one attachment's passphrase on any other attachment ID.
+pub struct PassphraseMap {
+    pub entries: Vec<(str, PassphraseEntry)>
+}
+
+pub fn PassphraseMap.empty() -> PassphraseMap {
+    PassphraseMap { entries: [] }
+}
+
+pub fn PassphraseMap.is_empty(pm: view PassphraseMap) -> bool {
+    pm.entries.is_empty()
+}
+
+pub fn PassphraseMap.contains_id(pm: view PassphraseMap, id: str) -> bool {
+    for i in 0..pm.entries.len() {
+        if pm.entries[i].0 == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PassphraseMap.get_current_view(pm: view PassphraseMap, id: str) -> Option<view bglyph.crypto_ffi.SecretBuf> {
+    for i in 0..pm.entries.len() {
+        if pm.entries[i].0 == id {
+            if pm.entries.get_view(i) is .Some(pair_v) {
+                if pair_v.1.has_current {
+                    return .Some(pair_v.1.current)
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn PassphraseMap.get_new_view(pm: view PassphraseMap, id: str) -> Option<view bglyph.crypto_ffi.SecretBuf> {
+    for i in 0..pm.entries.len() {
+        if pm.entries[i].0 == id {
+            if pm.entries.get_view(i) is .Some(pair_v) {
+                if pair_v.1.has_new {
+                    return .Some(pair_v.1.new_pass)
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn PassphraseMap.insert_entry(mut pm: PassphraseMap, id: str, move entry: PassphraseEntry) -> bool needs { bglyph.platform.PlatformSys } {
+    for i in 0..pm.entries.len() {
+        if pm.entries[i].0 == id {
+            let dup = move entry
+            dup.wipe()
+            return false
+        }
+    }
+    pm.entries.push((id.clone(), move entry))
+    true
+}
+
+pub fn PassphraseMap.clone_secrets(pm: view PassphraseMap) -> PassphraseMap {
+    let out: Vec<(str, PassphraseEntry)> = Vec.with_capacity(pm.entries.len())
+    for i in 0..pm.entries.len() {
+        let id = pm.entries[i].0.clone()
+        let entry_copy: PassphraseEntry = if pm.entries.get_view(i) is .Some(pv) {
+            PassphraseEntry {
+                has_current: pv.1.has_current,
+                current: pv.1.current.clone_secret(),
+                has_new: pv.1.has_new,
+                new_pass: pv.1.new_pass.clone_secret(),
+            }
+        } else {
+            PassphraseEntry {
+                has_current: false,
+                current: bglyph.crypto_ffi.SecretBuf.empty(),
+                has_new: false,
+                new_pass: bglyph.crypto_ffi.SecretBuf.empty(),
+            }
+        }
+        out.push((id, move entry_copy))
+    }
+    PassphraseMap { entries: move out }
+}
+
+pub fn PassphraseMap.wipe(mut pm: PassphraseMap) needs { bglyph.platform.PlatformSys } {
+    for i in 0..pm.entries.len() {
+        pm.entries[i].1.wipe()
+        bglyph.crypto_ffi.memzero_str(mut pm.entries[i].0)
+    }
+    pm.entries.clear()
+}
+
+/// Item specification for building a `BGAT` v1 or v2 table.
+pub enum ContainerBuildItem {
+    Plain {
+        id: str
+        name: str
+        data: Vec<u8>
+    }
+    EncryptNew {
+        id: str
+        name: str
+        data: Vec<u8>
+        passphrase: bglyph.crypto_ffi.SecretBuf
+    }
+    PreserveEncrypted {
+        id: str
+        kdf: bglyph.crypto_ffi.PublicKdfParams
+        aead: bglyph.crypto_ffi.PublicAeadParams
+        ciphertext: Vec<u8>
+    }
+}
+
+pub fn wipe_container_build_items(mut items: Vec<ContainerBuildItem>) needs { bglyph.platform.PlatformSys } {
+    for it in move std.mem.take(mut items) {
+        match move it {
+            .EncryptNew { passphrase, data, .. } => {
+                passphrase.wipe()
+                bglyph.crypto_ffi.memzero_vec(mut data)
+            },
+            .Plain { .. } => {},
+            .PreserveEncrypted { .. } => {},
+        }
+    }
+}
+
+/// Post-write disk reload verification expectation for each embedded attachment.
+pub enum ExpectedWrittenAttachmentCheck {
+    PlainCheck {
+        id: str
+        name: str
+        length: u64
+        sha256: str
+    }
+    FreshEncryptedCheck {
+        id: str
+        expected_name: str
+        expected_plain_len: u64
+        expected_plain_sha256: str
+        verify_passphrase: bglyph.crypto_ffi.SecretBuf
+    }
+    PreservedCiphertextCheck {
+        id: str
+        kdf: bglyph.crypto_ffi.PublicKdfParams
+        aead: bglyph.crypto_ffi.PublicAeadParams
+        ciphertext_len: u64
+        ciphertext_sha256: str
+    }
+}
+
+pub fn wipe_expected_written_checks(mut checks: Vec<ExpectedWrittenAttachmentCheck>) needs { bglyph.platform.PlatformSys } {
+    for chk in move std.mem.take(mut checks) {
+        if move chk is .FreshEncryptedCheck { verify_passphrase, .. } {
+            verify_passphrase.wipe()
+        }
+    }
+}
+
+pub enum StandaloneMutationOp {
+    Add {
+        id: str
+        name: str
+        data: Vec<u8>
+        protect_passphrase: Option<bglyph.crypto_ffi.SecretBuf>
+    }
+    Replace {
+        id: str
+        name_override: Option<str>
+        data: Vec<u8>
+        current_passphrase: Option<bglyph.crypto_ffi.SecretBuf>
+    }
+    Remove {
+        id: str
+    }
+    Protect {
+        id: str
+        new_passphrase: bglyph.crypto_ffi.SecretBuf
+    }
+    ChangePassphrase {
+        id: str
+        current_passphrase: bglyph.crypto_ffi.SecretBuf
+        new_passphrase: bglyph.crypto_ffi.SecretBuf
+    }
+    Unprotect {
+        id: str
+        current_passphrase: bglyph.crypto_ffi.SecretBuf
+    }
+}
+
+pub fn StandaloneMutationOp.wipe(move op: StandaloneMutationOp) needs { bglyph.platform.PlatformSys } {
+    match move op {
+        .Add { protect_passphrase, .. } => {
+            if move protect_passphrase is .Some(p) { p.wipe() }
+        },
+        .Replace { current_passphrase, .. } => {
+            if move current_passphrase is .Some(p) { p.wipe() }
+        },
+        .Remove { .. } => {},
+        .Protect { new_passphrase, .. } => {
+            new_passphrase.wipe()
+        },
+        .ChangePassphrase { current_passphrase, new_passphrase, .. } => {
+            current_passphrase.wipe()
+            new_passphrase.wipe()
+        },
+        .Unprotect { current_passphrase, .. } => {
+            current_passphrase.wipe()
+        },
+    }
 }
 
 @derive(Eq, Show)
@@ -662,14 +984,450 @@ priv fn parse_strict_json_u64(v: view std.json.Value) -> Option<u64> {
     (try std.num.parse_u64(raw)).ok()
 }
 
-/// Strictly validates and parses an untrusted `BGAT` v1 table's header, index JSON, limits,
-/// duplicate keys, duplicate IDs/names, integer bounds, and contiguous data region size.
+priv fn parse_strict_lower_hex_vec(s: str, expected_bytes: u64) -> Option<Vec<u8>> {
+    if s.len() != expected_bytes * 2 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(expected_bytes)
+    for i in 0..expected_bytes {
+        let hi_c = s.byte(i * 2)
+        let lo_c = s.byte(i * 2 + 1)
+        let hi_v: u8 = if hi_c >= '0' && hi_c <= '9' {
+            hi_c - '0'
+        } else if hi_c >= 'a' && hi_c <= 'f' {
+            hi_c - 'a' + 10u8
+        } else {
+            return .None
+        }
+        let lo_v: u8 = if lo_c >= '0' && lo_c <= '9' {
+            lo_c - '0'
+        } else if lo_c >= 'a' && lo_c <= 'f' {
+            lo_c - 'a' + 10u8
+        } else {
+            return .None
+        }
+        out.push((hi_v << 4) | lo_v)
+    }
+    .Some(move out)
+}
+
+priv fn parse_strict_lower_hex_16(s: str) -> Option<[u8; 16]> {
+    let .Some(v) = parse_strict_lower_hex_vec(s, 16) else { return .None }
+    let arr: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { arr[i] = v[i] }
+    .Some(arr)
+}
+
+priv fn parse_strict_lower_hex_24(s: str) -> Option<[u8; 24]> {
+    let .Some(v) = parse_strict_lower_hex_vec(s, 24) else { return .None }
+    let arr: [u8; 24] = [0u8; 24]
+    for i in 0..24u64 { arr[i] = v[i] }
+    .Some(arr)
+}
+
+priv struct CompiledBgatEntry {
+    id: str
+    protection: AttachmentProtectionMode
+    name: str
+    sha256: str
+    kdf: Option<bglyph.crypto_ffi.PublicKdfParams>
+    aead: Option<bglyph.crypto_ffi.PublicAeadParams>
+    raw_bytes: Vec<u8>
+}
+
+/// Automatically encodes `items` into:
+/// - `.None` when `items` is empty (no `BGAT` table emitted).
+/// - `BGAT` v1 when all items are `Plain` (100% backward-compatible deterministic v1 binary).
+/// - `BGAT` v2 when at least one item is `EncryptNew` or `PreserveEncrypted`.
+/// Also returns `Vec<ExpectedWrittenAttachmentCheck>` for mandatory post-write disk reload verification,
+/// and wipes all input `SecretBuf` passphrases before returning.
+pub fn encode_bgat_auto(
+    move items: Vec<ContainerBuildItem>,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(Option<Vec<u8>>, Vec<ExpectedWrittenAttachmentCheck>), Vec<bglyph.model.Diagnostic>> needs { bglyph.platform.PlatformSys } {
+    if items.is_empty() {
+        return .Ok((.None, []))
+    }
+
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if items.len() > limits.max_attachments {
+        wipe_container_build_items(mut items)
+        diags.push(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "attachments",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["attachment count", "${items.len()}", "${limits.max_attachments}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+        return .Err(diags)
+    }
+
+    let any_protected = false
+    let seen_ids: Set<str> = Set.new()
+    let seen_known_names: Map<str, (str, str)> = Map.new()
+    let total_known_plain_bytes: u64 = 0
+    let total_stored_check: u64 = 0
+    let max_single_ct = if limits.max_single_bytes > std.u64.MAX - bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES {
+        std.u64.MAX
+    } else {
+        limits.max_single_bytes + bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES
+    }
+    let max_total_with_overhead = if limits.max_total_bytes > std.u64.MAX - items.len() * bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES {
+        std.u64.MAX
+    } else {
+        limits.max_total_bytes + items.len() * bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES
+    }
+
+    for i in 0..items.len() {
+        let fbase = "attachments[$i]"
+        match items.get_view(i) {
+            .Some(it_v) => match it_v {
+                .Plain { id, name, data } => {
+                    if validate_attachment_id(id.clone(), "$fbase.id", lang) is .Err(d) {
+                        diags.push(d)
+                    } else if !seen_ids.insert(id.clone()) {
+                        diags.push(att_diag(.Error, "DUPLICATE_ATTACHMENT_ID", id.clone(), "$fbase.id", bglyph.i18n.fmt(lang, "diag.att_dup_id", [id.clone()]), ""))
+                    }
+                    if validate_stored_filename(name.clone(), id.clone(), "$fbase.name", lang) is .Err(d) {
+                        diags.push(d)
+                    } else {
+                        let nkey = canonical_filename_collision_key(name.clone())
+                        if seen_known_names.get_view(nkey.clone()) is .Some(prev) {
+                            diags.push(att_diag(.Error, "DUPLICATE_ATTACHMENT_NAME", id.clone(), "$fbase.name", bglyph.i18n.fmt(lang, "diag.att_dup_name", [name.clone(), prev.1.clone(), prev.0.clone()]), bglyph.i18n.tr(lang, "diag.att_invalid_name.fix")))
+                        } else {
+                            seen_known_names.insert(nkey, (id.clone(), name.clone()))
+                        }
+                    }
+                    let len = data.len()
+                    if len > limits.max_single_bytes {
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "$fbase.length", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes ($id)", "$len", "${limits.max_single_bytes}"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    }
+                    if len > limits.max_total_bytes || total_known_plain_bytes > limits.max_total_bytes - len {
+                        let actual_tot = if total_known_plain_bytes > std.u64.MAX - len { std.u64.MAX } else { total_known_plain_bytes + len }
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "attachments", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total attachment bytes", "$actual_tot", "${limits.max_total_bytes}"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    } else {
+                        total_known_plain_bytes += len
+                    }
+                    if len > max_total_with_overhead || total_stored_check > max_total_with_overhead - len {
+                        let actual_tot = if total_stored_check > std.u64.MAX - len { std.u64.MAX } else { total_stored_check + len }
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "attachments", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total stored attachment bytes", "$actual_tot", "$max_total_with_overhead"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    } else {
+                        total_stored_check += len
+                    }
+                },
+                .EncryptNew { id, name, data, passphrase } => {
+                    any_protected = true
+                    if validate_attachment_id(id.clone(), "$fbase.id", lang) is .Err(d) {
+                        diags.push(d)
+                    } else if !seen_ids.insert(id.clone()) {
+                        diags.push(att_diag(.Error, "DUPLICATE_ATTACHMENT_ID", id.clone(), "$fbase.id", bglyph.i18n.fmt(lang, "diag.att_dup_id", [id.clone()]), ""))
+                    }
+                    if validate_stored_filename(name.clone(), id.clone(), "$fbase.name", lang) is .Err(d) {
+                        diags.push(d)
+                    } else {
+                        let nkey = canonical_filename_collision_key(name.clone())
+                        if seen_known_names.get_view(nkey.clone()) is .Some(prev) {
+                            diags.push(att_diag(.Error, "DUPLICATE_ATTACHMENT_NAME", id.clone(), "$fbase.name", bglyph.i18n.fmt(lang, "diag.att_dup_name", [name.clone(), prev.1.clone(), prev.0.clone()]), bglyph.i18n.tr(lang, "diag.att_invalid_name.fix")))
+                        } else {
+                            seen_known_names.insert(nkey, (id.clone(), name.clone()))
+                        }
+                    }
+                    if passphrase.is_empty() {
+                        diags.push(att_diag(.Error, "EMPTY_PASSPHRASE", id.clone(), "$fbase.passphrase", bglyph.i18n.fmt(lang, "diag.pass_empty", [id.clone()]), bglyph.i18n.tr(lang, "diag.pass_empty.fix")))
+                    }
+                    let len = data.len()
+                    let est_ct_len = bglyph.crypto_ffi.INNER_HEADER_FIXED_BYTES + name.len() + len + bglyph.crypto_ffi.AEAD_TAG_BYTES
+                    if len > limits.max_single_bytes {
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "$fbase.length", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes ($id)", "$len", "${limits.max_single_bytes}"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    }
+                    if len > limits.max_total_bytes || total_known_plain_bytes > limits.max_total_bytes - len {
+                        let actual_tot = if total_known_plain_bytes > std.u64.MAX - len { std.u64.MAX } else { total_known_plain_bytes + len }
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "attachments", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total attachment bytes", "$actual_tot", "${limits.max_total_bytes}"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    } else {
+                        total_known_plain_bytes += len
+                    }
+                    if est_ct_len > max_total_with_overhead || total_stored_check > max_total_with_overhead - est_ct_len {
+                        let actual_tot = if total_stored_check > std.u64.MAX - est_ct_len { std.u64.MAX } else { total_stored_check + est_ct_len }
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "attachments", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total stored attachment bytes", "$actual_tot", "$max_total_with_overhead"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    } else {
+                        total_stored_check += est_ct_len
+                    }
+                },
+                .PreserveEncrypted { id, kdf, aead, ciphertext } => {
+                    any_protected = true
+                    if validate_attachment_id(id.clone(), "$fbase.id", lang) is .Err(d) {
+                        diags.push(d)
+                    } else if !seen_ids.insert(id.clone()) {
+                        diags.push(att_diag(.Error, "DUPLICATE_ATTACHMENT_ID", id.clone(), "$fbase.id", bglyph.i18n.fmt(lang, "diag.att_dup_id", [id.clone()]), ""))
+                    }
+                    if bglyph.crypto_ffi.validate_untrusted_kdf_params(kdf, limits.kdf_policy(), id.clone(), "$fbase.kdf", lang) is .Err(d) {
+                        diags.push(d)
+                    }
+                    if bglyph.crypto_ffi.validate_untrusted_aead_params(aead, id.clone(), "$fbase.aead", lang) is .Err(d) {
+                        diags.push(d)
+                    }
+                    let ct_len = ciphertext.len()
+                    if ct_len < bglyph.crypto_ffi.MIN_CIPHERTEXT_BYTES || ct_len > max_single_ct {
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "$fbase.length", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["encrypted attachment ciphertext ($id)", "$ct_len", "$max_single_ct"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    }
+                    if ct_len > max_total_with_overhead || total_stored_check > max_total_with_overhead - ct_len {
+                        let actual_tot = if total_stored_check > std.u64.MAX - ct_len { std.u64.MAX } else { total_stored_check + ct_len }
+                        diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", id.clone(), "attachments", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total attachment bytes", "$actual_tot", "$max_total_with_overhead"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    } else {
+                        total_stored_check += ct_len
+                    }
+                },
+            },
+            .None => {},
+        }
+    }
+
+    if !diags.is_empty() {
+        wipe_container_build_items(mut items)
+        return .Err(diags)
+    }
+
+    // Fast v1 compatibility path: if every item is unprotected, emit exact BGAT v1!
+    if !any_protected {
+        let v1_inputs: Vec<AttachmentInput> = Vec.with_capacity(items.len())
+        let checks: Vec<ExpectedWrittenAttachmentCheck> = Vec.with_capacity(items.len())
+        for it in move items {
+            match move it {
+                .Plain { id, name, data } => {
+                    let sha = sha256_hex(data)
+                    let len = data.len()
+                    checks.push(.PlainCheck {
+                        id: id.clone(),
+                        name: name.clone(),
+                        length: len,
+                        sha256: sha,
+                    })
+                    v1_inputs.push(AttachmentInput { id, name, data: move data })
+                },
+                .EncryptNew { passphrase, data, .. } => {
+                    passphrase.wipe()
+                    bglyph.crypto_ffi.memzero_vec(mut data)
+                },
+                .PreserveEncrypted { .. } => {},
+            }
+        }
+        let blob = match encode_bgat_v1(v1_inputs, limits, lang) {
+            .Ok(b) => b,
+            .Err(errs) => {
+                wipe_expected_written_checks(mut checks)
+                return .Err(errs)
+            },
+        }
+        return .Ok((.Some(move blob), move checks))
+    }
+
+    // BGAT v2 path (>= 1 protected item)
+    let compiled: Vec<CompiledBgatEntry> = Vec.with_capacity(items.len())
+    let checks: Vec<ExpectedWrittenAttachmentCheck> = Vec.with_capacity(items.len())
+    let kdf_policy = limits.kdf_policy()
+
+    for it in move items {
+        match move it {
+            .Plain { id, name, data } => {
+                let sha = sha256_hex(data)
+                let len = data.len()
+                checks.push(.PlainCheck {
+                    id: id.clone(),
+                    name: name.clone(),
+                    length: len,
+                    sha256: sha.clone(),
+                })
+                compiled.push(CompiledBgatEntry {
+                    id,
+                    protection: .None,
+                    name,
+                    sha256: sha,
+                    kdf: .None,
+                    aead: .None,
+                    raw_bytes: move data,
+                })
+            },
+            .EncryptNew { id, name, data, passphrase } => {
+                let plain_sha = sha256_hex(data)
+                let plain_len = data.len()
+                let enc_res = bglyph.crypto_ffi.encrypt_attachment_v2(
+                    id.clone(),
+                    name.clone(),
+                    data,
+                    passphrase,
+                    kdf_policy,
+                    lang,
+                )
+                bglyph.crypto_ffi.memzero_vec(mut data)
+                match move enc_res {
+                    .Ok(triple) => {
+                        let verify_pass = passphrase.clone_secret()
+                        passphrase.wipe()
+                        checks.push(.FreshEncryptedCheck {
+                            id: id.clone(),
+                            expected_name: name,
+                            expected_plain_len: plain_len,
+                            expected_plain_sha256: plain_sha,
+                            verify_passphrase: move verify_pass,
+                        })
+                        compiled.push(CompiledBgatEntry {
+                            id,
+                            protection: .Passphrase,
+                            name: "",
+                            sha256: "",
+                            kdf: .Some(triple.0),
+                            aead: .Some(triple.1),
+                            raw_bytes: triple.2,
+                        })
+                    },
+                    .Err(d) => {
+                        passphrase.wipe()
+                        wipe_expected_written_checks(mut checks)
+                        diags.push(d)
+                        return .Err(diags)
+                    },
+                }
+            },
+            .PreserveEncrypted { id, kdf, aead, ciphertext } => {
+                let ct_sha = sha256_hex(ciphertext)
+                let ct_len = ciphertext.len()
+                checks.push(.PreservedCiphertextCheck {
+                    id: id.clone(),
+                    kdf: kdf.clone(),
+                    aead: aead.clone(),
+                    ciphertext_len: ct_len,
+                    ciphertext_sha256: ct_sha,
+                })
+                compiled.push(CompiledBgatEntry {
+                    id,
+                    protection: .Passphrase,
+                    name: "",
+                    sha256: "",
+                    kdf: .Some(kdf),
+                    aead: .Some(aead),
+                    raw_bytes: move ciphertext,
+                })
+            },
+        }
+    }
+
+    // Sort deterministically by ID ascending
+    compiled.sort_by { a, b => a.id.cmp(b.id) }
+
+    let total_data_bytes: u64 = 0
+    for c in compiled {
+        total_data_bytes += c.raw_bytes.len()
+    }
+
+    let jw = std.json.Writer.new()
+    let cur_off: u64 = 0
+    jw.object { mut jw =>
+        jw.key("entries")
+        jw.array { mut jw =>
+            for i in 0..compiled.len() {
+                if compiled.get_view(i) is .Some(ent) {
+                    let len = ent.raw_bytes.len()
+                    jw.object { mut jw =>
+                        jw.field_str("id", ent.id)
+                        jw.field_str("protection", ent.protection.as_str())
+                        match ent.protection {
+                            .None => {
+                                jw.field_str("name", ent.name)
+                                jw.field_u64("offset", cur_off)
+                                jw.field_u64("length", len)
+                                jw.field_str("sha256", ent.sha256)
+                            },
+                            .Passphrase => {
+                                jw.field_u64("offset", cur_off)
+                                jw.field_u64("length", len)
+                                if ent.kdf is .Some(kp) {
+                                    jw.key("kdf")
+                                    jw.object { mut jw =>
+                                        jw.field_str("alg", kp.alg)
+                                        jw.field_u64("ops", kp.ops.to_u64())
+                                        jw.field_u64("memKib", kp.mem_kib.to_u64())
+                                        jw.field_u64("parallelism", kp.parallelism.to_u64())
+                                        jw.field_str("saltHex", kp.salt_hex())
+                                    }
+                                }
+                                if ent.aead is .Some(ap) {
+                                    jw.key("aead")
+                                    jw.object { mut jw =>
+                                        jw.field_str("alg", ap.alg)
+                                        jw.field_str("nonceHex", ap.nonce_hex())
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    cur_off += len
+                }
+            }
+        }
+    }
+
+    let index_json = jw.finish()
+    let index_bytes = std.bytes.of_str(index_json)
+    if index_bytes.len() > limits.max_index_bytes {
+        wipe_expected_written_checks(mut checks)
+        diags.push(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "BGAT.index",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["BGAT index bytes", "${index_bytes.len()}", "${limits.max_index_bytes}"]),
+            bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        ))
+        return .Err(diags)
+    }
+
+    let table_total = 12 + index_bytes.len() + total_data_bytes
+    if table_total > std.u32.MAX.to_u64() {
+        wipe_expected_written_checks(mut checks)
+        diags.push(att_diag(
+            .Error,
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            "",
+            "BGAT",
+            bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["BGAT table bytes", "$table_total", "${std.u32.MAX}"]),
+            "",
+        ))
+        return .Err(diags)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(table_total)
+    out.push_bytes(BGAT_TAG)
+    out.push_u16_be(BGAT_VERSION_V2)
+    out.push_u16_be(0)
+    out.push_u32_be(index_bytes.len().to_u32())
+    out.push_bytes(index_bytes)
+    for c in compiled {
+        out.push_bytes(c.raw_bytes)
+    }
+
+    .Ok((.Some(std.bytes.Bytes.into_vec(move out)), move checks))
+}
+
+/// Strictly validates and parses an untrusted `BGAT` v1 or v2 table's header, index JSON, limits,
+/// duplicate keys, duplicate IDs/names, KDF/AEAD policy bounds, integer bounds, and contiguous data region size.
 /// Returns `(entries, data_region_start_offset)`.
 pub fn parse_bgat_index_untrusted(
     bgat: [u8],
     limits: view AttachmentLimits,
     lang: bglyph.i18n.Lang,
 ) -> Result<(Vec<AttachmentIndexEntry>, u64), bglyph.model.Diagnostic> {
+    let (_, entries, data_start) = parse_bgat_index_with_version_untrusted(bgat, limits, true, lang)?
+    .Ok((move entries, data_start))
+}
+
+pub fn parse_bgat_index_with_version_untrusted(
+    bgat: [u8],
+    limits: view AttachmentLimits,
+    allow_v2: bool,
+    lang: bglyph.i18n.Lang,
+) -> Result<(u16, Vec<AttachmentIndexEntry>, u64), bglyph.model.Diagnostic> {
     if bgat.len() < 12 {
         return .Err(att_diag(
             .Error,
@@ -691,7 +1449,7 @@ pub fn parse_bgat_index_untrusted(
         ))
     }
     let ver = u16_be(bgat, 4) ?? 0
-    if ver != BGAT_VERSION_V1 {
+    if ver != BGAT_VERSION_V1 && (!allow_v2 || ver != BGAT_VERSION_V2) {
         return .Err(att_diag(
             .Error,
             "UNSUPPORTED_BGAT_VERSION",
@@ -799,47 +1557,85 @@ pub fn parse_bgat_index_untrusted(
     let seen_ids: Set<str> = Set.new()
     let seen_names: Map<str, (str, str)> = Map.new()
     let expected_offset: u64 = 0
+    let max_single_ct = if limits.max_single_bytes > std.u64.MAX - bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES {
+        std.u64.MAX
+    } else {
+        limits.max_single_bytes + bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES
+    }
+    let max_total_data = if ver == BGAT_VERSION_V1 {
+        limits.max_total_bytes
+    } else if limits.max_total_bytes > std.u64.MAX - entries_v.len() * bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES {
+        std.u64.MAX
+    } else {
+        limits.max_total_bytes + entries_v.len() * bglyph.crypto_ffi.MAX_CIPHERTEXT_OVERHEAD_BYTES
+    }
+    let kdf_policy = limits.kdf_policy()
 
     for i in 0..entries_v.len() {
         let .Some(ev) = entries_v.at_view(i) else { continue }
         let fbase = "BGAT.entries[$i]"
-        match ev {
-            .Object { keys, .. } => {
-                if keys.len() != 5 {
-                    return .Err(att_diag(
-                        .Error,
-                        "CORRUPT_BGAT_TABLE",
-                        "",
-                        fbase,
-                        bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entry must have exactly 5 keys (id, name, offset, length, sha256)"]),
-                        "",
-                    ))
-                }
-                let key_set: Set<str> = Set.new()
-                for ki in 0..keys.len() {
-                    let k = keys.get(ki).clone()
-                    if (k != "id" && k != "name" && k != "offset" && k != "length" && k != "sha256")
-                        || !key_set.insert(k)
-                    {
-                        return .Err(att_diag(
-                            .Error,
-                            "CORRUPT_BGAT_TABLE",
-                            "",
-                            fbase,
-                            bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["duplicate or unknown key in BGAT entry"]),
-                            "",
-                        ))
+
+        let prot_mode: AttachmentProtectionMode = if ver == BGAT_VERSION_V1 {
+            match ev {
+                .Object { keys, .. } => {
+                    if keys.len() != 5 {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["v1 entry must have exactly 5 keys (id, name, offset, length, sha256)"]), ""))
                     }
+                    let key_set: Set<str> = Set.new()
+                    for ki in 0..keys.len() {
+                        let k = keys.get(ki).clone()
+                        if (k != "id" && k != "name" && k != "offset" && k != "length" && k != "sha256")
+                            || !key_set.insert(k)
+                        {
+                            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["duplicate or unknown key in BGAT v1 entry"]), ""))
+                        }
+                    }
+                },
+                _ => return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entry must be an object"]), "")),
+            }
+            .None
+        } else {
+            // BGAT v2: inspect unique keys and explicit "protection"
+            match ev {
+                .Object { keys, .. } => {
+                    let key_set: Set<str> = Set.new()
+                    for ki in 0..keys.len() {
+                        if !key_set.insert(keys.get(ki).clone()) {
+                            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["duplicate key in BGAT v2 entry"]), ""))
+                        }
+                    }
+                },
+                _ => return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entry must be an object"]), "")),
+            }
+            let prot_str = if ev.get_view("protection") is .Some(pv) {
+                if pv.as_str() is .Some(s) { s } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", "$fbase.protection", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["protection must be string"]), ""))
                 }
-            },
-            _ => return .Err(att_diag(
-                .Error,
-                "CORRUPT_BGAT_TABLE",
-                "",
-                fbase,
-                bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["entry must be an object"]),
-                "",
-            )),
+            } else {
+                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", "$fbase.protection", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing protection field in BGAT v2 entry"]), ""))
+            }
+            let .Some(pm) = AttachmentProtectionMode.parse_opt(prot_str.clone()) else {
+                return .Err(att_diag(.Error, "UNSUPPORTED_PROTECTION_MODE", "", "$fbase.protection", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["unsupported protection mode '$prot_str'"]), ""))
+            }
+            match ev {
+                .Object { keys, .. } => {
+                    if keys.len() != 6 {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["BGAT v2 entry has invalid key count (${keys.len()})"]), ""))
+                    }
+                    for ki in 0..keys.len() {
+                        let k = keys.get(ki).clone()
+                        let allowed = match pm {
+                            .None => k == "id" || k == "protection" || k == "name" || k == "offset" || k == "length" || k == "sha256",
+                            .Passphrase => k == "id" || k == "protection" || k == "offset" || k == "length" || k == "kdf" || k == "aead",
+                        }
+                        if !allowed {
+                            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", "", fbase, bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["unexpected key '$k' in BGAT v2 entry"]), ""))
+                        }
+                    }
+                },
+                _ => {},
+            }
+            pm
         }
 
         let id = if ev.get_view("id") is .Some(iv) {
@@ -865,31 +1661,6 @@ pub fn parse_bgat_index_untrusted(
             ))
         }
 
-        let name = if ev.get_view("name") is .Some(nv) {
-            if nv.as_str() is .Some(s) { s } else {
-                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.name", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["name must be string"]), ""))
-            }
-        } else {
-            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.name", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing name"]), ""))
-        }
-
-        match validate_stored_filename(name.clone(), id.clone(), "$fbase.name", lang) {
-            .Ok(_) => {},
-            .Err(d) => return .Err(d),
-        }
-        let nkey = canonical_filename_collision_key(name)
-        if seen_names.get_view(nkey.clone()) is .Some(prev) {
-            return .Err(att_diag(
-                .Error,
-                "DUPLICATE_ATTACHMENT_NAME",
-                id,
-                "$fbase.name",
-                bglyph.i18n.fmt(lang, "diag.att_dup_name", [name, prev.1.clone(), prev.0.clone()]),
-                "",
-            ))
-        }
-        seen_names.insert(nkey, (id.clone(), name.clone()))
-
         let offset = if ev.get_view("offset") is .Some(ov) {
             if parse_strict_json_u64(ov) is .Some(n) { n } else {
                 return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.offset", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["invalid integer offset"]), ""))
@@ -906,17 +1677,6 @@ pub fn parse_bgat_index_untrusted(
             return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.length", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing length"]), ""))
         }
 
-        if length > limits.max_single_bytes {
-            return .Err(att_diag(
-                .Error,
-                "ATTACHMENT_LIMIT_EXCEEDED",
-                id.clone(),
-                "$fbase.length",
-                bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes ($id)", "$length", "${limits.max_single_bytes}"]),
-                bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
-            ))
-        }
-
         if offset != expected_offset {
             return .Err(att_diag(
                 .Error,
@@ -927,7 +1687,7 @@ pub fn parse_bgat_index_untrusted(
                 "",
             ))
         }
-        if length > limits.max_total_bytes || expected_offset > limits.max_total_bytes - length {
+        if length > max_total_data || expected_offset > max_total_data - length {
             let actual_tot = if expected_offset > std.u64.MAX - length { std.u64.MAX } else { expected_offset + length }
             return .Err(att_diag(
                 .Error,
@@ -940,26 +1700,221 @@ pub fn parse_bgat_index_untrusted(
         }
         expected_offset += length
 
-        let sha = if ev.get_view("sha256") is .Some(sv) {
-            if sv.as_str() is .Some(s) { s } else {
-                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.sha256", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["sha256 must be string"]), ""))
-            }
-        } else {
-            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.sha256", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing sha256"]), ""))
-        }
+        match prot_mode {
+            .None => {
+                if length > limits.max_single_bytes {
+                    return .Err(att_diag(
+                        .Error,
+                        "ATTACHMENT_LIMIT_EXCEEDED",
+                        id.clone(),
+                        "$fbase.length",
+                        bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes ($id)", "$length", "${limits.max_single_bytes}"]),
+                        bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+                    ))
+                }
+                let name = if ev.get_view("name") is .Some(nv) {
+                    if nv.as_str() is .Some(s) { s } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.name", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["name must be string"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.name", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing name"]), ""))
+                }
+                match validate_stored_filename(name.clone(), id.clone(), "$fbase.name", lang) {
+                    .Ok(_) => {},
+                    .Err(d) => return .Err(d),
+                }
+                let nkey = canonical_filename_collision_key(name)
+                if seen_names.get_view(nkey.clone()) is .Some(prev) {
+                    return .Err(att_diag(
+                        .Error,
+                        "DUPLICATE_ATTACHMENT_NAME",
+                        id,
+                        "$fbase.name",
+                        bglyph.i18n.fmt(lang, "diag.att_dup_name", [name, prev.1.clone(), prev.0.clone()]),
+                        "",
+                    ))
+                }
+                seen_names.insert(nkey, (id.clone(), name.clone()))
 
-        if !is_valid_sha256_lower_hex(sha) {
-            return .Err(att_diag(
-                .Error,
-                "INVALID_ATTACHMENT_DIGEST",
-                id,
-                "$fbase.sha256",
-                bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["sha256 must be 64 lowercase hexadecimal characters"]),
-                "",
-            ))
-        }
+                let sha = if ev.get_view("sha256") is .Some(sv) {
+                    if sv.as_str() is .Some(s) { s } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.sha256", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["sha256 must be string"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.sha256", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing sha256"]), ""))
+                }
+                if !is_valid_sha256_lower_hex(sha) {
+                    return .Err(att_diag(
+                        .Error,
+                        "INVALID_ATTACHMENT_DIGEST",
+                        id,
+                        "$fbase.sha256",
+                        bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["sha256 must be 64 lowercase hexadecimal characters"]),
+                        "",
+                    ))
+                }
+                out.push(AttachmentIndexEntry {
+                    id,
+                    protection: .None,
+                    name,
+                    offset,
+                    length,
+                    sha256: sha,
+                    kdf: .None,
+                    aead: .None,
+                })
+            },
+            .Passphrase => {
+                if length < bglyph.crypto_ffi.MIN_CIPHERTEXT_BYTES {
+                    return .Err(att_diag(
+                        .Error,
+                        "CORRUPT_BGAT_TABLE",
+                        id,
+                        "$fbase.length",
+                        bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["protected entry ciphertext shorter than 63-byte minimum envelope"]),
+                        "",
+                    ))
+                }
+                if length > max_single_ct {
+                    return .Err(att_diag(
+                        .Error,
+                        "ATTACHMENT_LIMIT_EXCEEDED",
+                        id.clone(),
+                        "$fbase.length",
+                        bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["encrypted attachment ciphertext ($id)", "$length", "$max_single_ct"]),
+                        bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+                    ))
+                }
 
-        out.push(AttachmentIndexEntry { id, name, offset, length, sha256: sha })
+                // Parse & validate `kdf`
+                let .Some(kdf_v) = ev.get_view("kdf") else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing kdf object"]), ""))
+                }
+                match kdf_v {
+                    .Object { keys, .. } => {
+                        if keys.len() != 5 {
+                            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["kdf must have strictly 5 keys (alg, ops, memKib, parallelism, saltHex)"]), ""))
+                        }
+                        let ks: Set<str> = Set.new()
+                        for ki in 0..keys.len() {
+                            let k = keys.get(ki).clone()
+                            if (k != "alg" && k != "ops" && k != "memKib" && k != "parallelism" && k != "saltHex") || !ks.insert(k) {
+                                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["duplicate or unknown key in kdf"]), ""))
+                            }
+                        }
+                    },
+                    _ => return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["kdf must be object"]), "")),
+                }
+                let kdf_alg = if kdf_v.get_view("alg") is .Some(av) {
+                    if av.as_str() is .Some(s) { s } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.alg", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["kdf.alg must be string"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.alg", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing kdf.alg"]), ""))
+                }
+                let kdf_ops_u64 = if kdf_v.get_view("ops") is .Some(ov) {
+                    if parse_strict_json_u64(ov) is .Some(n) { n } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.ops", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["invalid kdf.ops"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.ops", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing kdf.ops"]), ""))
+                }
+                let kdf_mem_u64 = if kdf_v.get_view("memKib") is .Some(mv) {
+                    if parse_strict_json_u64(mv) is .Some(n) { n } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.memKib", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["invalid kdf.memKib"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.memKib", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing kdf.memKib"]), ""))
+                }
+                let kdf_par_u64 = if kdf_v.get_view("parallelism") is .Some(pv) {
+                    if parse_strict_json_u64(pv) is .Some(n) { n } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.parallelism", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["invalid kdf.parallelism"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.parallelism", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing kdf.parallelism"]), ""))
+                }
+                if kdf_ops_u64 > std.u32.MAX.to_u64() || kdf_mem_u64 > std.u32.MAX.to_u64() || kdf_par_u64 > std.u32.MAX.to_u64() {
+                    return .Err(att_diag(.Error, "KDF_LIMIT_EXCEEDED", id, "$fbase.kdf", bglyph.i18n.fmt(lang, "diag.kdf_bounds", [id.clone(), "u64 overflow", "u32"]), ""))
+                }
+                let salt_hex_str = if kdf_v.get_view("saltHex") is .Some(sv) {
+                    if sv.as_str() is .Some(s) { s } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.saltHex", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["saltHex must be string"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.saltHex", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing saltHex"]), ""))
+                }
+                let .Some(salt_arr) = parse_strict_lower_hex_16(salt_hex_str) else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.kdf.saltHex", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["saltHex must be 32 lowercase hex characters"]), ""))
+                }
+                let kdf_params = bglyph.crypto_ffi.PublicKdfParams {
+                    alg: kdf_alg,
+                    ops: kdf_ops_u64.to_u32(),
+                    mem_kib: kdf_mem_u64.to_u32(),
+                    parallelism: kdf_par_u64.to_u32(),
+                    salt: salt_arr,
+                }
+                match bglyph.crypto_ffi.validate_untrusted_kdf_params(kdf_params, kdf_policy, id.clone(), "$fbase.kdf", lang) {
+                    .Ok(_) => {},
+                    .Err(d) => return .Err(d),
+                }
+
+                // Parse & validate `aead`
+                let .Some(aead_v) = ev.get_view("aead") else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing aead object"]), ""))
+                }
+                match aead_v {
+                    .Object { keys, .. } => {
+                        if keys.len() != 2 {
+                            return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["aead must have strictly 2 keys (alg, nonceHex)"]), ""))
+                        }
+                        let ks: Set<str> = Set.new()
+                        for ki in 0..keys.len() {
+                            let k = keys.get(ki).clone()
+                            if (k != "alg" && k != "nonceHex") || !ks.insert(k) {
+                                return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["duplicate or unknown key in aead"]), ""))
+                            }
+                        }
+                    },
+                    _ => return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["aead must be object"]), "")),
+                }
+                let aead_alg = if aead_v.get_view("alg") is .Some(av) {
+                    if av.as_str() is .Some(s) { s } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead.alg", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["aead.alg must be string"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead.alg", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing aead.alg"]), ""))
+                }
+                let nonce_hex_str = if aead_v.get_view("nonceHex") is .Some(nv) {
+                    if nv.as_str() is .Some(s) { s } else {
+                        return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead.nonceHex", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["nonceHex must be string"]), ""))
+                    }
+                } else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead.nonceHex", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["missing nonceHex"]), ""))
+                }
+                let .Some(nonce_arr) = parse_strict_lower_hex_24(nonce_hex_str) else {
+                    return .Err(att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "$fbase.aead.nonceHex", bglyph.i18n.fmt(lang, "diag.bgat_corrupt", ["nonceHex must be 48 lowercase hex characters"]), ""))
+                }
+                let aead_params = bglyph.crypto_ffi.PublicAeadParams {
+                    alg: aead_alg,
+                    nonce: nonce_arr,
+                }
+                match bglyph.crypto_ffi.validate_untrusted_aead_params(aead_params, id.clone(), "$fbase.aead", lang) {
+                    .Ok(_) => {},
+                    .Err(d) => return .Err(d),
+                }
+
+                out.push(AttachmentIndexEntry {
+                    id,
+                    protection: .Passphrase,
+                    name: "",
+                    offset,
+                    length,
+                    sha256: "",
+                    kdf: .Some(move kdf_params),
+                    aead: .Some(move aead_params),
+                })
+            },
+        }
     }
 
     let data_start = 12 + index_len
@@ -984,7 +1939,7 @@ pub fn parse_bgat_index_untrusted(
         ))
     }
 
-    .Ok((move out, data_start))
+    .Ok((ver, move out, data_start))
 }
 
 priv fn tag_to_u32(t: [u8; 4]) -> u32 {
@@ -1225,7 +2180,7 @@ priv fn find_bgat_table_view(tables: view Vec<bglyph.ttf_minimal.RawTable>) -> O
 }
 
 /// Lists attachment index metadata from a `.ttf` or `.woff2` font binary WITHOUT running full payload SHA-256 checks
-/// (explicitly marked as unverified index metadata; structural `BGAT` bounds are still strictly validated).
+/// or requesting any passphrases (locked entries report `protection: Passphrase`, `name: ""`, `sha256: ""`, and ciphertext `length`).
 pub fn list_font_attachments_bytes(
     font_bytes: [u8],
     source_label: str,
@@ -1240,13 +2195,14 @@ pub fn list_font_attachments_bytes(
         return .Ok(AttachmentListReport {
             format: container.format,
             has_bgat_table: false,
+            bgat_version: 0,
             has_dsig_table: container.has_dsig,
             total_bytes: 0,
             entries: [],
         })
     }
-    let (entries, _) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
-        .Ok(pair) => pair,
+    let (ver, entries, _) = match parse_bgat_index_with_version_untrusted(bgat_raw, limits, true, lang) {
+        .Ok(triple) => triple,
         .Err(d) => return .Err(d),
     }
     let tot: u64 = 0
@@ -1256,20 +2212,50 @@ pub fn list_font_attachments_bytes(
     .Ok(AttachmentListReport {
         format: container.format,
         has_bgat_table: true,
+        bgat_version: ver,
         has_dsig_table: container.has_dsig,
         total_bytes: tot,
         entries: move entries,
     })
 }
 
-/// Verifies container integrity, `BGAT` v1 index invariants, and every embedded attachment's
-/// SHA-256 payload digest directly from the standalone `.ttf` or `.woff2` font binary.
+/// Verifies container integrity, `BGAT` v1/v2 index invariants, and every embedded attachment's
+/// cryptographic integrity (`require_decrypt_targeted = true`: any protected item without a passphrase fails with `PASSPHRASE_REQUIRED`).
 pub fn verify_font_attachments_bytes(
     font_bytes: [u8],
     source_label: str,
     limits: view AttachmentLimits,
     lang: bglyph.i18n.Lang,
-) -> AttachmentVerifyReport {
+) -> AttachmentVerifyReport needs { bglyph.platform.PlatformSys } {
+    let empty_pm = PassphraseMap.empty()
+    verify_font_attachments_filtered_bytes(
+        font_bytes,
+        source_label,
+        [],
+        empty_pm,
+        true,
+        limits,
+        lang,
+    )
+}
+
+/// Verifies all (or `filter_ids`-selected) attachments in `font_bytes`:
+/// - Unprotected items are verified via SHA-256.
+/// - Protected items NEVER return `verified: true` from structural check alone:
+///   - When a `current` passphrase is supplied for `id`, authenticates & decrypts via Argon2id13 + XChaCha20-Poly1305,
+///     validates the decrypted filename & inner SHA-256, and wipes plaintext immediately.
+///   - When no passphrase is supplied: if `require_decrypt_targeted` is `true` (CLI `verify` / explicit GUI `Verify`),
+///     records `PASSPHRASE_REQUIRED` and sets `ok: false`; if `false` (GUI `OpenAndVerify` initial inspect),
+///     reports `locked: true, verified: false, ciphertext_intact: true` without failing the open.
+pub fn verify_font_attachments_filtered_bytes(
+    font_bytes: [u8],
+    source_label: str,
+    filter_ids: [str],
+    passphrases: view PassphraseMap,
+    require_decrypt_targeted: bool,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> AttachmentVerifyReport needs { bglyph.platform.PlatformSys } {
     let diags: Vec<bglyph.model.Diagnostic> = []
     let container = match parse_font_container_untrusted(font_bytes, source_label, limits, lang) {
         .Ok(c) => c,
@@ -1279,6 +2265,7 @@ pub fn verify_font_attachments_bytes(
                 ok: false,
                 format: .Ttf,
                 has_bgat_table: false,
+                bgat_version: 0,
                 has_dsig_table: false,
                 total_bytes: 0,
                 items: [],
@@ -1288,10 +2275,21 @@ pub fn verify_font_attachments_bytes(
     }
 
     let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
+        if !filter_ids.is_empty() {
+            for fid in filter_ids {
+                diags.push(att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", fid.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [fid.clone()]), ""))
+            }
+        }
+        if !passphrases.is_empty() {
+            for pair in passphrases.entries {
+                diags.push(att_diag(.Error, "UNEXPECTED_PASSPHRASE_ID", pair.0.clone(), "passphrases", bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["unexpected attachment ID '${pair.0}'"]), ""))
+            }
+        }
         return AttachmentVerifyReport {
-            ok: true,
+            ok: !bglyph.model.has_errors(diags),
             format: container.format,
             has_bgat_table: false,
+            bgat_version: 0,
             has_dsig_table: container.has_dsig,
             total_bytes: 0,
             items: [],
@@ -1299,14 +2297,15 @@ pub fn verify_font_attachments_bytes(
         }
     }
 
-    let (entries, data_start) = match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
-        .Ok(pair) => pair,
+    let (ver, entries, data_start) = match parse_bgat_index_with_version_untrusted(bgat_raw, limits, true, lang) {
+        .Ok(triple) => triple,
         .Err(d) => {
             diags.push(d)
             return AttachmentVerifyReport {
                 ok: false,
                 format: container.format,
                 has_bgat_table: true,
+                bgat_version: 0,
                 has_dsig_table: container.has_dsig,
                 total_bytes: 0,
                 items: [],
@@ -1315,43 +2314,198 @@ pub fn verify_font_attachments_bytes(
         },
     }
 
+    let filter_set: Set<str> = Set.new()
+    if !filter_ids.is_empty() {
+        for fid in filter_ids {
+            let exists = false
+            for e in entries {
+                if e.id == fid {
+                    exists = true
+                    break
+                }
+            }
+            if !exists {
+                diags.push(att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", fid.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [fid.clone()]), ""))
+            } else {
+                let _ = filter_set.insert(fid.clone())
+            }
+        }
+    }
+
+    // Reject extra/unused IDs or wrong roles (`new` instead of `current`) in `passphrases`
+    for i in 0..passphrases.entries.len() {
+        let pid = passphrases.entries[i].0.clone()
+        if passphrases.entries.get_view(i) is .Some(pv) {
+            if pv.1.has_new || !pv.1.has_current {
+                diags.push(att_diag(.Error, "INVALID_PASSPHRASE_ROLE", pid.clone(), "passphrases", bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["verify expects only 'current' passphrase for '$pid'"]), ""))
+            }
+        }
+        let targeted_prot = false
+        for e in entries {
+            if e.id == pid && (filter_ids.is_empty() || filter_set.contains(pid)) && e.protection == .Passphrase {
+                targeted_prot = true
+                break
+            }
+        }
+        if !targeted_prot {
+            diags.push(att_diag(.Error, "UNEXPECTED_PASSPHRASE_ID", pid.clone(), "passphrases", bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["attachment '$pid' is not a targeted protected entry"]), ""))
+        }
+    }
+
     let items: Vec<AttachmentVerifyItem> = Vec.with_capacity(entries.len())
     let total_bytes: u64 = 0
-    let all_ok = true
+    let all_ok = !bglyph.model.has_errors(diags)
+    let kdf_policy = limits.kdf_policy()
 
     for e in move entries {
+        if !filter_ids.is_empty() && !filter_set.contains(e.id) {
+            continue
+        }
         total_bytes += e.length
         let start = data_start + e.offset
         let end = start + e.length
         let slice = bgat_raw[start..end]
-        let actual_sha = sha256_hex(slice)
-        let matched = actual_sha == e.sha256
-        if !matched {
-            all_ok = false
-            diags.push(att_diag(
-                .Error,
-                "ATTACHMENT_DIGEST_MISMATCH",
-                e.id.clone(),
-                "BGAT.entries",
-                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id.clone(), e.sha256.clone(), actual_sha.clone()]),
-                "",
-            ))
+
+        match e.protection {
+            .None => {
+                let actual_sha = sha256_hex(slice)
+                let matched = actual_sha == e.sha256
+                if !matched {
+                    all_ok = false
+                    diags.push(att_diag(
+                        .Error,
+                        "ATTACHMENT_DIGEST_MISMATCH",
+                        e.id.clone(),
+                        "BGAT.entries",
+                        bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id.clone(), e.sha256.clone(), actual_sha.clone()]),
+                        "",
+                    ))
+                }
+                items.push(AttachmentVerifyItem {
+                    id: e.id,
+                    protection: .None,
+                    locked: false,
+                    ciphertext_intact: matched,
+                    name: e.name,
+                    offset: e.offset,
+                    length: e.length,
+                    plain_length: e.length,
+                    expected_sha256: e.sha256,
+                    actual_sha256: actual_sha,
+                    verified: matched,
+                })
+            },
+            .Passphrase => {
+                if passphrases.get_current_view(e.id.clone()) is .Some(cur_pass) {
+                    let .Some(kp) = e.kdf else {
+                        all_ok = false
+                        continue
+                    }
+                    let .Some(ap) = e.aead else {
+                        all_ok = false
+                        continue
+                    }
+                    match bglyph.crypto_ffi.decrypt_attachment_v2(
+                        e.id.clone(),
+                        kp,
+                        ap,
+                        slice,
+                        cur_pass,
+                        limits.max_single_bytes,
+                        kdf_policy,
+                        lang,
+                    ) {
+                        .Ok(dec) => {
+                            let plain_len = dec.data.len()
+                            bglyph.crypto_ffi.memzero_vec(mut dec.data)
+                            match validate_stored_filename(dec.name.clone(), e.id.clone(), "BGAT.decrypted.name", lang) {
+                                .Ok(_) => {
+                                    items.push(AttachmentVerifyItem {
+                                        id: e.id,
+                                        protection: .Passphrase,
+                                        locked: false,
+                                        ciphertext_intact: true,
+                                        name: dec.name,
+                                        offset: e.offset,
+                                        length: e.length,
+                                        plain_length: plain_len,
+                                        expected_sha256: dec.sha256_hex.clone(),
+                                        actual_sha256: dec.sha256_hex,
+                                        verified: true,
+                                    })
+                                },
+                                .Err(nd) => {
+                                    all_ok = false
+                                    diags.push(nd)
+                                    items.push(AttachmentVerifyItem {
+                                        id: e.id,
+                                        protection: .Passphrase,
+                                        locked: true,
+                                        ciphertext_intact: false,
+                                        name: "",
+                                        offset: e.offset,
+                                        length: e.length,
+                                        plain_length: 0,
+                                        expected_sha256: "",
+                                        actual_sha256: "",
+                                        verified: false,
+                                    })
+                                },
+                            }
+                        },
+                        .Err(d) => {
+                            all_ok = false
+                            diags.push(d)
+                            items.push(AttachmentVerifyItem {
+                                id: e.id,
+                                protection: .Passphrase,
+                                locked: true,
+                                ciphertext_intact: false,
+                                name: "",
+                                offset: e.offset,
+                                length: e.length,
+                                plain_length: 0,
+                                expected_sha256: "",
+                                actual_sha256: "",
+                                verified: false,
+                            })
+                        },
+                    }
+                } else {
+                    if require_decrypt_targeted {
+                        all_ok = false
+                        diags.push(att_diag(
+                            .Error,
+                            "PASSPHRASE_REQUIRED",
+                            e.id.clone(),
+                            "passphrase",
+                            bglyph.i18n.fmt(lang, "diag.pass_required", [e.id.clone(), "current"]),
+                            bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                        ))
+                    }
+                    items.push(AttachmentVerifyItem {
+                        id: e.id,
+                        protection: .Passphrase,
+                        locked: true,
+                        ciphertext_intact: true,
+                        name: "",
+                        offset: e.offset,
+                        length: e.length,
+                        plain_length: 0,
+                        expected_sha256: "",
+                        actual_sha256: "",
+                        verified: false,
+                    })
+                }
+            },
         }
-        items.push(AttachmentVerifyItem {
-            id: e.id,
-            name: e.name,
-            offset: e.offset,
-            length: e.length,
-            expected_sha256: e.sha256,
-            actual_sha256: actual_sha,
-            verified: matched,
-        })
     }
 
     AttachmentVerifyReport {
         ok: all_ok && !bglyph.model.has_errors(diags),
         format: container.format,
         has_bgat_table: true,
+        bgat_version: ver,
         has_dsig_table: container.has_dsig,
         total_bytes,
         items: move items,
@@ -1359,8 +2513,8 @@ pub fn verify_font_attachments_bytes(
     }
 }
 
-/// Extracts all currently embedded verified `AttachmentInput` payloads from `container`
-/// (refusing to mutate if an existing `BGAT` table is corrupt, unknown-version, or fails SHA-256).
+/// Extracts all currently embedded verified unprotected `AttachmentInput` payloads from a v1/unprotected container
+/// (rejects if any protected entry is present; callers supporting v2 protected preservation use `read_container_build_items_preserving_locked` or `mutate_font_attachments_v2_bytes`).
 pub fn read_verified_attachment_inputs_from_container(
     container: view ParsedSfntContainer,
     limits: view AttachmentLimits,
@@ -1376,6 +2530,17 @@ pub fn read_verified_attachment_inputs_from_container(
     let out: Vec<AttachmentInput> = Vec.with_capacity(entries.len())
     let errs: Vec<bglyph.model.Diagnostic> = []
     for e in move entries {
+        if e.protection == .Passphrase {
+            errs.push(att_diag(
+                .Error,
+                "PASSPHRASE_REQUIRED",
+                e.id.clone(),
+                "passphrase",
+                bglyph.i18n.fmt(lang, "diag.pass_required", [e.id, "current"]),
+                bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+            ))
+            continue
+        }
         let start = data_start + e.offset
         let end = start + e.length
         let payload = bgat_raw[start..end].to_vec()
@@ -1401,6 +2566,488 @@ pub fn read_verified_attachment_inputs_from_container(
         return .Err(errs)
     }
     .Ok(move out)
+}
+
+/// Rebuilds `container` with `build_items` (`BGAT` omitted when empty, `BGAT` v1 when all `Plain`, `BGAT` v2 when `>= 1` protected)
+/// WITHOUT recompiling glyphs or GSUB. Always wipes input `SecretBuf` passphrases.
+pub fn rebuild_container_with_build_items(
+    container: view ParsedSfntContainer,
+    move build_items: Vec<ContainerBuildItem>,
+    output_format: FontContainerFormat,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(Vec<u8>, Vec<ExpectedWrittenAttachmentCheck>, Vec<bglyph.model.Diagnostic>), Vec<bglyph.model.Diagnostic>> needs { bglyph.platform.PlatformSys } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let (bgat_opt, checks) = match encode_bgat_auto(move build_items, limits, lang) {
+        .Ok(pair) => pair,
+        .Err(errs) => return .Err(errs),
+    }
+
+    let kept_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(container.tables.len() + 1)
+    let stripped_dsig = false
+    for i in 0..container.tables.len() {
+        let tag = container.tables[i].tag
+        if tag == BGAT_TAG {
+            continue
+        }
+        if tag == b"DSIG" {
+            stripped_dsig = true
+            continue
+        }
+        kept_tables.push(bglyph.ttf_minimal.RawTable {
+            tag,
+            data: container.tables[i].data.clone(),
+        })
+    }
+    if stripped_dsig {
+        diags.push(att_diag(
+            .Info,
+            "DSIG_STRIPPED",
+            "",
+            "DSIG",
+            bglyph.i18n.tr(lang, "diag.dsig_stripped"),
+            "",
+        ))
+    }
+    if move bgat_opt is .Some(bgat_bytes) {
+        kept_tables.push(bglyph.ttf_minimal.RawTable {
+            tag: BGAT_TAG,
+            data: move bgat_bytes,
+        })
+    }
+
+    let sfnt_bytes = bglyph.ttf_minimal.assemble_sfnt(move kept_tables)
+    let final_bytes: Vec<u8> = match output_format {
+        .Ttf => move sfnt_bytes,
+        .Woff2 => match try bglyph.woff2.encode_woff2(sfnt_bytes) {
+            .Ok(w2) => w2,
+            .Err(e) => {
+                wipe_expected_written_checks(mut checks)
+                diags.push(att_diag(
+                    .Error,
+                    "WOFF2_ENCODE_ERROR",
+                    "",
+                    "woff2",
+                    "Failed to encode WOFF2 container: $e",
+                    "",
+                ))
+                return .Err(diags)
+            },
+        },
+    }
+    .Ok((move final_bytes, move checks, move diags))
+}
+
+/// Embeds `build_items` (`Plain` / `EncryptNew`) into a compiled `.ttf` binary once (stripping `DSIG` if present).
+/// When `build_items` is empty, returns a clone of `ttf_bytes` untouched.
+pub fn embed_build_items_into_ttf_bytes(
+    ttf_bytes: [u8],
+    move build_items: Vec<ContainerBuildItem>,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(Vec<u8>, Vec<ExpectedWrittenAttachmentCheck>, Vec<bglyph.model.Diagnostic>), Vec<bglyph.model.Diagnostic>> needs { bglyph.platform.PlatformSys } {
+    if build_items.is_empty() {
+        return .Ok((ttf_bytes.to_vec(), [], []))
+    }
+    let all_plain = true
+    for bi in build_items {
+        if !(bi is .Plain { .. }) {
+            all_plain = false
+            break
+        }
+    }
+    if all_plain {
+        let plain_inputs: Vec<AttachmentInput> = Vec.with_capacity(build_items.len())
+        let checks: Vec<ExpectedWrittenAttachmentCheck> = Vec.with_capacity(build_items.len())
+        for bi in move build_items {
+            if move bi is .Plain { id, name, data } {
+                let sha = sha256_hex(data)
+                let len = data.len()
+                checks.push(.PlainCheck {
+                    id: id.clone(),
+                    name: name.clone(),
+                    length: len,
+                    sha256: sha,
+                })
+                plain_inputs.push(AttachmentInput { id, name, data })
+            }
+        }
+        let (out_ttf, diags) = embed_attachments_into_ttf_bytes(ttf_bytes, plain_inputs, limits, lang)?
+        return .Ok((move out_ttf, move checks, move diags))
+    }
+    let container = match parse_font_container_untrusted(ttf_bytes, "compiled.ttf", limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => {
+            let discarded = move build_items
+            wipe_container_build_items(mut discarded)
+            return .Err([d])
+        },
+    }
+    rebuild_container_with_build_items(container, move build_items, .Ttf, limits, lang)
+}
+
+/// Applies a standalone attachment mutation (`add [--protect]`, `replace`, `remove`, `protect`, `change-passphrase`, `unprotect`)
+/// directly to a `.ttf` or `.woff2` binary WITHOUT recompiling glyphs/GSUB and WITHOUT requiring passphrases for unmodified protected items!
+pub fn mutate_font_attachments_v2_bytes(
+    font_bytes: [u8],
+    source_label: str,
+    move op: StandaloneMutationOp,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(FontContainerFormat, Vec<u8>, Vec<ExpectedWrittenAttachmentCheck>, Vec<bglyph.model.Diagnostic>), Vec<bglyph.model.Diagnostic>> needs { bglyph.platform.PlatformSys } {
+    let container = match parse_font_container_untrusted(font_bytes, source_label, limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => {
+            (move op).wipe()
+            return .Err([d])
+        },
+    }
+
+    let (existing_entries, bgat_opt_slice, data_start): (Vec<AttachmentIndexEntry>, Option<[u8]>, u64) =
+        if find_bgat_table_view(container.tables) is .Some(bgat_raw) {
+            match parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+                .Ok(pair) => (pair.0, .Some(bgat_raw), pair.1),
+                .Err(d) => {
+                    (move op).wipe()
+                    return .Err([d])
+                },
+            }
+        } else {
+            ([], .None, 0u64)
+        }
+
+    let target_id: str = match op {
+        .Add { id, .. } => id.clone(),
+        .Replace { id, .. } => id.clone(),
+        .Remove { id } => id.clone(),
+        .Protect { id, .. } => id.clone(),
+        .ChangePassphrase { id, .. } => id.clone(),
+        .Unprotect { id, .. } => id.clone(),
+    }
+
+    let build_items: Vec<ContainerBuildItem> = Vec.with_capacity(existing_entries.len() + 1)
+    let found_target: Option<AttachmentIndexEntry> = .None
+    let target_insert_pos: Option<u64> = .None
+
+    // Carry over all UNMODIFIED entries (verifying SHA-256 on unmodified Plain items, and preserving Ciphertext verbatim on Locked items!)
+    for e in move existing_entries {
+        if e.id == target_id {
+            target_insert_pos = .Some(build_items.len())
+            found_target = .Some(move e)
+            continue
+        }
+        let .Some(bgat_raw) = bgat_opt_slice else { continue }
+        let slice = bgat_raw[(data_start + e.offset)..(data_start + e.offset + e.length)]
+        match e.protection {
+            .None => {
+                let actual_sha = sha256_hex(slice)
+                if actual_sha != e.sha256 {
+                    (move op).wipe()
+                    wipe_container_build_items(mut build_items)
+                    return .Err([att_diag(
+                        .Error,
+                        "ATTACHMENT_DIGEST_MISMATCH",
+                        e.id.clone(),
+                        "BGAT.entries",
+                        bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id, e.sha256, actual_sha]),
+                        "",
+                    )])
+                }
+                build_items.push(.Plain {
+                    id: e.id,
+                    name: e.name,
+                    data: slice.to_vec(),
+                })
+            },
+            .Passphrase => {
+                let .Some(kp) = e.kdf else {
+                    (move op).wipe()
+                    wipe_container_build_items(mut build_items)
+                    return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", e.id, "BGAT.kdf", "missing kdf", "")])
+                }
+                let .Some(ap) = e.aead else {
+                    (move op).wipe()
+                    wipe_container_build_items(mut build_items)
+                    return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", e.id, "BGAT.aead", "missing aead", "")])
+                }
+                build_items.push(.PreserveEncrypted {
+                    id: e.id,
+                    kdf: kp,
+                    aead: ap,
+                    ciphertext: slice.to_vec(),
+                })
+            },
+        }
+    }
+
+    let kdf_policy = limits.kdf_policy()
+    let inserted_at_target: Option<ContainerBuildItem> = .None
+
+    match move op {
+        .Add { id, name, data, protect_passphrase } => {
+            if found_target.is_some() {
+                if move protect_passphrase is .Some(p) { p.wipe() }
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(
+                    .Error,
+                    "DUPLICATE_ATTACHMENT_ID",
+                    id.clone(),
+                    "--id",
+                    bglyph.i18n.fmt(lang, "diag.att_dup_id", [id]),
+                    "",
+                )])
+            }
+            if move protect_passphrase is .Some(pass) {
+                build_items.push(.EncryptNew { id, name, data, passphrase: move pass })
+            } else {
+                build_items.push(.Plain { id, name, data })
+            }
+        },
+        .Replace { id, name_override, data, current_passphrase } => {
+            let .Some(old_e) = move found_target else {
+                if move current_passphrase is .Some(p) { p.wipe() }
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id]), "")])
+            }
+            match old_e.protection {
+                .None => {
+                    if move current_passphrase is .Some(p) {
+                        p.wipe()
+                        wipe_container_build_items(mut build_items)
+                        return .Err([att_diag(.Error, "ATTACHMENT_NOT_PROTECTED", id.clone(), "--id", "Attachment '$id' is not passphrase-protected.", "")])
+                    }
+                    let final_name = if name_override is .Some(ov) { ov } else { old_e.name }
+                    inserted_at_target = .Some(.Plain { id, name: final_name, data })
+                },
+                .Passphrase => {
+                    let .Some(cur_pass) = move current_passphrase else {
+                        wipe_container_build_items(mut build_items)
+                        return .Err([att_diag(.Error, "PASSPHRASE_REQUIRED", id.clone(), "passphrase", bglyph.i18n.fmt(lang, "diag.pass_required", [id, "current"]), bglyph.i18n.tr(lang, "diag.pass_required.fix"))])
+                    }
+                    let .Some(bgat_raw) = bgat_opt_slice else {
+                        cur_pass.wipe()
+                        wipe_container_build_items(mut build_items)
+                        return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT", "missing BGAT", "")])
+                    }
+                    let .Some(kp) = old_e.kdf else {
+                        cur_pass.wipe()
+                        wipe_container_build_items(mut build_items)
+                        return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT.kdf", "missing kdf", "")])
+                    }
+                    let .Some(ap) = old_e.aead else {
+                        cur_pass.wipe()
+                        wipe_container_build_items(mut build_items)
+                        return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT.aead", "missing aead", "")])
+                    }
+                    let old_slice = bgat_raw[(data_start + old_e.offset)..(data_start + old_e.offset + old_e.length)]
+                    let old_dec = match bglyph.crypto_ffi.decrypt_attachment_v2(
+                        id.clone(),
+                        kp,
+                        ap,
+                        old_slice,
+                        cur_pass,
+                        limits.max_single_bytes,
+                        kdf_policy,
+                        lang,
+                    ) {
+                        .Ok(d) => d,
+                        .Err(err_d) => {
+                            cur_pass.wipe()
+                            wipe_container_build_items(mut build_items)
+                            return .Err([err_d])
+                        },
+                    }
+                    let old_data_tmp = old_dec.data
+                    bglyph.crypto_ffi.memzero_vec(mut old_data_tmp)
+                    let final_name = if name_override is .Some(ov) { ov } else { old_dec.name }
+                    inserted_at_target = .Some(.EncryptNew {
+                        id,
+                        name: final_name,
+                        data,
+                        passphrase: move cur_pass,
+                    })
+                },
+            }
+        },
+        .Remove { id } => {
+            if found_target.is_none() {
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id]), "")])
+            }
+        },
+        .Protect { id, new_passphrase } => {
+            let .Some(old_e) = move found_target else {
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id]), "")])
+            }
+            if old_e.protection == .Passphrase {
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "ATTACHMENT_ALREADY_PROTECTED", id.clone(), "--id", "Attachment '$id' is already passphrase-protected; use 'change-passphrase' instead.", "")])
+            }
+            let .Some(bgat_raw) = bgat_opt_slice else {
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT", "missing BGAT", "")])
+            }
+            let old_slice = bgat_raw[(data_start + old_e.offset)..(data_start + old_e.offset + old_e.length)]
+            let actual_sha = sha256_hex(old_slice)
+            if actual_sha != old_e.sha256 {
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "ATTACHMENT_DIGEST_MISMATCH", id.clone(), "BGAT.entries", bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [id, old_e.sha256, actual_sha]), "")])
+            }
+            inserted_at_target = .Some(.EncryptNew {
+                id,
+                name: old_e.name,
+                data: old_slice.to_vec(),
+                passphrase: move new_passphrase,
+            })
+        },
+        .ChangePassphrase { id, current_passphrase, new_passphrase } => {
+            let .Some(old_e) = move found_target else {
+                current_passphrase.wipe()
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id]), "")])
+            }
+            if old_e.protection != .Passphrase {
+                current_passphrase.wipe()
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "ATTACHMENT_NOT_PROTECTED", id.clone(), "--id", "Attachment '$id' is not passphrase-protected; use 'protect' instead.", "")])
+            }
+            let .Some(bgat_raw) = bgat_opt_slice else {
+                current_passphrase.wipe()
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT", "missing BGAT", "")])
+            }
+            let .Some(kp) = old_e.kdf else {
+                current_passphrase.wipe()
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT.kdf", "missing kdf", "")])
+            }
+            let .Some(ap) = old_e.aead else {
+                current_passphrase.wipe()
+                new_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT.aead", "missing aead", "")])
+            }
+            let old_slice = bgat_raw[(data_start + old_e.offset)..(data_start + old_e.offset + old_e.length)]
+            let dec = match bglyph.crypto_ffi.decrypt_attachment_v2(
+                id.clone(),
+                kp,
+                ap,
+                old_slice,
+                current_passphrase,
+                limits.max_single_bytes,
+                kdf_policy,
+                lang,
+            ) {
+                .Ok(d) => d,
+                .Err(err_d) => {
+                    current_passphrase.wipe()
+                    new_passphrase.wipe()
+                    wipe_container_build_items(mut build_items)
+                    return .Err([err_d])
+                },
+            }
+            current_passphrase.wipe()
+            inserted_at_target = .Some(.EncryptNew {
+                id,
+                name: dec.name,
+                data: dec.data,
+                passphrase: move new_passphrase,
+            })
+        },
+        .Unprotect { id, current_passphrase } => {
+            let .Some(old_e) = move found_target else {
+                current_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [id]), "")])
+            }
+            if old_e.protection != .Passphrase {
+                current_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "ATTACHMENT_NOT_PROTECTED", id.clone(), "--id", "Attachment '$id' is already unprotected.", "")])
+            }
+            let .Some(bgat_raw) = bgat_opt_slice else {
+                current_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT", "missing BGAT", "")])
+            }
+            let .Some(kp) = old_e.kdf else {
+                current_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT.kdf", "missing kdf", "")])
+            }
+            let .Some(ap) = old_e.aead else {
+                current_passphrase.wipe()
+                wipe_container_build_items(mut build_items)
+                return .Err([att_diag(.Error, "CORRUPT_BGAT_TABLE", id, "BGAT.aead", "missing aead", "")])
+            }
+            let old_slice = bgat_raw[(data_start + old_e.offset)..(data_start + old_e.offset + old_e.length)]
+            let dec = match bglyph.crypto_ffi.decrypt_attachment_v2(
+                id.clone(),
+                kp,
+                ap,
+                old_slice,
+                current_passphrase,
+                limits.max_single_bytes,
+                kdf_policy,
+                lang,
+            ) {
+                .Ok(d) => d,
+                .Err(err_d) => {
+                    current_passphrase.wipe()
+                    wipe_container_build_items(mut build_items)
+                    return .Err([err_d])
+                },
+            }
+            current_passphrase.wipe()
+            inserted_at_target = .Some(.Plain {
+                id,
+                name: dec.name,
+                data: dec.data,
+            })
+        },
+    }
+
+    let final_build_items: Vec<ContainerBuildItem> = if move inserted_at_target is .Some(ins_item) {
+        let pos = target_insert_pos ?? build_items.len()
+        let ordered: Vec<ContainerBuildItem> = Vec.with_capacity(build_items.len() + 1)
+        let pending_ins: Option<ContainerBuildItem> = .Some(move ins_item)
+        let idx: u64 = 0
+        for it in move build_items {
+            if idx == pos {
+                let slot = move pending_ins
+                pending_ins = .None
+                if move slot is .Some(x) {
+                    ordered.push(move x)
+                }
+            }
+            ordered.push(move it)
+            idx += 1
+        }
+        if move pending_ins is .Some(x) {
+            ordered.push(move x)
+        }
+        move ordered
+    } else {
+        move build_items
+    }
+
+    let (rebuilt_bytes, checks, info_diags) = rebuild_container_with_build_items(
+        container,
+        move final_build_items,
+        container.format,
+        limits,
+        lang,
+    )?
+    .Ok((container.format, move rebuilt_bytes, move checks, move info_diags))
 }
 
 /// Rebuilds `container` with `new_attachments` WITHOUT recompiling glyphs or GSUB:
@@ -1505,7 +3152,31 @@ pub fn verify_written_font_attachments_on_disk(
     expected: [AttachmentInput],
     limits: view AttachmentLimits,
     lang: bglyph.i18n.Lang,
-) -> Result<(), Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+) -> Result<(), Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let checks: Vec<ExpectedWrittenAttachmentCheck> = Vec.with_capacity(expected.len())
+    for e in expected {
+        checks.push(.PlainCheck {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            length: e.data.len(),
+            sha256: sha256_hex(e.data),
+        })
+    }
+    verify_written_font_attachments_v2_on_disk(font_path, checks, limits, lang)
+}
+
+/// Reloads a written `.ttf` or `.woff2` file from disk and strictly verifies `BGAT` v1/v2 contents:
+/// - `0` expected items -> `BGAT` table must be omitted completely.
+/// - `0` protected items -> `BGAT` table must be version `1`.
+/// - `>= 1` protected items -> `BGAT` table must be version `2`.
+/// - Newly encrypted items (`FreshEncryptedCheck`) are decrypted from the reloaded font bytes and compared against original `(name, length, sha256)`.
+/// - Unmodified preserved protected items (`PreservedCiphertextCheck`) verify exact ciphertext bytes & KDF/AEAD parameter retention without decryption.
+pub fn verify_written_font_attachments_v2_on_disk(
+    font_path: str,
+    expected_checks: view Vec<ExpectedWrittenAttachmentCheck>,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let .Some(raw) = (try std.sys.Fs.read(font_path.clone())).ok() else {
         return .Err([att_diag(
             .Error,
@@ -1516,12 +3187,13 @@ pub fn verify_written_font_attachments_on_disk(
             "",
         )])
     }
-    let rep = verify_font_attachments_bytes(raw, font_path.clone(), limits, lang)
-    if !rep.ok {
-        return .Err(rep.diagnostics)
+    let container = match parse_font_container_untrusted(raw, font_path.clone(), limits, lang) {
+        .Ok(c) => c,
+        .Err(d) => return .Err([d]),
     }
-    if expected.is_empty() {
-        if rep.has_bgat_table {
+
+    if expected_checks.is_empty() {
+        if find_bgat_table_view(container.tables).is_some() {
             return .Err([att_diag(
                 .Error,
                 "BGAT_NOT_REMOVED",
@@ -1533,36 +3205,126 @@ pub fn verify_written_font_attachments_on_disk(
         }
         return .Ok(())
     }
-    if !rep.has_bgat_table || rep.items.len() != expected.len() {
+
+    let .Some(bgat_raw) = find_bgat_table_view(container.tables) else {
         return .Err([att_diag(
             .Error,
             "POST_WRITE_ATTACHMENT_MISMATCH",
             "",
             font_path,
-            "Reloaded font attachment count (${rep.items.len()}) did not match expected count (${expected.len()}).",
+            "Reloaded font is missing expected BGAT table.",
             "",
         )])
     }
-    let sorted_exp: Vec<(str, str, u64, str)> = Vec.with_capacity(expected.len())
-    for e in expected {
-        sorted_exp.push((e.id.clone(), e.name.clone(), e.data.len(), sha256_hex(e.data)))
-    }
-    sorted_exp.sort_by { a, b => a.0.cmp(b.0) }
 
-    for i in 0..sorted_exp.len() {
-        let exp = sorted_exp[i].clone()
-        let got = rep.items[i].clone()
-        if got.id != exp.0 || got.name != exp.1 || got.length != exp.2 || got.actual_sha256 != exp.3 || !got.verified {
-            return .Err([att_diag(
-                .Error,
-                "POST_WRITE_ATTACHMENT_MISMATCH",
-                exp.0,
-                font_path,
-                "Reloaded font attachment '${got.id}' did not match expected name/size/SHA-256.",
-                "",
-            )])
+    let (ver, entries, data_start) = match parse_bgat_index_with_version_untrusted(bgat_raw, limits, true, lang) {
+        .Ok(triple) => triple,
+        .Err(d) => return .Err([d]),
+    }
+
+    if entries.len() != expected_checks.len() {
+        return .Err([att_diag(
+            .Error,
+            "POST_WRITE_ATTACHMENT_MISMATCH",
+            "",
+            font_path,
+            "Reloaded font attachment count (${entries.len()}) did not match expected count (${expected_checks.len()}).",
+            "",
+        )])
+    }
+
+    let expect_any_protected = false
+    for i in 0..expected_checks.len() {
+        if expected_checks.get_view(i) is .Some(cv) {
+            match cv {
+                .PlainCheck { .. } => {},
+                _ => { expect_any_protected = true },
+            }
         }
     }
+    let expected_ver: u16 = if expect_any_protected { BGAT_VERSION_V2 } else { BGAT_VERSION_V1 }
+    if ver != expected_ver {
+        return .Err([att_diag(
+            .Error,
+            "POST_WRITE_ATTACHMENT_MISMATCH",
+            "",
+            font_path,
+            "Reloaded font BGAT version ($ver) did not match expected version ($expected_ver).",
+            "",
+        )])
+    }
+
+    let entry_by_id: Map<str, AttachmentIndexEntry> = Map.with_capacity(entries.len())
+    for e in move entries {
+        entry_by_id.insert(e.id.clone(), move e)
+    }
+
+    let kdf_policy = limits.kdf_policy()
+
+    for i in 0..expected_checks.len() {
+        let .Some(chk) = expected_checks.get_view(i) else { continue }
+        match chk {
+            .PlainCheck { id, name, length, sha256 } => {
+                let .Some(got) = (try entry_by_id.get(id.clone())).ok() else {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Missing expected attachment '$id' in reloaded font.", "")])
+                }
+                if got.protection != .None {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Expected unprotected attachment '$id' in reloaded font.", "")])
+                }
+                let slice = bgat_raw[(data_start + got.offset)..(data_start + got.offset + got.length)]
+                let actual_sha = sha256_hex(slice)
+                if got.name != name || got.length != length || got.sha256 != sha256 || actual_sha != sha256 {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Reloaded font attachment '$id' did not match expected name/size/SHA-256.", "")])
+                }
+            },
+            .FreshEncryptedCheck { id, expected_name, expected_plain_len, expected_plain_sha256, verify_passphrase } => {
+                let .Some(got) = (try entry_by_id.get(id.clone())).ok() else {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Missing expected protected attachment '$id' in reloaded font.", "")])
+                }
+                if got.protection != .Passphrase || !got.name.is_empty() || !got.sha256.is_empty() {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Reloaded protected attachment '$id' leaked plaintext index metadata or lost protection.", "")])
+                }
+                let .Some(kp) = got.kdf else {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Missing KDF metadata on reloaded protected attachment '$id'.", "")])
+                }
+                let .Some(ap) = got.aead else {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Missing AEAD metadata on reloaded protected attachment '$id'.", "")])
+                }
+                let ct_slice = bgat_raw[(data_start + got.offset)..(data_start + got.offset + got.length)]
+                let dec = match bglyph.crypto_ffi.decrypt_attachment_v2(
+                    id.clone(),
+                    kp,
+                    ap,
+                    ct_slice,
+                    verify_passphrase,
+                    limits.max_single_bytes,
+                    kdf_policy,
+                    lang,
+                ) {
+                    .Ok(d) => d,
+                    .Err(err_d) => return .Err([err_d]),
+                }
+                let dec_len = dec.data.len()
+                bglyph.crypto_ffi.memzero_vec(mut dec.data)
+                if dec.name != expected_name || dec_len != expected_plain_len || dec.sha256_hex != expected_plain_sha256 {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Reloaded & decrypted attachment '$id' did not match original source name/length/SHA-256.", "")])
+                }
+            },
+            .PreservedCiphertextCheck { id, kdf, aead, ciphertext_len, ciphertext_sha256 } => {
+                let .Some(got) = (try entry_by_id.get(id.clone())).ok() else {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Missing preserved protected attachment '$id' in reloaded font.", "")])
+                }
+                if got.protection != .Passphrase || got.length != ciphertext_len || got.kdf != .Some(kdf.clone()) || got.aead != .Some(aead.clone()) {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Preserved protected attachment '$id' public metadata changed unexpectedly.", "")])
+                }
+                let ct_slice = bgat_raw[(data_start + got.offset)..(data_start + got.offset + got.length)]
+                if sha256_hex(ct_slice) != ciphertext_sha256 {
+                    return .Err([att_diag(.Error, "POST_WRITE_ATTACHMENT_MISMATCH", id.clone(), font_path, "Preserved protected attachment '$id' ciphertext bytes changed unexpectedly.", "")])
+                }
+            },
+        }
+    }
+
     .Ok(())
 }
 
@@ -1923,61 +3685,80 @@ pub fn plan_font_attachment_extraction(
 
     for e in move selected {
         total_bytes += e.length
-        let dest = bglyph.model.host_join(out_dir, e.name.clone())
-        let ckey = canonical_filename_collision_key(e.name)
-        let has_collision = false
-        let err_detail = ""
+        match e.protection {
+            .None => {
+                let dest = bglyph.model.host_join(out_dir, e.name.clone())
+                let ckey = canonical_filename_collision_key(e.name)
+                let has_collision = false
+                let err_detail = ""
 
-        if existing_keys.get_view(ckey) is .Some(existing_name) {
-            has_collision = true
-            err_detail = bglyph.i18n.fmt(lang, "diag.att_extract_collision", [dest.clone(), existing_name.to_owned()])
-            diags.push(att_diag(
-                .Error,
-                "EXTRACT_TARGET_EXISTS",
-                e.id.clone(),
-                dest.clone(),
-                err_detail.clone(),
-                "",
-            ))
-        } else if bglyph.platform.is_symlink_or_reparse(dest.clone())
-            || (try std.sys.Fs.stat_os(std.path.OsPath.from_str(dest.clone()))).is_ok()
-        {
-            has_collision = true
-            err_detail = bglyph.i18n.fmt(lang, "diag.att_extract_collision", [dest.clone(), e.name.clone()])
-            diags.push(att_diag(
-                .Error,
-                "EXTRACT_TARGET_EXISTS",
-                e.id.clone(),
-                dest.clone(),
-                err_detail.clone(),
-                "",
-            ))
+                if existing_keys.get_view(ckey) is .Some(existing_name) {
+                    has_collision = true
+                    err_detail = bglyph.i18n.fmt(lang, "diag.att_extract_collision", [dest.clone(), existing_name.to_owned()])
+                    diags.push(att_diag(
+                        .Error,
+                        "EXTRACT_TARGET_EXISTS",
+                        e.id.clone(),
+                        dest.clone(),
+                        err_detail.clone(),
+                        "",
+                    ))
+                } else if bglyph.platform.is_symlink_or_reparse(dest.clone())
+                    || (try std.sys.Fs.stat_os(std.path.OsPath.from_str(dest.clone()))).is_ok()
+                {
+                    has_collision = true
+                    err_detail = bglyph.i18n.fmt(lang, "diag.att_extract_collision", [dest.clone(), e.name.clone()])
+                    diags.push(att_diag(
+                        .Error,
+                        "EXTRACT_TARGET_EXISTS",
+                        e.id.clone(),
+                        dest.clone(),
+                        err_detail.clone(),
+                        "",
+                    ))
+                }
+
+                let slice = bgat_raw[(data_start + e.offset)..(data_start + e.offset + e.length)]
+                let actual_sha = sha256_hex(slice)
+                if actual_sha != e.sha256 {
+                    err_detail = bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id.clone(), e.sha256.clone(), actual_sha.clone()])
+                    diags.push(att_diag(
+                        .Error,
+                        "ATTACHMENT_DIGEST_MISMATCH",
+                        e.id.clone(),
+                        "BGAT.entries",
+                        err_detail.clone(),
+                        "",
+                    ))
+                }
+
+                items.push(PlannedExtractionItem {
+                    id: e.id,
+                    protection: .None,
+                    locked: false,
+                    name: e.name,
+                    length: e.length,
+                    sha256: e.sha256,
+                    dest_path: dest,
+                    collision: has_collision,
+                    error_detail: err_detail,
+                })
+            },
+            .Passphrase => {
+                // Stored filename is encrypted until passphrase authentication; report locked state honestly!
+                items.push(PlannedExtractionItem {
+                    id: e.id,
+                    protection: .Passphrase,
+                    locked: true,
+                    name: "",
+                    length: e.length,
+                    sha256: "",
+                    dest_path: out_dir.clone(),
+                    collision: false,
+                    error_detail: "",
+                })
+            },
         }
-
-        // Also verify SHA-256 of selected entry upfront
-        let slice = bgat_raw[(data_start + e.offset)..(data_start + e.offset + e.length)]
-        let actual_sha = sha256_hex(slice)
-        if actual_sha != e.sha256 {
-            err_detail = bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id.clone(), e.sha256.clone(), actual_sha.clone()])
-            diags.push(att_diag(
-                .Error,
-                "ATTACHMENT_DIGEST_MISMATCH",
-                e.id.clone(),
-                "BGAT.entries",
-                err_detail.clone(),
-                "",
-            ))
-        }
-
-        items.push(PlannedExtractionItem {
-            id: e.id,
-            name: e.name,
-            length: e.length,
-            sha256: e.sha256,
-            dest_path: dest,
-            collision: has_collision,
-            error_detail: err_detail,
-        })
     }
 
     ExtractionPlan {
@@ -2004,13 +3785,22 @@ priv fn cleanup_temp_paths(paths: [str]) needs { std.sys.Fs } {
     }
 }
 
-/// Safely extracts selected (or `--all`) attachments strictly as direct children of `out_dir`:
-/// 1. Pre-checks all destination filenames, sizes, SHA-256 digests, and symlink/junction safety.
-/// 2. Writes and re-verifies each payload into an exclusive `CreateNew` temporary file on the SAME filesystem (`out_dir`).
-/// 3. Commits each verified temporary file via atomic non-overwriting hard link (`Fs.link_os`) + temp removal,
-///    refusing TOCTOU overwrites if another file appeared after pre-check.
-/// 4. On failure or cancellation, cleans up ONLY the temporary files created by this call and explicitly
-///    reports partial completion (`partial: true`, `ok: false`) if earlier items were already committed.
+priv struct DecryptedStagedMemoryItem {
+    id: str
+    name: str
+    dest_path: str
+    sha256: str
+    data: Vec<u8>
+}
+
+priv fn wipe_decrypted_memory_items(mut items: Vec<DecryptedStagedMemoryItem>) needs { bglyph.platform.PlatformSys } {
+    for i in 0..items.len() {
+        bglyph.crypto_ffi.memzero_vec(mut items[i].data)
+        bglyph.crypto_ffi.memzero_str(mut items[i].name)
+    }
+    items.clear()
+}
+
 pub fn extract_font_attachments_to_dir(
     font_bytes: [u8],
     source_label: str,
@@ -2021,12 +3811,14 @@ pub fn extract_font_attachments_to_dir(
     lang: bglyph.i18n.Lang,
     cancel_opt: Option<view std.sync.Shared<std.sync.Mutex<bool>>>,
 ) -> ExtractionReport needs { std.sys.Fs, bglyph.platform.PlatformSys } {
-    extract_font_attachments_with_cancel_fn(
+    let empty_pm = PassphraseMap.empty()
+    extract_font_attachments_v2_with_cancel_fn(
         font_bytes,
         source_label,
         out_dir,
         select_all,
         requested_ids,
+        empty_pm,
         limits,
         lang,
         { => is_cancelled(cancel_opt) },
@@ -2043,28 +3835,37 @@ pub fn extract_font_attachments_with_cancel_fn(
     lang: bglyph.i18n.Lang,
     check_cancel: || -> bool,
 ) -> ExtractionReport needs { std.sys.Fs, bglyph.platform.PlatformSys } {
-    let plan = plan_font_attachment_extraction(
+    let empty_pm = PassphraseMap.empty()
+    extract_font_attachments_v2_with_cancel_fn(
         font_bytes,
-        source_label.clone(),
-        out_dir.clone(),
+        source_label,
+        out_dir,
         select_all,
         requested_ids,
+        empty_pm,
         limits,
         lang,
+        check_cancel,
     )
-    if !plan.ok {
-        return ExtractionReport {
-            ok: false,
-            partial: false,
-            cancelled: false,
-            out_dir: out_dir.clone(),
-            total_bytes: 0,
-            extracted: [],
-            diagnostics: plan.diagnostics,
-        }
-    }
+}
 
+/// Safely authenticates, decrypts (for selected protected items), checks post-decryption filename
+/// collisions across all selected items & destination directory, and atomically extracts to `out_dir`.
+/// Guarantee: If ANY selected item lacks a passphrase, fails authentication, fails SHA-256, collides
+/// on filename, or cancels before commit, ZERO plaintext files are committed to `out_dir`!
+pub fn extract_font_attachments_v2_with_cancel_fn(
+    font_bytes: [u8],
+    source_label: str,
+    out_dir: str,
+    select_all: bool,
+    requested_ids: [str],
+    passphrases: view PassphraseMap,
+    limits: view AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+    check_cancel: || -> bool,
+) -> ExtractionReport needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let diags: Vec<bglyph.model.Diagnostic> = []
+
     if check_cancel() {
         diags.push(att_diag(.Error, "EXTRACTION_CANCELLED", "", "--out-dir", bglyph.i18n.tr(lang, "diag.att_cancelled"), ""))
         return ExtractionReport {
@@ -2078,25 +3879,6 @@ pub fn extract_font_attachments_with_cancel_fn(
         }
     }
 
-    if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
-        diags.push(att_diag(
-            .Error,
-            "EXTRACT_DIR_CREATE_FAILED",
-            "",
-            "--out-dir",
-            bglyph.i18n.fmt(lang, "err.io_failed", [out_dir.clone(), "mkdir failed"]),
-            "",
-        ))
-        return ExtractionReport {
-            ok: false,
-            partial: false,
-            cancelled: false,
-            out_dir: out_dir.clone(),
-            total_bytes: 0,
-            extracted: [],
-            diagnostics: move diags,
-        }
-    }
     if check_dir_no_symlink_or_reparse(out_dir.clone(), "--out-dir", lang) is .Err(d) {
         diags.push(d)
         return ExtractionReport {
@@ -2107,6 +3889,28 @@ pub fn extract_font_attachments_with_cancel_fn(
             total_bytes: 0,
             extracted: [],
             diagnostics: move diags,
+        }
+    }
+
+    if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(out_dir.clone()))).ok() is .Some(st) {
+        if !(st.kind is std.sys.FileKind.Dir) {
+            diags.push(att_diag(
+                .Error,
+                "INVALID_OUTPUT_DIR",
+                "",
+                "--out-dir",
+                bglyph.i18n.fmt(lang, "err.io_failed", [out_dir.clone(), "target path exists and is not a directory"]),
+                "",
+            ))
+            return ExtractionReport {
+                ok: false,
+                partial: false,
+                cancelled: false,
+                out_dir: out_dir.clone(),
+                total_bytes: 0,
+                extracted: [],
+                diagnostics: move diags,
+            }
         }
     }
 
@@ -2153,19 +3957,73 @@ pub fn extract_font_attachments_with_cancel_fn(
         },
     }
 
-    // Build map id -> (offset, length, sha256, name)
-    let entry_by_id: Map<str, AttachmentIndexEntry> = Map.with_capacity(entries.len())
-    for e in move entries {
-        entry_by_id.insert(e.id.clone(), move e)
+    let selected = select_entries_for_extraction(entries, select_all, requested_ids, lang, mut diags)
+    if bglyph.model.has_errors(diags) || selected.is_empty() {
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
     }
 
-    let nonce = std.perf.now_ns()
-    let staged_tmps: Vec<str> = Vec.with_capacity(plan.items.len())
+    // Validate `passphrases` roles & ensure no extra/unused IDs were passed
+    for i in 0..passphrases.entries.len() {
+        let pid = passphrases.entries[i].0.clone()
+        if passphrases.entries.get_view(i) is .Some(pv) {
+            if pv.1.has_new || !pv.1.has_current {
+                diags.push(att_diag(.Error, "INVALID_PASSPHRASE_ROLE", pid.clone(), "passphrases", bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["extract expects only 'current' passphrase for '$pid'"]), ""))
+            }
+        }
+        let is_selected_prot = false
+        for s_ent in selected {
+            if s_ent.id == pid && s_ent.protection == .Passphrase {
+                is_selected_prot = true
+                break
+            }
+        }
+        if !is_selected_prot {
+            diags.push(att_diag(.Error, "UNEXPECTED_PASSPHRASE_ID", pid.clone(), "passphrases", bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["attachment '$pid' is not a selected protected entry"]), ""))
+        }
+    }
 
-    // Phase 1: Stage & verify all selected items into same-filesystem exclusive temp files first
-    for idx in 0..plan.items.len() {
+    // Upfront check: every selected protected item must have an explicit `current` passphrase
+    for s_ent in selected {
+        if s_ent.protection == .Passphrase && passphrases.get_current_view(s_ent.id.clone()).is_none() {
+            diags.push(att_diag(
+                .Error,
+                "PASSPHRASE_REQUIRED",
+                s_ent.id.clone(),
+                "passphrase",
+                bglyph.i18n.fmt(lang, "diag.pass_required", [s_ent.id.clone(), "current"]),
+                bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+            ))
+        }
+    }
+
+    if bglyph.model.has_errors(diags) {
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+
+    // Phase 0: Authenticate, decrypt, & verify ALL selected items in memory BEFORE creating `out_dir` or writing any files!
+    let kdf_policy = limits.kdf_policy()
+    let mem_items: Vec<DecryptedStagedMemoryItem> = Vec.with_capacity(selected.len())
+    let total_plain_bytes: u64 = 0
+
+    for e in move selected {
         if check_cancel() {
-            cleanup_temp_paths(staged_tmps)
+            wipe_decrypted_memory_items(mut mem_items)
             diags.push(att_diag(.Error, "EXTRACTION_CANCELLED", "", "--out-dir", bglyph.i18n.tr(lang, "diag.att_cancelled"), ""))
             return ExtractionReport {
                 ok: false,
@@ -2177,14 +4035,287 @@ pub fn extract_font_attachments_with_cancel_fn(
                 diagnostics: move diags,
             }
         }
-        let pitem = plan.items[idx].clone()
-        let .Some(ent) = (try entry_by_id.get(pitem.id.clone())).ok() else {
+
+        let slice = bgat_raw[(data_start + e.offset)..(data_start + e.offset + e.length)]
+        match e.protection {
+            .None => {
+                let actual_sha = sha256_hex(slice)
+                if actual_sha != e.sha256 {
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(att_diag(
+                        .Error,
+                        "ATTACHMENT_DIGEST_MISMATCH",
+                        e.id.clone(),
+                        "BGAT.entries",
+                        bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [e.id, e.sha256, actual_sha]),
+                        "",
+                    ))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                if slice.len() > limits.max_total_bytes || total_plain_bytes > limits.max_total_bytes - slice.len() {
+                    let actual_tot = if total_plain_bytes > std.u64.MAX - slice.len() { std.u64.MAX } else { total_plain_bytes + slice.len() }
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", e.id, "BGAT.entries", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total extracted bytes", "$actual_tot", "${limits.max_total_bytes}"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                total_plain_bytes += slice.len()
+                let dest = bglyph.model.host_join(out_dir, e.name.clone())
+                mem_items.push(DecryptedStagedMemoryItem {
+                    id: e.id,
+                    name: e.name,
+                    dest_path: dest,
+                    sha256: e.sha256,
+                    data: slice.to_vec(),
+                })
+            },
+            .Passphrase => {
+                let .Some(cur_pass) = passphrases.get_current_view(e.id.clone()) else {
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(att_diag(.Error, "PASSPHRASE_REQUIRED", e.id.clone(), "passphrase", bglyph.i18n.fmt(lang, "diag.pass_required", [e.id, "current"]), bglyph.i18n.tr(lang, "diag.pass_required.fix")))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                let .Some(kp) = e.kdf else {
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(att_diag(.Error, "CORRUPT_BGAT_TABLE", e.id, "BGAT.kdf", "missing kdf", ""))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                let .Some(ap) = e.aead else {
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(att_diag(.Error, "CORRUPT_BGAT_TABLE", e.id, "BGAT.aead", "missing aead", ""))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                let dec = match bglyph.crypto_ffi.decrypt_attachment_v2(
+                    e.id.clone(),
+                    kp,
+                    ap,
+                    slice,
+                    cur_pass,
+                    limits.max_single_bytes,
+                    kdf_policy,
+                    lang,
+                ) {
+                    .Ok(d) => d,
+                    .Err(err_d) => {
+                        wipe_decrypted_memory_items(mut mem_items)
+                        diags.push(err_d)
+                        return ExtractionReport {
+                            ok: false,
+                            partial: false,
+                            cancelled: false,
+                            out_dir: out_dir.clone(),
+                            total_bytes: 0,
+                            extracted: [],
+                            diagnostics: move diags,
+                        }
+                    },
+                }
+                if validate_stored_filename(dec.name.clone(), e.id.clone(), "BGAT.decrypted.name", lang) is .Err(nd) {
+                    bglyph.crypto_ffi.memzero_vec(mut dec.data)
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(nd)
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                if dec.data.len() > limits.max_total_bytes || total_plain_bytes > limits.max_total_bytes - dec.data.len() {
+                    let actual_tot = if total_plain_bytes > std.u64.MAX - dec.data.len() { std.u64.MAX } else { total_plain_bytes + dec.data.len() }
+                    bglyph.crypto_ffi.memzero_vec(mut dec.data)
+                    wipe_decrypted_memory_items(mut mem_items)
+                    diags.push(att_diag(.Error, "ATTACHMENT_LIMIT_EXCEEDED", e.id, "BGAT.entries", bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["total extracted bytes", "$actual_tot", "${limits.max_total_bytes}"]), bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix")))
+                    return ExtractionReport {
+                        ok: false,
+                        partial: false,
+                        cancelled: false,
+                        out_dir: out_dir.clone(),
+                        total_bytes: 0,
+                        extracted: [],
+                        diagnostics: move diags,
+                    }
+                }
+                total_plain_bytes += dec.data.len()
+                let dest = bglyph.model.host_join(out_dir, dec.name.clone())
+                mem_items.push(DecryptedStagedMemoryItem {
+                    id: e.id,
+                    name: dec.name,
+                    dest_path: dest,
+                    sha256: dec.sha256_hex,
+                    data: dec.data,
+                })
+            },
+        }
+    }
+
+    // Check intra-batch post-decryption filename collisions AND existing destination collisions BEFORE creating or writing any files!
+    let existing_keys: Map<str, str> = Map.new()
+    if (try std.sys.Fs.list(out_dir.clone())).ok() is .Some(dir_entries) {
+        for de in dir_entries {
+            existing_keys.insert(canonical_filename_collision_key(de.name), de.name.clone())
+        }
+    }
+    let batch_keys: Map<str, (str, str)> = Map.new()
+    for i in 0..mem_items.len() {
+        let mi_id = mem_items[i].id.clone()
+        let mi_name = mem_items[i].name.clone()
+        let mi_dest = mem_items[i].dest_path.clone()
+        let ckey = canonical_filename_collision_key(mi_name.clone())
+
+        if batch_keys.get_view(ckey.clone()) is .Some(prev) {
+            diags.push(att_diag(
+                .Error,
+                "DUPLICATE_ATTACHMENT_NAME",
+                mi_id.clone(),
+                "name",
+                bglyph.i18n.fmt(lang, "diag.att_dup_name", [mi_name.clone(), prev.1.clone(), prev.0.clone()]),
+                "",
+            ))
+        } else {
+            batch_keys.insert(ckey.clone(), (mi_id.clone(), mi_name.clone()))
+        }
+
+        if existing_keys.get_view(ckey) is .Some(existing_name) {
+            diags.push(att_diag(
+                .Error,
+                "EXTRACT_TARGET_EXISTS",
+                mi_id,
+                mi_dest.clone(),
+                bglyph.i18n.fmt(lang, "diag.att_extract_collision", [mi_dest, existing_name.to_owned()]),
+                "",
+            ))
+        } else if bglyph.platform.is_symlink_or_reparse(mi_dest.clone())
+            || (try std.sys.Fs.stat_os(std.path.OsPath.from_str(mi_dest.clone()))).is_ok()
+        {
+            diags.push(att_diag(
+                .Error,
+                "EXTRACT_TARGET_EXISTS",
+                mi_id,
+                mi_dest.clone(),
+                bglyph.i18n.fmt(lang, "diag.att_extract_collision", [mi_dest, mi_name]),
+                "",
+            ))
+        }
+    }
+
+    if bglyph.model.has_errors(diags) {
+        wipe_decrypted_memory_items(mut mem_items)
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+
+    if check_cancel() {
+        wipe_decrypted_memory_items(mut mem_items)
+        diags.push(att_diag(.Error, "EXTRACTION_CANCELLED", "", "--out-dir", bglyph.i18n.tr(lang, "diag.att_cancelled"), ""))
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: true,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+
+    if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
+        wipe_decrypted_memory_items(mut mem_items)
+        diags.push(att_diag(
+            .Error,
+            "EXTRACT_DIR_CREATE_FAILED",
+            "",
+            "--out-dir",
+            bglyph.i18n.fmt(lang, "err.io_failed", [out_dir.clone(), "mkdir failed"]),
+            "",
+        ))
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+    if check_dir_no_symlink_or_reparse(out_dir.clone(), "--out-dir", lang) is .Err(d) {
+        wipe_decrypted_memory_items(mut mem_items)
+        diags.push(d)
+        return ExtractionReport {
+            ok: false,
+            partial: false,
+            cancelled: false,
+            out_dir: out_dir.clone(),
+            total_bytes: 0,
+            extracted: [],
+            diagnostics: move diags,
+        }
+    }
+
+    // Phase 1: Stage & re-verify all decrypted/verified items into same-filesystem exclusive temp files
+    let nonce = std.perf.now_ns()
+    let staged_tmps: Vec<str> = Vec.with_capacity(mem_items.len())
+    let commit_meta: Vec<(str, str, u64, str, str)> = Vec.with_capacity(mem_items.len())
+
+    for idx in 0..mem_items.len() {
+        if check_cancel() {
             cleanup_temp_paths(staged_tmps)
-            diags.push(att_diag(.Error, "UNKNOWN_ATTACHMENT_ID", pitem.id.clone(), "--id", bglyph.i18n.fmt(lang, "diag.att_unknown_id", [pitem.id]), ""))
+            wipe_decrypted_memory_items(mut mem_items)
+            diags.push(att_diag(.Error, "EXTRACTION_CANCELLED", "", "--out-dir", bglyph.i18n.tr(lang, "diag.att_cancelled"), ""))
             return ExtractionReport {
                 ok: false,
                 partial: false,
-                cancelled: false,
+                cancelled: true,
                 out_dir: out_dir.clone(),
                 total_bytes: 0,
                 extracted: [],
@@ -2192,39 +4323,23 @@ pub fn extract_font_attachments_with_cancel_fn(
             }
         }
 
-        let payload = bgat_raw[(data_start + ent.offset)..(data_start + ent.offset + ent.length)]
-        let mem_sha = sha256_hex(payload)
-        if mem_sha != ent.sha256 {
-            cleanup_temp_paths(staged_tmps)
-            diags.push(att_diag(
-                .Error,
-                "ATTACHMENT_DIGEST_MISMATCH",
-                ent.id.clone(),
-                "BGAT.entries",
-                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [ent.id, ent.sha256, mem_sha]),
-                "",
-            ))
-            return ExtractionReport {
-                ok: false,
-                partial: false,
-                cancelled: false,
-                out_dir: out_dir.clone(),
-                total_bytes: 0,
-                extracted: [],
-                diagnostics: move diags,
-            }
-        }
+        let item_id = mem_items[idx].id.clone()
+        let item_name = mem_items[idx].name.clone()
+        let item_dest = mem_items[idx].dest_path.clone()
+        let item_sha = mem_items[idx].sha256.clone()
+        let item_len = mem_items[idx].data.len()
 
         let tmp_p = bglyph.model.host_join(out_dir, ".bglyph_extract_${nonce}_$idx.part")
         {
             let fd = std.sys.Fs.open(tmp_p.clone(), std.sys.OpenHow.CreateNew) catch {
                 io_err => {
                     cleanup_temp_paths(staged_tmps)
+                    wipe_decrypted_memory_items(mut mem_items)
                     diags.push(att_diag(
                         .Error,
                         "EXTRACT_WRITE_FAILED",
-                        ent.id.clone(),
-                        pitem.dest_path,
+                        item_id,
+                        item_dest,
                         bglyph.i18n.fmt(lang, "err.io_failed", [tmp_p, "temp file create failed: $io_err"]),
                         "",
                     ))
@@ -2240,14 +4355,15 @@ pub fn extract_font_attachments_with_cancel_fn(
                 },
             }
             defer std.sys.close_quiet(move fd)
-            if (try std.sys.Fs.write_all(fd, payload)).is_err() {
+            if (try std.sys.Fs.write_all(fd, mem_items[idx].data)).is_err() {
                 staged_tmps.push(tmp_p.clone())
                 cleanup_temp_paths(staged_tmps)
+                wipe_decrypted_memory_items(mut mem_items)
                 diags.push(att_diag(
                     .Error,
                     "EXTRACT_WRITE_FAILED",
-                    ent.id.clone(),
-                    pitem.dest_path,
+                    item_id,
+                    item_dest,
                     bglyph.i18n.fmt(lang, "err.io_failed", [tmp_p, "temp write failed"]),
                     "",
                 ))
@@ -2262,16 +4378,19 @@ pub fn extract_font_attachments_with_cancel_fn(
                 }
             }
         }
+        // Wipe this item's in-memory plaintext bytes as soon as written to temp file
+        bglyph.crypto_ffi.memzero_vec(mut mem_items[idx].data)
         staged_tmps.push(tmp_p.clone())
 
         // Re-verify staged bytes on disk before committing
         let .Some(staged_bytes) = (try std.sys.Fs.read(tmp_p.clone())).ok() else {
             cleanup_temp_paths(staged_tmps)
+            wipe_decrypted_memory_items(mut mem_items)
             diags.push(att_diag(
                 .Error,
                 "EXTRACT_VERIFY_FAILED",
-                ent.id.clone(),
-                pitem.dest_path,
+                item_id,
+                item_dest,
                 bglyph.i18n.fmt(lang, "err.io_failed", [tmp_p, "staged verification read failed"]),
                 "",
             ))
@@ -2286,14 +4405,17 @@ pub fn extract_font_attachments_with_cancel_fn(
             }
         }
         let disk_sha = sha256_hex(staged_bytes)
-        if staged_bytes.len() != ent.length || disk_sha != ent.sha256 {
+        let disk_len = staged_bytes.len()
+        bglyph.crypto_ffi.memzero_vec(mut staged_bytes)
+        if disk_len != item_len || disk_sha != item_sha {
             cleanup_temp_paths(staged_tmps)
+            wipe_decrypted_memory_items(mut mem_items)
             diags.push(att_diag(
                 .Error,
                 "EXTRACT_VERIFY_FAILED",
-                ent.id.clone(),
-                pitem.dest_path,
-                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [ent.id, ent.sha256, disk_sha]),
+                item_id.clone(),
+                item_dest,
+                bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [item_id, item_sha, disk_sha]),
                 "",
             ))
             return ExtractionReport {
@@ -2306,36 +4428,42 @@ pub fn extract_font_attachments_with_cancel_fn(
                 diagnostics: move diags,
             }
         }
+        commit_meta.push((item_id, item_name, item_len, item_sha, item_dest))
     }
+    wipe_decrypted_memory_items(mut mem_items)
 
-    // Phase 2: Commit staged verified files via non-overwriting atomic hard link (`Fs.link_os`)
-    let committed: Vec<ExtractedAttachmentItem> = Vec.with_capacity(plan.items.len())
+    // Phase 2: Commit staged verified files via non-overwriting atomic hard link (`Fs.link_os`).
+    // Any cancellation or race collision rolls back links exclusively created by THIS batch so
+    // zero partial files are left behind while pre-existing bystander files remain untouched!
+    let committed: Vec<ExtractedAttachmentItem> = Vec.with_capacity(commit_meta.len())
     let committed_bytes: u64 = 0
 
-    for idx in 0..plan.items.len() {
+    for idx in 0..commit_meta.len() {
         let tmp_p = staged_tmps[idx].clone()
-        let pitem = plan.items[idx].clone()
+        let meta = commit_meta[idx].clone()
 
         if check_cancel() {
             for rem_i in idx..staged_tmps.len() {
                 let _ = try std.sys.Fs.remove(staged_tmps[rem_i])
             }
-            let is_part = !committed.is_empty()
+            for prev_c in move committed {
+                let _ = try std.sys.Fs.remove(prev_c.saved_path)
+            }
             diags.push(att_diag(
                 .Error,
-                if is_part { "PARTIAL_EXTRACTION" } else { "EXTRACTION_CANCELLED" },
-                pitem.id,
-                pitem.dest_path,
+                "EXTRACTION_CANCELLED",
+                meta.0,
+                meta.4,
                 bglyph.i18n.tr(lang, "diag.att_cancelled"),
                 "",
             ))
             return ExtractionReport {
                 ok: false,
-                partial: is_part,
+                partial: false,
                 cancelled: true,
                 out_dir: out_dir.clone(),
-                total_bytes: committed_bytes,
-                extracted: move committed,
+                total_bytes: 0,
+                extracted: [],
                 diagnostics: move diags,
             }
         }
@@ -2344,61 +4472,63 @@ pub fn extract_font_attachments_with_cancel_fn(
             for rem_i in idx..staged_tmps.len() {
                 let _ = try std.sys.Fs.remove(staged_tmps[rem_i])
             }
-            let is_part = !committed.is_empty()
+            for prev_c in move committed {
+                let _ = try std.sys.Fs.remove(prev_c.saved_path)
+            }
             diags.push(d)
             return ExtractionReport {
                 ok: false,
-                partial: is_part,
+                partial: false,
                 cancelled: false,
                 out_dir: out_dir.clone(),
-                total_bytes: committed_bytes,
-                extracted: move committed,
+                total_bytes: 0,
+                extracted: [],
                 diagnostics: move diags,
             }
         }
 
         let link_res = try std.sys.Fs.link_os(
             std.path.OsPath.from_str(tmp_p.clone()),
-            std.path.OsPath.from_str(pitem.dest_path.clone()),
+            std.path.OsPath.from_str(meta.4.clone()),
         )
         let _ = try std.sys.Fs.remove(tmp_p)
 
         match link_res {
             .Ok(_) => {
-                committed_bytes += pitem.length
+                committed_bytes += meta.2
                 committed.push(ExtractedAttachmentItem {
-                    id: pitem.id,
-                    name: pitem.name,
-                    length: pitem.length,
-                    sha256: pitem.sha256,
-                    saved_path: pitem.dest_path,
+                    id: meta.0,
+                    name: meta.1,
+                    length: meta.2,
+                    sha256: meta.3,
+                    saved_path: meta.4,
                 })
             },
             .Err(io_err) => {
                 for rem_i in (idx + 1)..staged_tmps.len() {
                     let _ = try std.sys.Fs.remove(staged_tmps[rem_i])
                 }
-                let is_part = !committed.is_empty()
+                for prev_c in move committed {
+                    let _ = try std.sys.Fs.remove(prev_c.saved_path)
+                }
                 let code = if io_err.kind is std.sys.IoKind.Exists {
                     "EXTRACT_TARGET_EXISTS"
-                } else if is_part {
-                    "PARTIAL_EXTRACTION"
                 } else {
                     "EXTRACT_COMMIT_FAILED"
                 }
                 let msg = if io_err.kind is std.sys.IoKind.Exists {
-                    bglyph.i18n.fmt(lang, "diag.att_extract_collision", [pitem.dest_path.clone(), pitem.name])
+                    bglyph.i18n.fmt(lang, "diag.att_extract_collision", [meta.4.clone(), meta.1])
                 } else {
-                    bglyph.i18n.fmt(lang, "err.io_failed", [pitem.dest_path.clone(), "commit link failed"])
+                    bglyph.i18n.fmt(lang, "err.io_failed", [meta.4.clone(), "commit link failed"])
                 }
-                diags.push(att_diag(.Error, code, pitem.id, pitem.dest_path, msg, ""))
+                diags.push(att_diag(.Error, code, meta.0, meta.4, msg, ""))
                 return ExtractionReport {
                     ok: false,
-                    partial: is_part,
+                    partial: false,
                     cancelled: false,
                     out_dir: out_dir.clone(),
-                    total_bytes: committed_bytes,
-                    extracted: move committed,
+                    total_bytes: 0,
+                    extracted: [],
                     diagnostics: move diags,
                 }
             },

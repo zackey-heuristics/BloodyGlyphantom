@@ -18,6 +18,7 @@ pub struct GuiPerfStats {
     pub light_validations: u64
     pub attachment_payload_reads: u64
     pub attachment_sha256_computations: u64
+    pub attachment_crypto_ops: u64
 }
 
 pub fn GuiPerfStats.zero() -> GuiPerfStats {
@@ -29,7 +30,331 @@ pub fn GuiPerfStats.zero() -> GuiPerfStats {
         light_validations: 0,
         attachment_payload_reads: 0,
         attachment_sha256_computations: 0,
+        attachment_crypto_ops: 0,
     }
+}
+
+/// Masked single-line passphrase input widget backed by caller-owned `ui.TextField`s.
+/// Intentionally does NOT derive `Show` or `Eq` so secrets never leak into formatting/debug output.
+/// While `reveal == false`, only `"●"` bullets (1 per grapheme cluster) enter the UI scene buffer.
+pub struct SecretPassphraseField {
+    priv real_tf: ui.TextField
+    pub mask_tf: ui.TextField
+    pub reveal: bool
+}
+
+priv fn grapheme_byte_boundaries(s: str) -> Vec<u64> {
+    let bounds: Vec<u64> = [0u64]
+    let n = s.len()
+    let i: u64 = 1
+    while i < n {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            bounds.push(i)
+        }
+        i += 1
+    }
+    if n > 0 {
+        bounds.push(n)
+    }
+    bounds
+}
+
+priv fn byte_to_grapheme_index(bounds: [u64], byte_pos: u64) -> u64 {
+    let g: u64 = 0
+    for i in 0..bounds.len() {
+        if bounds[i] <= byte_pos {
+            g = i
+        } else {
+            break
+        }
+    }
+    g
+}
+
+priv fn sync_secret_mask_from_real(mut f: SecretPassphraseField) {
+    let bounds = grapheme_byte_boundaries(f.real_tf.value.clone())
+    let k = if bounds.len() > 0 { bounds.len() - 1 } else { 0 }
+    let bullets = ""
+    for _ in 0..k {
+        bullets.push("●")
+    }
+    let anchor_g = byte_to_grapheme_index(bounds, f.real_tf.selection.anchor)
+    let caret_g = byte_to_grapheme_index(bounds, f.real_tf.selection.caret)
+    f.mask_tf.value = move bullets
+    f.mask_tf.select(anchor_g * 3, caret_g * 3)
+    f.mask_tf.unmark()
+    f.mask_tf.rev = f.real_tf.rev
+}
+
+pub fn SecretPassphraseField.new() -> SecretPassphraseField {
+    SecretPassphraseField {
+        real_tf: ui.TextField {},
+        mask_tf: ui.TextField {},
+        reveal: false,
+    }
+}
+
+pub fn SecretPassphraseField.is_empty(f: view SecretPassphraseField) -> bool {
+    f.real_tf.value.is_empty()
+}
+
+pub fn SecretPassphraseField.byte_len(f: view SecretPassphraseField) -> u64 {
+    f.real_tf.value.len()
+}
+
+pub fn SecretPassphraseField.grapheme_count(f: view SecretPassphraseField) -> u64 {
+    let bounds = grapheme_byte_boundaries(f.real_tf.value.clone())
+    if bounds.len() > 0 { bounds.len() - 1 } else { 0 }
+}
+
+pub fn SecretPassphraseField.toggle_reveal(mut f: SecretPassphraseField) {
+    f.reveal = !f.reveal
+    sync_secret_mask_from_real(mut f)
+}
+
+pub fn SecretPassphraseField.apply_change(
+    mut f: SecretPassphraseField,
+    move change: ui.FieldChange,
+) needs { bglyph.platform.PlatformSys } {
+    let chg = move change
+    if f.reveal {
+        let _ = f.real_tf.apply_change(chg)
+        bglyph.crypto_ffi.memzero_str(mut chg.text)
+        sync_secret_mask_from_real(mut f)
+        return
+    }
+    let bounds = grapheme_byte_boundaries(f.real_tf.value.clone())
+    let k = if bounds.len() > 0 { bounds.len() - 1 } else { 0 }
+    let anchor_g = std.num.min<u64>(k, chg.selection.anchor / 3)
+    let caret_g = std.num.min<u64>(k, chg.selection.caret / 3)
+    let real_sel = chg.selection
+    real_sel.anchor = bounds[anchor_g]
+    real_sel.caret = bounds[caret_g]
+    // Never copy masked secret bytes onto system clipboard on Cut while masked
+    let op = match chg.operation {
+        .Cut => ui.FieldOperation.Backspace,
+        other => other,
+    }
+    let mapped = ui.FieldChange {
+        operation: op,
+        selection: real_sel,
+        text: chg.text.clone(),
+        time_ns: chg.time_ns,
+        basis: chg.basis,
+    }
+    bglyph.crypto_ffi.memzero_str(mut chg.text)
+    let _ = f.real_tf.apply_change(mapped)
+    bglyph.crypto_ffi.memzero_str(mut mapped.text)
+    sync_secret_mask_from_real(mut f)
+}
+
+pub fn SecretPassphraseField.set_text_programmatic(
+    mut f: SecretPassphraseField,
+    move text: str,
+) needs { bglyph.platform.PlatformSys } {
+    f.wipe()
+    let t = move text
+    f.real_tf.set(t.clone())
+    bglyph.crypto_ffi.memzero_str(mut t)
+    sync_secret_mask_from_real(mut f)
+}
+
+pub fn SecretPassphraseField.to_normalized_secret(
+    f: view SecretPassphraseField,
+    att_id: str,
+    field_lbl: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<bglyph.crypto_ffi.SecretBuf, bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    bglyph.crypto_ffi.normalize_passphrase_utf8(
+        std.bytes.of_str(f.real_tf.value),
+        att_id,
+        field_lbl,
+        lang,
+    )
+}
+
+pub fn SecretPassphraseField.matches_confirm_nfc(
+    f: view SecretPassphraseField,
+    confirm: view SecretPassphraseField,
+    lang: bglyph.i18n.Lang,
+) -> bool needs { bglyph.platform.PlatformSys } {
+    if f.real_tf.value.is_empty() || confirm.real_tf.value.is_empty() {
+        return false
+    }
+    let .Ok(sb1) = f.to_normalized_secret("tmp", "new", lang) else { return false }
+    let .Ok(sb2) = confirm.to_normalized_secret("tmp", "confirm", lang) else {
+        sb1.wipe()
+        return false
+    }
+    let eq = sb1.ct_equals(sb2)
+    sb1.wipe()
+    sb2.wipe()
+    eq
+}
+
+pub fn SecretPassphraseField.is_over_limit_nfc(
+    f: view SecretPassphraseField,
+    lang: bglyph.i18n.Lang,
+) -> bool needs { bglyph.platform.PlatformSys } {
+    if f.real_tf.value.is_empty() {
+        return false
+    }
+    match f.to_normalized_secret("tmp", "check", lang) {
+        .Ok(sb) => {
+            let over = sb.len() > bglyph.crypto_ffi.MAX_PASSPHRASE_UTF8_BYTES
+            sb.wipe()
+            over
+        },
+        .Err(d) => d.code == "PASSPHRASE_TOO_LONG",
+    }
+}
+
+pub fn SecretPassphraseField.wipe(mut f: SecretPassphraseField) needs { bglyph.platform.PlatformSys } {
+    bglyph.crypto_ffi.memzero_str(mut f.real_tf.value)
+    bglyph.crypto_ffi.memzero_str(mut f.real_tf.marked_line)
+    while f.real_tf.undo_stack.take() is .Some(u) {
+        let uv = u.value
+        bglyph.crypto_ffi.memzero_str(mut uv)
+    }
+    while f.real_tf.redo_stack.take() is .Some(u) {
+        let rv = u.value
+        bglyph.crypto_ffi.memzero_str(mut rv)
+    }
+    while f.mask_tf.undo_stack.take() is .Some(_) {}
+    while f.mask_tf.redo_stack.take() is .Some(_) {}
+    f.real_tf = ui.TextField {}
+    f.mask_tf = ui.TextField {}
+    f.reveal = false
+}
+
+pub struct ExportPassModalRow {
+    pub id: str
+    pub stored_name: str
+    pub new_field: SecretPassphraseField
+    pub confirm_field: SecretPassphraseField
+    pub nfc_matches: bool
+    pub new_over_limit: bool
+}
+
+pub fn ExportPassModalRow.new(id: str, stored_name: str) -> ExportPassModalRow {
+    ExportPassModalRow {
+        id: id.clone(),
+        stored_name: stored_name.clone(),
+        new_field: SecretPassphraseField.new(),
+        confirm_field: SecretPassphraseField.new(),
+        nfc_matches: false,
+        new_over_limit: false,
+    }
+}
+
+pub fn ExportPassModalRow.refresh_live_flags(
+    mut r: ExportPassModalRow,
+    lang: bglyph.i18n.Lang,
+) needs { bglyph.platform.PlatformSys } {
+    r.new_over_limit = r.new_field.is_over_limit_nfc(lang) || r.confirm_field.is_over_limit_nfc(lang)
+    r.nfc_matches = !r.new_over_limit && r.new_field.matches_confirm_nfc(r.confirm_field, lang)
+}
+
+pub struct ExportPassphraseModalState {
+    pub out_dir: str
+    pub rows: Vec<ExportPassModalRow>
+    pub error_msg: str
+}
+
+pub fn ExportPassphraseModalState.wipe(mut m: ExportPassphraseModalState) needs { bglyph.platform.PlatformSys } {
+    for i in 0..m.rows.len() {
+        m.rows[i].new_field.wipe()
+        m.rows[i].confirm_field.wipe()
+    }
+    m.rows.clear()
+    m.error_msg = ""
+}
+
+pub enum StandaloneModalActionKind {
+    ExtractProtected {
+        out_dir: str
+        select_all: bool
+        requested_ids: Vec<str>
+    }
+    VerifyProtected {
+        filter_ids: Vec<str>
+    }
+    ProtectSingle {
+        target_id: str
+    }
+    ChangePassphraseSingle {
+        target_id: str
+    }
+    UnprotectSingle {
+        target_id: str
+    }
+    ReplaceProtectedSingle {
+        target_id: str
+        replacement_file_path: str
+        name_override: str
+    }
+    SaveModifiedWithNewProtected {
+        out_font_path: str
+    }
+}
+
+pub struct StandalonePassModalRow {
+    pub id: str
+    pub need_current: bool
+    pub need_new: bool
+    pub current_field: SecretPassphraseField
+    pub new_field: SecretPassphraseField
+    pub confirm_field: SecretPassphraseField
+    pub nfc_matches: bool
+    pub cur_over_limit: bool
+    pub new_over_limit: bool
+}
+
+pub fn StandalonePassModalRow.new(id: str, need_current: bool, need_new: bool) -> StandalonePassModalRow {
+    StandalonePassModalRow {
+        id: id.clone(),
+        need_current,
+        need_new,
+        current_field: SecretPassphraseField.new(),
+        new_field: SecretPassphraseField.new(),
+        confirm_field: SecretPassphraseField.new(),
+        nfc_matches: false,
+        cur_over_limit: false,
+        new_over_limit: false,
+    }
+}
+
+pub fn StandalonePassModalRow.refresh_live_flags(
+    mut r: StandalonePassModalRow,
+    lang: bglyph.i18n.Lang,
+) needs { bglyph.platform.PlatformSys } {
+    r.cur_over_limit = if r.need_current { r.current_field.is_over_limit_nfc(lang) } else { false }
+    if r.need_new {
+        r.new_over_limit = r.new_field.is_over_limit_nfc(lang) || r.confirm_field.is_over_limit_nfc(lang)
+        r.nfc_matches = !r.new_over_limit && r.new_field.matches_confirm_nfc(r.confirm_field, lang)
+    } else {
+        r.new_over_limit = false
+        r.nfc_matches = true
+    }
+}
+
+pub struct StandalonePassphraseModalState {
+    pub generation: u64
+    pub input_font_path: str
+    pub out_font_path_input: str
+    pub action: StandaloneModalActionKind
+    pub rows: Vec<StandalonePassModalRow>
+    pub error_msg: str
+}
+
+pub fn StandalonePassphraseModalState.wipe(mut m: StandalonePassphraseModalState) needs { bglyph.platform.PlatformSys } {
+    for i in 0..m.rows.len() {
+        m.rows[i].current_field.wipe()
+        m.rows[i].new_field.wipe()
+        m.rows[i].confirm_field.wipe()
+    }
+    m.rows.clear()
+    m.error_msg = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -37,6 +362,7 @@ pub enum StandaloneFontStatus {
     NoFont
     CleanNoAttachments
     Unverified
+    HasLockedAttachments
     VerifiedOk
     Corrupt
     UnsupportedFormat
@@ -51,6 +377,8 @@ pub enum StandaloneEntrySource {
 @derive(Eq, Show)
 pub struct StandaloneGuiEntry {
     pub id: str
+    pub protection: bglyph.attachments.AttachmentProtectionMode
+    pub locked: bool
     pub name: str
     pub length: u64
     pub sha256: str
@@ -68,7 +396,6 @@ pub struct ProjectAttCachedStat {
     pub error_msg: str
 }
 
-@derive(Eq, Show)
 pub enum Msg {
     NoOp
     Quit
@@ -151,26 +478,41 @@ pub enum Msg {
     SetSelectedProjectAttachmentName { text: str }
     SetSelectedProjectAttachmentPath { text: str }
     ToggleSelectedProjectAttachmentRule { rule_id: str }
+    ToggleSelectedProjectAttachmentProtection
+    ApplySuggestedNeutralProjectAttachmentId
+    ToggleProjAttAddProtectDefault
     RemoveSelectedProjectAttachment
     CopySha256Text { sha: str }
+
+    // Project Export Passphrase Modal actions (masked fields, zero Show formatting)
+    EditExportPassNew { row_idx: u64, change: ui.FieldChange }
+    EditExportPassConfirm { row_idx: u64, change: ui.FieldChange }
+    ToggleExportPassReveal { row_idx: u64, is_confirm: bool }
+    SubmitExportPassphraseModal
+    CancelExportPassphraseModal
 
     // Standalone Font (.ttf / .woff2) Inspector, Editor & Extractor actions
     PickStandaloneFontDialog
     SetStandaloneFontPathInput { text: str }
     OpenStandaloneFontFromPath
     VerifyStandaloneFontNow
+    VerifySelectedStandaloneEntry
     SelectStandaloneEntry { index: u64 }
     ToggleStandaloneEntryExtractCheck { index: u64 }
     SetStandaloneAllExtractChecks { checked: bool }
     SetStandaloneAddPathInput { text: str }
     SetStandaloneAddIdInput { text: str }
     SetStandaloneAddNameInput { text: str }
+    ToggleStandaloneAddProtect
     PickStandaloneAddFileDialog
     AddStandaloneEntryFromPath
     PickStandaloneReplaceFileDialog
     ReplaceStandaloneEntryFromPath { path: str }
     SetSelectedStandaloneEntryName { text: str }
     RemoveSelectedStandaloneEntry
+    OpenStandaloneProtectModal
+    OpenStandaloneChangePassModal
+    OpenStandaloneUnprotectModal
     ResetStandaloneStagedEdits
     SetStandaloneSaveOutInput { text: str }
     SaveStandaloneFontAsDialog
@@ -180,6 +522,17 @@ pub enum Msg {
     PlanStandaloneExtract { select_all: bool }
     ConfirmStandaloneExtract
     CancelStandaloneExtract
+
+    // Standalone Passphrase Modal actions
+    SetStandaloneModalOutFontInput { text: str }
+    PickStandaloneModalOutFontDialog
+    SetStandaloneModalReplaceNameInput { text: str }
+    EditStandalonePassCurrent { row_idx: u64, change: ui.FieldChange }
+    EditStandalonePassNew { row_idx: u64, change: ui.FieldChange }
+    EditStandalonePassConfirm { row_idx: u64, change: ui.FieldChange }
+    ToggleStandalonePassReveal { row_idx: u64, field_slot: u64 }
+    SubmitStandalonePassphraseModal
+    CancelStandalonePassphraseModal
 }
 
 pub struct LoadedProposalItem {
@@ -226,6 +579,11 @@ pub struct ExportJob {
     pub project: bglyph.model.Project
     pub lang: bglyph.i18n.Lang
     pub out_dir: str
+    pub passphrases: bglyph.attachments.PassphraseMap
+}
+
+pub fn ExportJob.wipe(mut job: ExportJob) needs { bglyph.platform.PlatformSys } {
+    job.passphrases.wipe()
 }
 
 pub struct ExportResult {
@@ -237,6 +595,7 @@ pub struct ExportResult {
     pub woff2_bytes_len: u64
     pub attachment_count: u64
     pub attachment_total_bytes: u64
+    pub crypto_ops: u64
     pub elapsed_ms: u64
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub error_msg: str
@@ -259,12 +618,29 @@ pub struct ProjectAttStatResult {
 
 pub enum StandaloneJobKind {
     OpenAndVerify { font_path: str }
-    VerifyEntries { font_path: str, entries: Vec<StandaloneGuiEntry> }
-    StageExternalFile { entry_id: str, entry_name: str, file_path: str, is_replace: bool }
+    VerifyEntries {
+        font_path: str,
+        filter_ids: Vec<str>,
+        entries: Vec<StandaloneGuiEntry>,
+        passphrases: bglyph.attachments.PassphraseMap,
+    }
+    StageExternalFile {
+        entry_id: str,
+        entry_name: str,
+        file_path: str,
+        is_replace: bool,
+        protect: bool,
+    }
     SaveModifiedAs {
         input_font_path: str,
         out_font_path: str,
         entries: Vec<StandaloneGuiEntry>,
+        new_passphrases: bglyph.attachments.PassphraseMap,
+    }
+    MutateSingleAs {
+        input_font_path: str,
+        out_font_path: str,
+        op: bglyph.attachments.StandaloneMutationOp,
     }
     PlanExtract {
         font_path: str,
@@ -277,20 +653,34 @@ pub enum StandaloneJobKind {
         out_dir: str,
         select_all: bool,
         requested_ids: Vec<str>,
+        passphrases: bglyph.attachments.PassphraseMap,
     }
 }
 
 pub struct StandaloneJob {
+    pub generation: u64
     pub lang: bglyph.i18n.Lang
     pub kind: StandaloneJobKind
 }
 
+pub fn StandaloneJob.wipe(move job: StandaloneJob) needs { bglyph.platform.PlatformSys } {
+    match move job.kind {
+        .VerifyEntries { passphrases, .. } => { passphrases.wipe() },
+        .SaveModifiedAs { new_passphrases, .. } => { new_passphrases.wipe() },
+        .MutateSingleAs { op, .. } => { (move op).wipe() },
+        .ExecuteExtract { passphrases, .. } => { passphrases.wipe() },
+        _ => {},
+    }
+}
+
 pub struct StandaloneJobResult {
+    pub generation: u64
     pub ok: bool
     pub op_tag: str
     pub font_path: str
     pub format_str: str
     pub font_bytes_len: u64
+    pub bgat_version: u16
     pub saved_out_path: str
     pub saved_out_bytes_len: u64
     pub status: StandaloneFontStatus
@@ -304,6 +694,7 @@ pub struct StandaloneJobResult {
     pub elapsed_ms: u64
     pub payload_reads: u64
     pub sha_computations: u64
+    pub crypto_ops: u64
 }
 
 pub struct DiskCheckJob {
@@ -444,15 +835,19 @@ pub struct GuiState {
     // Project Attachments UI state (metadata only; zero payload Vec<u8>!)
     pub selected_proj_att_idx: u64
     pub proj_att_add_path_input: str
+    pub proj_att_add_protect_default: bool
     pub proj_att_export_dir_input: str
     pub proj_att_stats_map: Map<str, ProjectAttCachedStat>
     pub pending_att_stat_job: Option<ProjectAttStatJob>
+    pub export_pass_modal: Option<ExportPassphraseModalState>
 
     // Standalone Font (.ttf / .woff2) UI state (independent of open project!)
+    pub standalone_generation: u64
     pub standalone_font_path: str
     pub standalone_font_path_input: str
     pub standalone_format_str: str
     pub standalone_font_bytes_len: u64
+    pub standalone_bgat_version: u16
     pub standalone_last_saved_path: str
     pub standalone_last_saved_bytes_len: u64
     pub standalone_status: StandaloneFontStatus
@@ -465,11 +860,14 @@ pub struct GuiState {
     pub standalone_add_path_input: str
     pub standalone_add_id_input: str
     pub standalone_add_name_input: str
+    pub standalone_add_protect: bool
     pub standalone_save_out_input: str
     pub standalone_extract_dir_input: str
     pub standalone_extract_plan: Option<bglyph.attachments.ExtractionPlan>
+    pub standalone_plan_generation: u64
     pub standalone_plan_select_all: bool
     pub standalone_plan_req_ids: Vec<str>
+    pub standalone_pass_modal: Option<StandalonePassphraseModalState>
     pub pending_standalone_jobs: Vec<StandaloneJob>
     pub pending_cancel_standalone_extract: bool
     pub last_copied_sha256: str
@@ -532,6 +930,33 @@ pub struct GuiState {
     pub base_preview_img_w: u32
     pub base_preview_img_h: u32
     pub shaped_gid_summary: str
+}
+
+pub fn wipe_export_pass_modal(mut s: GuiState) needs { bglyph.platform.PlatformSys } {
+    let cur = move s.export_pass_modal
+    s.export_pass_modal = .None
+    if move cur is .Some(m) {
+        m.wipe()
+    }
+}
+
+pub fn wipe_standalone_pass_modal(mut s: GuiState) needs { bglyph.platform.PlatformSys } {
+    let cur = move s.standalone_pass_modal
+    s.standalone_pass_modal = .None
+    if move cur is .Some(m) {
+        m.wipe()
+    }
+}
+
+pub fn wipe_all_gui_secrets(mut s: GuiState) needs { bglyph.platform.PlatformSys } {
+    wipe_export_pass_modal(mut s)
+    wipe_standalone_pass_modal(mut s)
+    for ej in move std.mem.take(mut s.pending_export_jobs) {
+        ej.wipe()
+    }
+    for sj in move std.mem.take(mut s.pending_standalone_jobs) {
+        (move sj).wipe()
+    }
 }
 
 pub fn reset_gui_perf_stats(mut s: GuiState) {
@@ -776,13 +1201,17 @@ pub fn init_gui_state(
         show_all_diagnostics: false,
         selected_proj_att_idx: 0,
         proj_att_add_path_input: "",
+        proj_att_add_protect_default: false,
         proj_att_export_dir_input: bglyph.model.host_join(fallback_dir.clone(), "dist"),
         proj_att_stats_map: Map.new(),
         pending_att_stat_job: .None,
+        export_pass_modal: .None,
+        standalone_generation: 1,
         standalone_font_path: "",
         standalone_font_path_input: "",
         standalone_format_str: "",
         standalone_font_bytes_len: 0,
+        standalone_bgat_version: 0,
         standalone_last_saved_path: "",
         standalone_last_saved_bytes_len: 0,
         standalone_status: .NoFont,
@@ -795,11 +1224,14 @@ pub fn init_gui_state(
         standalone_add_path_input: "",
         standalone_add_id_input: "",
         standalone_add_name_input: "",
+        standalone_add_protect: false,
         standalone_save_out_input: "",
         standalone_extract_dir_input: "",
         standalone_extract_plan: .None,
+        standalone_plan_generation: 0,
         standalone_plan_select_all: true,
         standalone_plan_req_ids: [],
+        standalone_pass_modal: .None,
         pending_standalone_jobs: [],
         pending_cancel_standalone_extract: false,
         last_copied_sha256: "",
@@ -886,7 +1318,7 @@ pub fn init_gui_state(
     state
 }
 
-pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs } {
+pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let exists = (try std.sys.Fs.exists(path)).ok() ?? false
     if !exists {
         s.status_banner = bglyph.i18n.fmt(s.lang, "err.file_not_found", [path.clone()])
@@ -902,6 +1334,7 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs } 
         .Ok(proj) => {
             let dir = bglyph.model.project_dir_of(path.clone())
             let rev = bglyph.model.compute_project_revision(dir.clone(), proj)
+            wipe_export_pass_modal(mut s)
             s.project_epoch += 1
             s.rules_generation += 1
             s.preview_request_id += 1
@@ -1267,20 +1700,29 @@ pub fn apply_preview_result(mut s: GuiState, move res: PreviewResult) -> bool {
 
 pub fn execute_export_job_with_limits(
     mut compile_cache: bglyph.compiler.CompileCache,
-    job: view ExportJob,
+    mut job: ExportJob,
     limits: view bglyph.attachments.AttachmentLimits,
-) -> ExportResult needs { std.sys.Fs } {
+) -> ExportResult needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let t0 = std.perf.now_ns()
-    match bglyph.compiler.export_project_distribution_cached(
+    let crypto_cnt: u64 = 0
+    for a in job.project.attachments {
+        if a.protection == .Passphrase {
+            crypto_cnt += 1
+        }
+    }
+    let res = bglyph.compiler.export_project_distribution_cached_with_passphrases(
         mut compile_cache,
         job.project_dir.clone(),
         job.project,
+        job.passphrases,
         job.out_dir.clone(),
         true,
         true,
         limits,
         job.lang,
-    ) {
+    )
+    job.passphrases.wipe()
+    match move res {
         .Ok(exp) => {
             let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
             ExportResult {
@@ -1292,6 +1734,7 @@ pub fn execute_export_job_with_limits(
                 woff2_bytes_len: exp.woff2_bytes_len,
                 attachment_count: exp.attachment_count,
                 attachment_total_bytes: exp.attachment_total_bytes,
+                crypto_ops: crypto_cnt * 2,
                 elapsed_ms,
                 diagnostics: exp.diagnostics,
                 error_msg: "",
@@ -1315,6 +1758,7 @@ pub fn execute_export_job_with_limits(
                 woff2_bytes_len: 0,
                 attachment_count: 0,
                 attachment_total_bytes: 0,
+                crypto_ops: crypto_cnt,
                 elapsed_ms,
                 diagnostics: diags,
                 error_msg: msg,
@@ -1327,10 +1771,11 @@ pub fn execute_export_job_with_limits(
 
 pub fn execute_export_job(
     mut compile_cache: bglyph.compiler.CompileCache,
-    job: view ExportJob,
-) -> ExportResult needs { std.sys.Env, std.sys.Fs } {
+    move job: ExportJob,
+) -> ExportResult needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
     let limits = bglyph.attachments.resolve_attachment_limits()
-    execute_export_job_with_limits(mut compile_cache, job, limits)
+    let j = move job
+    execute_export_job_with_limits(mut compile_cache, mut j, limits)
 }
 
 pub fn apply_export_result(mut s: GuiState, move res: ExportResult) {
@@ -1344,6 +1789,7 @@ pub fn apply_export_result(mut s: GuiState, move res: ExportResult) {
         s.perf_stats.attachment_payload_reads += res.attachment_count
         s.perf_stats.attachment_sha256_computations += res.attachment_count * 3
     }
+    s.perf_stats.attachment_crypto_ops += res.crypto_ops
     s.last_attachment_op_ms = res.elapsed_ms
     if s.export_in_flight_count > 0 {
         s.export_in_flight_count -= 1
@@ -1357,17 +1803,30 @@ pub fn apply_export_result(mut s: GuiState, move res: ExportResult) {
     }
 }
 
-pub fn export_fonts_from_state(mut s: GuiState, out_dir: str) needs { std.sys.Env, std.sys.Fs } {
+pub fn export_fonts_from_state_with_passphrases(
+    mut s: GuiState,
+    out_dir: str,
+    move passphrases: bglyph.attachments.PassphraseMap,
+) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
     let job = ExportJob {
         project_dir: s.project_dir.clone(),
         project: s.project.clone(),
         lang: s.lang,
         out_dir: out_dir.clone(),
+        passphrases: move passphrases,
     }
     let ctx = move s.sync_worker_ctx
-    let res = execute_export_job(mut ctx.compile_cache, job)
+    let res = execute_export_job(mut ctx.compile_cache, move job)
     s.sync_worker_ctx = move ctx
     apply_export_result(mut s, move res)
+}
+
+pub fn export_fonts_from_state(mut s: GuiState, out_dir: str) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    export_fonts_from_state_with_passphrases(
+        mut s,
+        out_dir,
+        bglyph.attachments.PassphraseMap.empty(),
+    )
 }
 
 pub fn execute_disk_check_job(job: view DiskCheckJob) -> DiskCheckResult needs { std.sys.Fs } {
@@ -1596,8 +2055,55 @@ priv fn read_regular_file_checked_gui(
     .Ok(move bytes)
 }
 
+priv fn entries_from_open_verify_report(
+    rep: view bglyph.attachments.AttachmentVerifyReport,
+) -> (Vec<StandaloneGuiEntry>, StandaloneFontStatus) {
+    let entries: Vec<StandaloneGuiEntry> = Vec.with_capacity(rep.items.len())
+    let any_locked = false
+    for it in rep.items {
+        if it.protection == .Passphrase {
+            any_locked = true
+            entries.push(StandaloneGuiEntry {
+                id: it.id.clone(),
+                protection: .Passphrase,
+                locked: true,
+                name: "",
+                length: it.length,
+                sha256: "",
+                verified: false,
+                selected_for_extract: true,
+                source: .ExistingInFont,
+            })
+        } else {
+            entries.push(StandaloneGuiEntry {
+                id: it.id.clone(),
+                protection: .None,
+                locked: false,
+                name: it.name.clone(),
+                length: it.length,
+                sha256: if it.verified { it.actual_sha256.clone() } else { it.expected_sha256.clone() },
+                verified: it.verified,
+                selected_for_extract: true,
+                source: .ExistingInFont,
+            })
+        }
+    }
+    let status: StandaloneFontStatus = if rep.ok {
+        if !rep.has_bgat_table {
+            .CleanNoAttachments
+        } else if any_locked {
+            .HasLockedAttachments
+        } else {
+            .VerifiedOk
+        }
+    } else {
+        classify_standalone_diag_status(rep.diagnostics)
+    }
+    (move entries, status)
+}
+
 pub fn execute_standalone_job(
-    job: view StandaloneJob,
+    move job: StandaloneJob,
     check_cancel: || -> bool,
 ) -> StandaloneJobResult needs {
     std.sys.Env,
@@ -1605,11 +2111,11 @@ pub fn execute_standalone_job(
     bglyph.platform.PlatformSys,
 } {
     let limits = bglyph.attachments.resolve_attachment_limits()
-    execute_standalone_job_with_limits(job, limits, check_cancel)
+    execute_standalone_job_with_limits(move job, limits, check_cancel)
 }
 
 pub fn execute_standalone_job_with_limits(
-    job: view StandaloneJob,
+    move job: StandaloneJob,
     limits: view bglyph.attachments.AttachmentLimits,
     check_cancel: || -> bool,
 ) -> StandaloneJobResult needs {
@@ -1617,9 +2123,10 @@ pub fn execute_standalone_job_with_limits(
     bglyph.platform.PlatformSys,
 } {
     let t0 = std.perf.now_ns()
+    let gen = job.generation
     let lang = job.lang
 
-    match job.kind {
+    match move job.kind {
         .OpenAndVerify { font_path } => {
             let font_bytes = match read_regular_file_checked_gui(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
                 .Ok(b) => b,
@@ -1627,11 +2134,13 @@ pub fn execute_standalone_job_with_limits(
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let msg = "[${d.code}] ${d.message}"
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "open",
-                        font_path: font_path.clone(),
+                        font_path,
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .Corrupt,
@@ -1645,34 +2154,36 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 0,
                         sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
             }
             let f_len = font_bytes.len()
-            let rep = bglyph.attachments.verify_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang)
+            let empty_pm = bglyph.attachments.PassphraseMap.empty()
+            // Open protected entries in Locked state without prompting upfront (`require_decrypt_targeted = false`)
+            let rep = bglyph.attachments.verify_font_attachments_filtered_bytes(
+                font_bytes,
+                font_path.clone(),
+                [],
+                empty_pm,
+                false,
+                limits,
+                lang,
+            )
             let elapsed = (std.perf.now_ns() - t0) / 1_000_000
-            let entries: Vec<StandaloneGuiEntry> = Vec.with_capacity(rep.items.len())
-            for it in rep.items {
-                entries.push(StandaloneGuiEntry {
-                    id: it.id.clone(),
-                    name: it.name.clone(),
-                    length: it.length,
-                    sha256: if it.verified { it.actual_sha256.clone() } else { it.expected_sha256.clone() },
-                    verified: it.verified,
-                    selected_for_extract: true,
-                    source: .ExistingInFont,
-                })
-            }
-            let status: StandaloneFontStatus = if rep.ok {
-                if rep.has_bgat_table { .VerifiedOk } else { .CleanNoAttachments }
-            } else {
-                classify_standalone_diag_status(rep.diagnostics)
+            let (entries, status) = entries_from_open_verify_report(rep)
+            let plain_verified: u64 = 0
+            let locked_cnt: u64 = 0
+            for e in entries {
+                if e.protection == .Passphrase { locked_cnt += 1 } else if e.verified { plain_verified += 1 }
             }
             let banner = if rep.ok {
-                if rep.has_bgat_table {
-                    "Opened '${font_path}' (${rep.format.as_str()}, ${entries.len()} verified attachment(s), ${rep.total_bytes} B, ${elapsed} ms)"
-                } else {
+                if !rep.has_bgat_table {
                     "Opened '${font_path}' (${rep.format.as_str()}, clean font without BGAT attachments, ${elapsed} ms)"
+                } else if locked_cnt > 0 {
+                    "Opened '${font_path}' (${rep.format.as_str()}, BGAT v${rep.bgat_version}: $plain_verified unprotected verified, $locked_cnt passphrase-locked, ${rep.total_bytes} B, ${elapsed} ms)"
+                } else {
+                    "Opened '${font_path}' (${rep.format.as_str()}, BGAT v${rep.bgat_version}: ${entries.len()} verified attachment(s), ${rep.total_bytes} B, ${elapsed} ms)"
                 }
             } else if rep.diagnostics.len() > 0 {
                 "[${rep.diagnostics[0].code}] ${rep.diagnostics[0].message}"
@@ -1680,11 +2191,13 @@ pub fn execute_standalone_job_with_limits(
                 "Font verification failed"
             }
             StandaloneJobResult {
+                generation: gen,
                 ok: rep.ok,
                 op_tag: "open",
-                font_path: font_path.clone(),
+                font_path,
                 format_str: rep.format.as_str(),
                 font_bytes_len: f_len,
+                bgat_version: rep.bgat_version,
                 saved_out_path: "",
                 saved_out_bytes_len: 0,
                 status,
@@ -1697,21 +2210,26 @@ pub fn execute_standalone_job_with_limits(
                 banner_msg: banner,
                 elapsed_ms: elapsed,
                 payload_reads: 1,
-                sha_computations: rep.items.len(),
+                sha_computations: plain_verified,
+                crypto_ops: 0,
             }
         },
-        .VerifyEntries { font_path, entries } => {
+        .VerifyEntries { font_path, filter_ids, entries, passphrases } => {
+            let crypto_cnt = passphrases.entries.len()
             let font_bytes = match read_regular_file_checked_gui(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
                 .Ok(b) => b,
                 .Err(d) => {
+                    passphrases.wipe()
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let msg = "[${d.code}] ${d.message}"
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "verify",
-                        font_path: font_path.clone(),
+                        font_path,
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .Corrupt,
@@ -1725,33 +2243,89 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 0,
                         sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
             }
-            let rep = bglyph.attachments.verify_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang)
+            let rep = if filter_ids.is_empty() && passphrases.is_empty() {
+                bglyph.attachments.verify_font_attachments_bytes(
+                    font_bytes,
+                    font_path.clone(),
+                    limits,
+                    lang,
+                )
+            } else {
+                bglyph.attachments.verify_font_attachments_filtered_bytes(
+                    font_bytes,
+                    font_path.clone(),
+                    filter_ids.clone(),
+                    passphrases,
+                    true,
+                    limits,
+                    lang,
+                )
+            }
+            passphrases.wipe()
+
             let diags = rep.diagnostics
             let by_id: Map<str, bglyph.attachments.AttachmentVerifyItem> = Map.new()
-            for it in rep.items {
-                by_id.insert(it.id.clone(), it.clone())
+            for it in move rep.items {
+                let id_c = it.id.clone()
+                by_id.insert(id_c, move it)
             }
+
+            let filter_all = filter_ids.is_empty()
             let updated_entries: Vec<StandaloneGuiEntry> = Vec.with_capacity(entries.len())
             let all_ok = rep.ok
             let reads: u64 = 1
             let hashes: u64 = by_id.len()
             for e in entries {
+                let targeted = if filter_all {
+                    true
+                } else {
+                    let hit = false
+                    for fid in filter_ids {
+                        if fid == e.id { hit = true; break }
+                    }
+                    hit
+                }
+                if !targeted {
+                    updated_entries.push(e.clone())
+                    continue
+                }
                 match e.source {
                     .ExistingInFont => {
                         if (try by_id.get(e.id.clone())).ok() is .Some(vit) {
                             if !vit.verified { all_ok = false }
-                            updated_entries.push(StandaloneGuiEntry {
-                                id: e.id.clone(),
-                                name: e.name.clone(),
-                                length: vit.length,
-                                sha256: vit.actual_sha256,
-                                verified: vit.verified,
-                                selected_for_extract: e.selected_for_extract,
-                                source: .ExistingInFont,
-                            })
+                            if vit.protection == .Passphrase {
+                                // Keep filename & SHA-256 uncached in GUI state after transient verification;
+                                // verified badge never substitutes for entering passphrase on subsequent operations!
+                                let tmp_n = vit.name
+                                bglyph.crypto_ffi.memzero_str(mut tmp_n)
+                                updated_entries.push(StandaloneGuiEntry {
+                                    id: e.id.clone(),
+                                    protection: .Passphrase,
+                                    locked: true,
+                                    name: "",
+                                    length: vit.length,
+                                    sha256: "",
+                                    verified: vit.verified,
+                                    selected_for_extract: e.selected_for_extract,
+                                    source: .ExistingInFont,
+                                })
+                            } else {
+                                updated_entries.push(StandaloneGuiEntry {
+                                    id: e.id.clone(),
+                                    protection: .None,
+                                    locked: false,
+                                    name: e.name.clone(),
+                                    length: vit.length,
+                                    sha256: vit.actual_sha256,
+                                    verified: vit.verified,
+                                    selected_for_extract: e.selected_for_extract,
+                                    source: .ExistingInFont,
+                                })
+                            }
                         } else {
                             all_ok = false
                             updated_entries.push(e.clone())
@@ -1765,6 +2339,8 @@ pub fn execute_standalone_job_with_limits(
                                 let sha = bglyph.attachments.sha256_hex(b)
                                 updated_entries.push(StandaloneGuiEntry {
                                     id: e.id.clone(),
+                                    protection: e.protection,
+                                    locked: false,
                                     name: e.name.clone(),
                                     length: b.len(),
                                     sha256: sha,
@@ -1778,6 +2354,8 @@ pub fn execute_standalone_job_with_limits(
                                 diags.push(d)
                                 updated_entries.push(StandaloneGuiEntry {
                                     id: e.id.clone(),
+                                    protection: e.protection,
+                                    locked: false,
                                     name: e.name.clone(),
                                     length: e.length,
                                     sha256: e.sha256.clone(),
@@ -1790,25 +2368,40 @@ pub fn execute_standalone_job_with_limits(
                     },
                 }
             }
+            let any_still_unverified_locked = false
+            for ue in updated_entries {
+                if ue.protection == .Passphrase && !ue.verified {
+                    any_still_unverified_locked = true
+                    break
+                }
+            }
             let elapsed = (std.perf.now_ns() - t0) / 1_000_000
             let status: StandaloneFontStatus = if all_ok {
-                if updated_entries.is_empty() && !rep.has_bgat_table { .CleanNoAttachments } else { .VerifiedOk }
+                if updated_entries.is_empty() && !rep.has_bgat_table {
+                    .CleanNoAttachments
+                } else if any_still_unverified_locked {
+                    .HasLockedAttachments
+                } else {
+                    .VerifiedOk
+                }
             } else {
                 classify_standalone_diag_status(diags)
             }
             let banner = if all_ok {
-                "Verified ${updated_entries.len()} attachment(s) (${elapsed} ms)"
+                "Verified targeted attachment(s) (${elapsed} ms)"
             } else if diags.len() > 0 {
                 "[${diags[0].code}] ${diags[0].message}"
             } else {
                 "Verification failed"
             }
             StandaloneJobResult {
+                generation: gen,
                 ok: all_ok,
                 op_tag: "verify",
-                font_path: font_path.clone(),
+                font_path,
                 format_str: rep.format.as_str(),
                 font_bytes_len: font_bytes.len(),
+                bgat_version: rep.bgat_version,
                 saved_out_path: "",
                 saved_out_bytes_len: 0,
                 status,
@@ -1822,29 +2415,34 @@ pub fn execute_standalone_job_with_limits(
                 elapsed_ms: elapsed,
                 payload_reads: reads,
                 sha_computations: hashes,
+                crypto_ops: crypto_cnt,
             }
         },
-        .StageExternalFile { entry_id, entry_name, file_path, is_replace } => {
+        .StageExternalFile { entry_id, entry_name, file_path, is_replace, protect } => {
             match read_regular_file_checked_gui(file_path.clone(), file_path.clone(), entry_id.clone(), limits.max_single_bytes, "single attachment bytes ($entry_id)", lang) {
                 .Ok(bytes) => {
                     let sha = bglyph.attachments.sha256_hex(bytes)
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let ent = StandaloneGuiEntry {
                         id: entry_id.clone(),
-                        name: entry_name.clone(),
+                        protection: if protect { .Passphrase } else { .None },
+                        locked: false,
+                        name: entry_name,
                         length: bytes.len(),
                         sha256: sha,
                         verified: true,
                         selected_for_extract: true,
-                        source: .ExternalFile { path: file_path.clone() },
+                        source: .ExternalFile { path: file_path },
                     }
-                    let verb = if is_replace { "Staged replacement" } else { "Staged attachment" }
+                    let verb = if is_replace { "Staged replacement" } else if protect { "Staged passphrase-protected attachment" } else { "Staged attachment" }
                     StandaloneJobResult {
+                        generation: gen,
                         ok: true,
                         op_tag: "stage",
                         font_path: "",
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .VerifiedOk,
@@ -1858,17 +2456,20 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 1,
                         sha_computations: 1,
+                        crypto_ops: 0,
                     }
                 },
                 .Err(d) => {
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let msg = "[${d.code}] ${d.message}"
                     StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "stage",
                         font_path: "",
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .Corrupt,
@@ -1882,22 +2483,27 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 0,
                         sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
             }
         },
-        .SaveModifiedAs { input_font_path, out_font_path, entries } => {
+        .SaveModifiedAs { input_font_path, out_font_path, entries, new_passphrases } => {
+            let crypto_cnt = new_passphrases.entries.len()
             let font_bytes = match read_regular_file_checked_gui(input_font_path.clone(), input_font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
                 .Ok(b) => b,
                 .Err(d) => {
+                    new_passphrases.wipe()
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let msg = "[${d.code}] ${d.message}"
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "save_as",
-                        font_path: input_font_path.clone(),
+                        font_path: input_font_path,
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .Corrupt,
@@ -1911,20 +2517,24 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 0,
                         sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
             }
             let container = match bglyph.attachments.parse_font_container_untrusted(font_bytes, input_font_path.clone(), limits, lang) {
                 .Ok(c) => c,
                 .Err(d) => {
+                    new_passphrases.wipe()
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let msg = "[${d.code}] ${d.message}"
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "save_as",
-                        font_path: input_font_path.clone(),
+                        font_path: input_font_path,
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: classify_standalone_diag_status([d.clone()]),
@@ -1938,48 +2548,76 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 1,
                         sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
-            }
-            let existing_inputs = match bglyph.attachments.read_verified_attachment_inputs_from_container(container, limits, lang) {
-                .Ok(list) => list,
-                .Err(errs) => {
-                    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
-                    let msg = if errs.len() > 0 { "[${errs[0].code}] ${errs[0].message}" } else { "Corrupt existing BGAT table" }
-                    return StandaloneJobResult {
-                        ok: false,
-                        op_tag: "save_as",
-                        font_path: input_font_path.clone(),
-                        format_str: container.format.as_str(),
-                        font_bytes_len: font_bytes.len(),
-                        saved_out_path: "",
-                        saved_out_bytes_len: 0,
-                        status: classify_standalone_diag_status(errs),
-                        entries: [],
-                        replace_entries: false,
-                        staged_single_entry: .None,
-                        extract_plan: .None,
-                        extract_report: .None,
-                        diagnostics: errs,
-                        banner_msg: msg,
-                        elapsed_ms: elapsed,
-                        payload_reads: 1,
-                        sha_computations: 0,
-                    }
-                },
-            }
-            let existing_map: Map<str, Vec<u8>> = Map.new()
-            let hashes: u64 = existing_inputs.len()
-            for ex in move existing_inputs {
-                existing_map.insert(ex.id, ex.data)
             }
 
-            let next_inputs: Vec<bglyph.attachments.AttachmentInput> = Vec.with_capacity(entries.len())
+            // Read existing BGAT table index without decrypting untouched protected items!
+            let bgat_raw_opt: Option<[u8]> = {
+                let found_b: Option<[u8]> = .None
+                for ti in 0..container.tables.len() {
+                    if container.tables[ti].tag == bglyph.attachments.BGAT_TAG {
+                        if container.tables.get_view(ti) is .Some(tv) {
+                            found_b = .Some(tv.data.view_of())
+                        }
+                        break
+                    }
+                }
+                found_b
+            }
+            let (existing_idx_map, data_start): (Map<str, bglyph.attachments.AttachmentIndexEntry>, u64) =
+                if bgat_raw_opt is .Some(bgat_raw) {
+                    match bglyph.attachments.parse_bgat_index_untrusted(bgat_raw, limits, lang) {
+                        .Ok(pair) => {
+                            let m: Map<str, bglyph.attachments.AttachmentIndexEntry> = Map.with_capacity(pair.0.len())
+                            for ex_e in move pair.0 {
+                                m.insert(ex_e.id.clone(), move ex_e)
+                            }
+                            (move m, pair.1)
+                        },
+                        .Err(d) => {
+                            new_passphrases.wipe()
+                            let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                            return StandaloneJobResult {
+                                generation: gen,
+                                ok: false,
+                                op_tag: "save_as",
+                                font_path: input_font_path,
+                                format_str: container.format.as_str(),
+                                font_bytes_len: font_bytes.len(),
+                                bgat_version: 0,
+                                saved_out_path: "",
+                                saved_out_bytes_len: 0,
+                                status: classify_standalone_diag_status([d.clone()]),
+                                entries: [],
+                                replace_entries: false,
+                                staged_single_entry: .None,
+                                extract_plan: .None,
+                                extract_report: .None,
+                                diagnostics: [d.clone()],
+                                banner_msg: "[${d.code}] ${d.message}",
+                                elapsed_ms: elapsed,
+                                payload_reads: 1,
+                                sha_computations: 0,
+                                crypto_ops: 0,
+                            }
+                        },
+                    }
+                } else {
+                    (Map.new(), 0u64)
+                }
+
+            let build_items: Vec<bglyph.attachments.ContainerBuildItem> = Vec.with_capacity(entries.len())
             let reads: u64 = 1
+            let hashes: u64 = 0
+
             for e in entries {
                 match e.source {
                     .ExistingInFont => {
-                        let .Some(payload) = (try existing_map.get(e.id.clone())).ok() else {
+                        let .Some(old_e) = (try existing_idx_map.get(e.id.clone())).ok() else {
+                            new_passphrases.wipe()
+                            bglyph.attachments.wipe_container_build_items(mut build_items)
                             let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                             let d = bglyph.model.Diagnostic {
                                 severity: .Error,
@@ -1990,11 +2628,13 @@ pub fn execute_standalone_job_with_limits(
                                 suggestion: "",
                             }
                             return StandaloneJobResult {
+                                generation: gen,
                                 ok: false,
                                 op_tag: "save_as",
-                                font_path: input_font_path.clone(),
+                                font_path: input_font_path,
                                 format_str: container.format.as_str(),
                                 font_bytes_len: font_bytes.len(),
+                                bgat_version: 0,
                                 saved_out_path: "",
                                 saved_out_bytes_len: 0,
                                 status: .Corrupt,
@@ -2008,25 +2648,85 @@ pub fn execute_standalone_job_with_limits(
                                 elapsed_ms: elapsed,
                                 payload_reads: reads,
                                 sha_computations: hashes,
+                                crypto_ops: 0,
                             }
                         }
-                        next_inputs.push(bglyph.attachments.AttachmentInput {
-                            id: e.id.clone(),
-                            name: e.name.clone(),
-                            data: payload,
-                        })
+                        let .Some(bgat_raw) = bgat_raw_opt else { continue }
+                        let slice = bgat_raw[(data_start + old_e.offset)..(data_start + old_e.offset + old_e.length)]
+                        match old_e.protection {
+                            .None => {
+                                hashes += 1
+                                let actual_sha = bglyph.attachments.sha256_hex(slice)
+                                if actual_sha != old_e.sha256 {
+                                    new_passphrases.wipe()
+                                    bglyph.attachments.wipe_container_build_items(mut build_items)
+                                    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                                    let d = bglyph.model.Diagnostic {
+                                        severity: .Error,
+                                        code: "ATTACHMENT_DIGEST_MISMATCH",
+                                        rule_id: old_e.id.clone(),
+                                        field: "BGAT.entries",
+                                        message: bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [old_e.id, old_e.sha256, actual_sha]),
+                                        suggestion: "",
+                                    }
+                                    return StandaloneJobResult {
+                                        generation: gen,
+                                        ok: false,
+                                        op_tag: "save_as",
+                                        font_path: input_font_path,
+                                        format_str: container.format.as_str(),
+                                        font_bytes_len: font_bytes.len(),
+                                        bgat_version: 0,
+                                        saved_out_path: "",
+                                        saved_out_bytes_len: 0,
+                                        status: .Corrupt,
+                                        entries: [],
+                                        replace_entries: false,
+                                        staged_single_entry: .None,
+                                        extract_plan: .None,
+                                        extract_report: .None,
+                                        diagnostics: [d.clone()],
+                                        banner_msg: "[${d.code}] ${d.message}",
+                                        elapsed_ms: elapsed,
+                                        payload_reads: reads,
+                                        sha_computations: hashes,
+                                        crypto_ops: 0,
+                                    }
+                                }
+                                build_items.push(.Plain {
+                                    id: e.id.clone(),
+                                    name: e.name.clone(),
+                                    data: slice.to_vec(),
+                                })
+                            },
+                            .Passphrase => {
+                                // Preserve untouched protected attachment ciphertext verbatim without asking for its passphrase!
+                                if old_e.kdf is .Some(kp) && old_e.aead is .Some(ap) {
+                                    build_items.push(.PreserveEncrypted {
+                                        id: old_e.id,
+                                        kdf: kp,
+                                        aead: ap,
+                                        ciphertext: slice.to_vec(),
+                                    })
+                                }
+                            },
+                        }
                     },
                     .ExternalFile { path } => {
                         let payload = match read_regular_file_checked_gui(path.clone(), path.clone(), e.id.clone(), limits.max_single_bytes, "single attachment bytes (${e.id})", lang) {
                             .Ok(b) => b,
                             .Err(d) => {
+                                new_passphrases.wipe()
+                                bglyph.attachments.wipe_container_build_items(mut build_items)
                                 let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                                 return StandaloneJobResult {
+                                    generation: gen,
                                     ok: false,
                                     op_tag: "save_as",
-                                    font_path: input_font_path.clone(),
+                                    font_path: input_font_path,
                                     format_str: container.format.as_str(),
                                     font_bytes_len: font_bytes.len(),
+                                    bgat_version: 0,
                                     saved_out_path: "",
                                     saved_out_bytes_len: 0,
                                     status: .Corrupt,
@@ -2040,36 +2740,90 @@ pub fn execute_standalone_job_with_limits(
                                     elapsed_ms: elapsed,
                                     payload_reads: reads,
                                     sha_computations: hashes,
+                                    crypto_ops: 0,
                                 }
                             },
                         }
                         reads += 1
-                        next_inputs.push(bglyph.attachments.AttachmentInput {
-                            id: e.id.clone(),
-                            name: e.name.clone(),
-                            data: move payload,
-                        })
+                        match e.protection {
+                            .None => {
+                                build_items.push(.Plain {
+                                    id: e.id.clone(),
+                                    name: e.name.clone(),
+                                    data: move payload,
+                                })
+                            },
+                            .Passphrase => {
+                                let .Some(np) = new_passphrases.get_new_view(e.id.clone()) else {
+                                    let p_tmp = move payload
+                                    bglyph.crypto_ffi.memzero_vec(mut p_tmp)
+                                    new_passphrases.wipe()
+                                    bglyph.attachments.wipe_container_build_items(mut build_items)
+                                    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                                    let d = bglyph.model.Diagnostic {
+                                        severity: .Error,
+                                        code: "PASSPHRASE_REQUIRED",
+                                        rule_id: e.id.clone(),
+                                        field: "passphrase",
+                                        message: bglyph.i18n.fmt(lang, "diag.pass_required", [e.id.clone(), "new"]),
+                                        suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                                    }
+                                    return StandaloneJobResult {
+                                        generation: gen,
+                                        ok: false,
+                                        op_tag: "save_as",
+                                        font_path: input_font_path,
+                                        format_str: container.format.as_str(),
+                                        font_bytes_len: font_bytes.len(),
+                                        bgat_version: 0,
+                                        saved_out_path: "",
+                                        saved_out_bytes_len: 0,
+                                        status: .HasLockedAttachments,
+                                        entries: [],
+                                        replace_entries: false,
+                                        staged_single_entry: .None,
+                                        extract_plan: .None,
+                                        extract_report: .None,
+                                        diagnostics: [d.clone()],
+                                        banner_msg: "[${d.code}] ${d.message}",
+                                        elapsed_ms: elapsed,
+                                        payload_reads: reads,
+                                        sha_computations: hashes,
+                                        crypto_ops: 0,
+                                    }
+                                }
+                                build_items.push(.EncryptNew {
+                                    id: e.id.clone(),
+                                    name: e.name.clone(),
+                                    data: move payload,
+                                    passphrase: np.clone_secret(),
+                                })
+                            },
+                        }
                     },
                 }
             }
+            new_passphrases.wipe()
 
-            let (out_bytes, mut_diags) = match bglyph.attachments.rebuild_container_with_attachments(
+            let (out_bytes, expected_checks, mut_diags) = match bglyph.attachments.rebuild_container_with_build_items(
                 container,
-                next_inputs,
+                move build_items,
                 container.format,
                 limits,
                 lang,
             ) {
-                .Ok(pair) => pair,
+                .Ok(triple) => triple,
                 .Err(errs) => {
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     let msg = if errs.len() > 0 { "[${errs[0].code}] ${errs[0].message}" } else { "Rebuild failed" }
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "save_as",
-                        font_path: input_font_path.clone(),
+                        font_path: input_font_path,
                         format_str: container.format.as_str(),
                         font_bytes_len: font_bytes.len(),
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .VerifiedOk,
@@ -2083,6 +2837,7 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: reads,
                         sha_computations: hashes,
+                        crypto_ops: crypto_cnt,
                     }
                 },
             }
@@ -2094,13 +2849,16 @@ pub fn execute_standalone_job_with_limits(
                 "--out",
                 lang,
             ) is .Err(d) {
+                bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
                 let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                 return StandaloneJobResult {
+                    generation: gen,
                     ok: false,
                     op_tag: "save_as",
-                    font_path: input_font_path.clone(),
+                    font_path: input_font_path,
                     format_str: container.format.as_str(),
                     font_bytes_len: font_bytes.len(),
+                    bgat_version: 0,
                     saved_out_path: "",
                     saved_out_bytes_len: 0,
                     status: .VerifiedOk,
@@ -2114,19 +2872,30 @@ pub fn execute_standalone_job_with_limits(
                     elapsed_ms: elapsed,
                     payload_reads: reads,
                     sha_computations: hashes,
+                    crypto_ops: crypto_cnt,
                 }
             }
 
-            if bglyph.attachments.verify_written_font_attachments_on_disk(out_font_path.clone(), next_inputs, limits, lang) is .Err(vdiags) {
+            let disk_ver = bglyph.attachments.verify_written_font_attachments_v2_on_disk(
+                out_font_path.clone(),
+                expected_checks,
+                limits,
+                lang,
+            )
+            let total_att_cnt = expected_checks.len()
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
+            if disk_ver is .Err(vdiags) {
                 let _ = try std.sys.Fs.remove(out_font_path.clone())
                 let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                 let msg = if vdiags.len() > 0 { "[${vdiags[0].code}] ${vdiags[0].message}" } else { "Post-write reload check failed" }
                 return StandaloneJobResult {
+                    generation: gen,
                     ok: false,
                     op_tag: "save_as",
-                    font_path: input_font_path.clone(),
+                    font_path: input_font_path,
                     format_str: container.format.as_str(),
                     font_bytes_len: font_bytes.len(),
+                    bgat_version: 0,
                     saved_out_path: "",
                     saved_out_bytes_len: 0,
                     status: .Corrupt,
@@ -2139,35 +2908,31 @@ pub fn execute_standalone_job_with_limits(
                     banner_msg: msg,
                     elapsed_ms: elapsed,
                     payload_reads: reads + 1,
-                    sha_computations: hashes + next_inputs.len(),
+                    sha_computations: hashes + total_att_cnt,
+                    crypto_ops: crypto_cnt * 2,
                 }
             }
 
-            next_inputs.sort_by { a, b => a.id.cmp(b.id) }
-            let clean_entries: Vec<StandaloneGuiEntry> = Vec.with_capacity(next_inputs.len())
-            for item in next_inputs {
-                clean_entries.push(StandaloneGuiEntry {
-                    id: item.id.clone(),
-                    name: item.name.clone(),
-                    length: item.data.len(),
-                    sha256: bglyph.attachments.sha256_hex(item.data),
-                    verified: true,
-                    selected_for_extract: true,
-                    source: .ExistingInFont,
-                })
-            }
+            let empty_pm = bglyph.attachments.PassphraseMap.empty()
+            let open_rep = bglyph.attachments.verify_font_attachments_filtered_bytes(
+                out_bytes,
+                out_font_path.clone(),
+                [],
+                empty_pm,
+                false,
+                limits,
+                lang,
+            )
+            let (clean_entries, new_status) = entries_from_open_verify_report(open_rep)
             let elapsed = (std.perf.now_ns() - t0) / 1_000_000
-            let new_status: StandaloneFontStatus = if clean_entries.is_empty() {
-                .CleanNoAttachments
-            } else {
-                .VerifiedOk
-            }
             StandaloneJobResult {
+                generation: gen,
                 ok: true,
                 op_tag: "save_as",
                 font_path: out_font_path.clone(),
                 format_str: container.format.as_str(),
                 font_bytes_len: out_bytes.len(),
+                bgat_version: open_rep.bgat_version,
                 saved_out_path: out_font_path.clone(),
                 saved_out_bytes_len: out_bytes.len(),
                 status: new_status,
@@ -2177,23 +2942,27 @@ pub fn execute_standalone_job_with_limits(
                 extract_plan: .None,
                 extract_report: .None,
                 diagnostics: mut_diags,
-                banner_msg: "Saved & verified '${out_font_path}' (${out_bytes.len()} B, ${next_inputs.len()} attachment(s), ${elapsed} ms)",
+                banner_msg: "Saved & verified '${out_font_path}' (${out_bytes.len()} B, BGAT v${open_rep.bgat_version}, $total_att_cnt attachment(s), ${elapsed} ms)",
                 elapsed_ms: elapsed,
                 payload_reads: reads + 1,
-                sha_computations: hashes + next_inputs.len() * 2,
+                sha_computations: hashes + total_att_cnt * 2,
+                crypto_ops: crypto_cnt * 2,
             }
         },
-        .PlanExtract { font_path, out_dir, select_all, requested_ids } => {
-            let font_bytes = match read_regular_file_checked_gui(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
+        .MutateSingleAs { input_font_path, out_font_path, op } => {
+            let font_bytes = match read_regular_file_checked_gui(input_font_path.clone(), input_font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
                 .Ok(b) => b,
                 .Err(d) => {
+                    (move op).wipe()
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
-                        op_tag: "plan_extract",
-                        font_path: font_path.clone(),
+                        op_tag: "save_as",
+                        font_path: input_font_path,
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .Corrupt,
@@ -2207,6 +2976,180 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 0,
                         sha_computations: 0,
+                        crypto_ops: 0,
+                    }
+                },
+            }
+            let (out_fmt, out_bytes, expected_checks, mut_diags) = match bglyph.attachments.mutate_font_attachments_v2_bytes(
+                font_bytes,
+                input_font_path.clone(),
+                move op,
+                limits,
+                lang,
+            ) {
+                .Ok(quad) => quad,
+                .Err(errs) => {
+                    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                    let msg = if errs.len() > 0 { "[${errs[0].code}] ${errs[0].message}" } else { "Operation failed" }
+                    return StandaloneJobResult {
+                        generation: gen,
+                        ok: false,
+                        op_tag: "mutate_err",
+                        font_path: input_font_path,
+                        format_str: "",
+                        font_bytes_len: font_bytes.len(),
+                        bgat_version: 0,
+                        saved_out_path: "",
+                        saved_out_bytes_len: 0,
+                        status: .HasLockedAttachments,
+                        entries: [],
+                        replace_entries: false,
+                        staged_single_entry: .None,
+                        extract_plan: .None,
+                        extract_report: .None,
+                        diagnostics: errs,
+                        banner_msg: msg,
+                        elapsed_ms: elapsed,
+                        payload_reads: 1,
+                        sha_computations: 0,
+                        crypto_ops: 1,
+                    }
+                },
+            }
+            if bglyph.attachments.write_new_file_no_overwrite(
+                out_font_path.clone(),
+                .Some(input_font_path.clone()),
+                out_bytes,
+                "--out",
+                lang,
+            ) is .Err(d) {
+                bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
+                let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                return StandaloneJobResult {
+                    generation: gen,
+                    ok: false,
+                    op_tag: "mutate_err",
+                    font_path: input_font_path,
+                    format_str: out_fmt.as_str(),
+                    font_bytes_len: font_bytes.len(),
+                    bgat_version: 0,
+                    saved_out_path: "",
+                    saved_out_bytes_len: 0,
+                    status: .HasLockedAttachments,
+                    entries: [],
+                    replace_entries: false,
+                    staged_single_entry: .None,
+                    extract_plan: .None,
+                    extract_report: .None,
+                    diagnostics: [d.clone()],
+                    banner_msg: "[${d.code}] ${d.message}",
+                    elapsed_ms: elapsed,
+                    payload_reads: 1,
+                    sha_computations: 0,
+                    crypto_ops: 1,
+                }
+            }
+
+            let disk_ver = bglyph.attachments.verify_written_font_attachments_v2_on_disk(
+                out_font_path.clone(),
+                expected_checks,
+                limits,
+                lang,
+            )
+            let total_att_cnt = expected_checks.len()
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
+            if disk_ver is .Err(vdiags) {
+                let _ = try std.sys.Fs.remove(out_font_path.clone())
+                let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                let msg = if vdiags.len() > 0 { "[${vdiags[0].code}] ${vdiags[0].message}" } else { "Post-write reload check failed" }
+                return StandaloneJobResult {
+                    generation: gen,
+                    ok: false,
+                    op_tag: "mutate_err",
+                    font_path: input_font_path,
+                    format_str: out_fmt.as_str(),
+                    font_bytes_len: font_bytes.len(),
+                    bgat_version: 0,
+                    saved_out_path: "",
+                    saved_out_bytes_len: 0,
+                    status: .Corrupt,
+                    entries: [],
+                    replace_entries: false,
+                    staged_single_entry: .None,
+                    extract_plan: .None,
+                    extract_report: .None,
+                    diagnostics: vdiags,
+                    banner_msg: msg,
+                    elapsed_ms: elapsed,
+                    payload_reads: 2,
+                    sha_computations: total_att_cnt,
+                    crypto_ops: 2,
+                }
+            }
+
+            let empty_pm = bglyph.attachments.PassphraseMap.empty()
+            let open_rep = bglyph.attachments.verify_font_attachments_filtered_bytes(
+                out_bytes,
+                out_font_path.clone(),
+                [],
+                empty_pm,
+                false,
+                limits,
+                lang,
+            )
+            let (clean_entries, new_status) = entries_from_open_verify_report(open_rep)
+            let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+            StandaloneJobResult {
+                generation: gen,
+                ok: true,
+                op_tag: "save_as",
+                font_path: out_font_path.clone(),
+                format_str: out_fmt.as_str(),
+                font_bytes_len: out_bytes.len(),
+                bgat_version: open_rep.bgat_version,
+                saved_out_path: out_font_path.clone(),
+                saved_out_bytes_len: out_bytes.len(),
+                status: new_status,
+                entries: move clean_entries,
+                replace_entries: true,
+                staged_single_entry: .None,
+                extract_plan: .None,
+                extract_report: .None,
+                diagnostics: mut_diags,
+                banner_msg: "Saved & verified '${out_font_path}' (${out_bytes.len()} B, BGAT v${open_rep.bgat_version}, $total_att_cnt attachment(s), ${elapsed} ms)",
+                elapsed_ms: elapsed,
+                payload_reads: 2,
+                sha_computations: total_att_cnt,
+                crypto_ops: 2,
+            }
+        },
+        .PlanExtract { font_path, out_dir, select_all, requested_ids } => {
+            let font_bytes = match read_regular_file_checked_gui(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
+                .Ok(b) => b,
+                .Err(d) => {
+                    let elapsed = (std.perf.now_ns() - t0) / 1_000_000
+                    return StandaloneJobResult {
+                        generation: gen,
+                        ok: false,
+                        op_tag: "plan_extract",
+                        font_path,
+                        format_str: "",
+                        font_bytes_len: 0,
+                        bgat_version: 0,
+                        saved_out_path: "",
+                        saved_out_bytes_len: 0,
+                        status: .Corrupt,
+                        entries: [],
+                        replace_entries: false,
+                        staged_single_entry: .None,
+                        extract_plan: .None,
+                        extract_report: .None,
+                        diagnostics: [d.clone()],
+                        banner_msg: "[${d.code}] ${d.message}",
+                        elapsed_ms: elapsed,
+                        payload_reads: 0,
+                        sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
             }
@@ -2223,19 +3166,29 @@ pub fn execute_standalone_job_with_limits(
             let plan_ok = plan.ok
             let plan_diags = plan.diagnostics.clone()
             let item_cnt = plan.items.len()
+            let locked_cnt: u64 = 0
+            for pi in plan.items {
+                if pi.locked { locked_cnt += 1 }
+            }
             let banner = if plan_ok {
-                "Ready to extract $item_cnt item(s) (${plan.total_bytes} B) into '${out_dir}' — review below and click Confirm"
+                if locked_cnt > 0 {
+                    "Ready to extract $item_cnt item(s) ($locked_cnt passphrase-protected) into '${out_dir}' — click Confirm to enter passphrase(s)"
+                } else {
+                    "Ready to extract $item_cnt unprotected item(s) (${plan.total_bytes} B) into '${out_dir}' — review below and click Confirm"
+                }
             } else if plan_diags.len() > 0 {
                 "[${plan_diags[0].code}] ${plan_diags[0].message}"
             } else {
                 "Extraction pre-check failed"
             }
             StandaloneJobResult {
+                generation: gen,
                 ok: plan_ok,
                 op_tag: "plan_extract",
-                font_path: font_path.clone(),
+                font_path,
                 format_str: "",
                 font_bytes_len: font_bytes.len(),
+                bgat_version: 0,
                 saved_out_path: "",
                 saved_out_bytes_len: 0,
                 status: .VerifiedOk,
@@ -2248,20 +3201,25 @@ pub fn execute_standalone_job_with_limits(
                 banner_msg: banner,
                 elapsed_ms: elapsed,
                 payload_reads: 1,
-                sha_computations: item_cnt,
+                sha_computations: item_cnt - locked_cnt,
+                crypto_ops: 0,
             }
         },
-        .ExecuteExtract { font_path, out_dir, select_all, requested_ids } => {
+        .ExecuteExtract { font_path, out_dir, select_all, requested_ids, passphrases } => {
+            let crypto_cnt = passphrases.entries.len()
             let font_bytes = match read_regular_file_checked_gui(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
                 .Ok(b) => b,
                 .Err(d) => {
+                    passphrases.wipe()
                     let elapsed = (std.perf.now_ns() - t0) / 1_000_000
                     return StandaloneJobResult {
+                        generation: gen,
                         ok: false,
                         op_tag: "extract",
-                        font_path: font_path.clone(),
+                        font_path,
                         format_str: "",
                         font_bytes_len: 0,
+                        bgat_version: 0,
                         saved_out_path: "",
                         saved_out_bytes_len: 0,
                         status: .Corrupt,
@@ -2275,19 +3233,36 @@ pub fn execute_standalone_job_with_limits(
                         elapsed_ms: elapsed,
                         payload_reads: 0,
                         sha_computations: 0,
+                        crypto_ops: 0,
                     }
                 },
             }
-            let rep = bglyph.attachments.extract_font_attachments_with_cancel_fn(
-                font_bytes,
-                font_path.clone(),
-                out_dir.clone(),
-                select_all,
-                requested_ids,
-                limits,
-                lang,
-                check_cancel,
-            )
+            let rep = if passphrases.is_empty() {
+                bglyph.attachments.extract_font_attachments_with_cancel_fn(
+                    font_bytes,
+                    font_path.clone(),
+                    out_dir.clone(),
+                    select_all,
+                    requested_ids,
+                    limits,
+                    lang,
+                    check_cancel,
+                )
+            } else {
+                bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+                    font_bytes,
+                    font_path.clone(),
+                    out_dir.clone(),
+                    select_all,
+                    requested_ids,
+                    passphrases,
+                    limits,
+                    lang,
+                    check_cancel,
+                )
+            }
+            passphrases.wipe()
+
             let elapsed = (std.perf.now_ns() - t0) / 1_000_000
             let rep_ok = rep.ok
             let rep_diags = rep.diagnostics.clone()
@@ -2302,11 +3277,13 @@ pub fn execute_standalone_job_with_limits(
                 "Extraction failed"
             }
             StandaloneJobResult {
+                generation: gen,
                 ok: rep_ok,
                 op_tag: "extract",
-                font_path: font_path.clone(),
+                font_path,
                 format_str: "",
                 font_bytes_len: font_bytes.len(),
+                bgat_version: 0,
                 saved_out_path: "",
                 saved_out_bytes_len: 0,
                 status: .VerifiedOk,
@@ -2320,6 +3297,7 @@ pub fn execute_standalone_job_with_limits(
                 elapsed_ms: elapsed,
                 payload_reads: 1 + ext_cnt,
                 sha_computations: ext_cnt * 2,
+                crypto_ops: crypto_cnt,
             }
         },
     }
@@ -2328,7 +3306,26 @@ pub fn execute_standalone_job_with_limits(
 pub fn apply_standalone_job_result(mut s: GuiState, move res: StandaloneJobResult) {
     s.perf_stats.attachment_payload_reads += res.payload_reads
     s.perf_stats.attachment_sha256_computations += res.sha_computations
+    s.perf_stats.attachment_crypto_ops += res.crypto_ops
     s.last_attachment_op_ms = res.elapsed_ms
+
+    // Drop stale standalone results if the user switched fonts, changed selection/destination, or cancelled!
+    if res.generation != s.standalone_generation {
+        s.perf_stats.stale_results_dropped += 1
+        return
+    }
+    if res.extract_report is .Some(er) {
+        if er.cancelled {
+            s.standalone_busy = false
+            s.standalone_busy_label = ""
+            s.standalone_extract_plan = .None
+            s.standalone_diagnostics = res.diagnostics
+            s.status_banner = res.banner_msg
+            s.status_is_error = true
+            return
+        }
+    }
+
     s.standalone_busy = false
     s.standalone_busy_label = ""
     s.standalone_diagnostics = res.diagnostics
@@ -2340,6 +3337,7 @@ pub fn apply_standalone_job_result(mut s: GuiState, move res: StandaloneJobResul
         s.standalone_font_path_input = res.font_path
         s.standalone_format_str = res.format_str
         s.standalone_font_bytes_len = res.font_bytes_len
+        s.standalone_bgat_version = res.bgat_version
         s.standalone_status = res.status
         s.standalone_entries = res.entries
         s.standalone_selected_idx = 0
@@ -2351,6 +3349,9 @@ pub fn apply_standalone_job_result(mut s: GuiState, move res: StandaloneJobResul
         }
         if res.font_bytes_len > 0 {
             s.standalone_font_bytes_len = res.font_bytes_len
+        }
+        if res.bgat_version > 0 {
+            s.standalone_bgat_version = res.bgat_version
         }
         s.standalone_status = res.status
         if res.replace_entries {
@@ -2389,6 +3390,7 @@ pub fn apply_standalone_job_result(mut s: GuiState, move res: StandaloneJobResul
             s.standalone_font_path_input = res.font_path
             s.standalone_format_str = res.format_str
             s.standalone_font_bytes_len = res.font_bytes_len
+            s.standalone_bgat_version = res.bgat_version
             s.standalone_status = res.status
             s.standalone_entries = res.entries
             if s.standalone_selected_idx >= s.standalone_entries.len() {
@@ -2400,6 +3402,7 @@ pub fn apply_standalone_job_result(mut s: GuiState, move res: StandaloneJobResul
         }
     } else if res.op_tag == "plan_extract" {
         s.standalone_extract_plan = res.extract_plan
+        s.standalone_plan_generation = res.generation
     } else if res.op_tag == "extract" {
         if res.ok {
             s.standalone_extract_plan = .None
@@ -2421,7 +3424,7 @@ priv fn dispatch_standalone_job(
         s.standalone_busy_label = busy_lbl.clone()
         s.pending_standalone_jobs.push(move job)
     } else {
-        let res = execute_standalone_job(job, { => false })
+        let res = execute_standalone_job(move job, { => false })
         apply_standalone_job_result(mut s, move res)
     }
 }
@@ -2440,22 +3443,28 @@ pub fn open_standalone_font_in_state(
         s.status_is_error = true
         return
     }
+    // Switching files immediately invalidates in-flight standalone plans/results and wipes any open modal secrets!
+    wipe_standalone_pass_modal(mut s)
+    s.standalone_generation += 1
+    s.standalone_extract_plan = .None
     s.standalone_font_path_input = trimmed.clone()
     let parent = bglyph.model.project_dir_of(trimmed.clone())
     if s.standalone_extract_dir_input.is_empty() {
         s.standalone_extract_dir_input = bglyph.model.host_join(parent, "extracted_attachments")
     }
+    let gen = s.standalone_generation
     dispatch_standalone_job(
         mut s,
         StandaloneJob {
+            generation: gen,
             lang: s.lang,
             kind: .OpenAndVerify { font_path: trimmed },
         },
-        "Verifying font container & BGAT attachments...",
+        "Inspecting font container & BGAT attachments...",
     )
 }
 
-pub fn apply_disk_check_result(mut s: GuiState, move res: DiskCheckResult) needs { std.sys.Fs } {
+pub fn apply_disk_check_result(mut s: GuiState, move res: DiskCheckResult) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     if res.project_epoch != s.project_epoch {
         return
     }
@@ -2564,6 +3573,63 @@ priv fn sanitize_id_seed(raw: str) -> str {
     }
     let trimmed = out.trim()
     if trimmed.is_empty() { "file" } else { trimmed }
+}
+
+priv fn format_neutral_item_id(n: u64) -> str {
+    if n < 10 {
+        "item-0$n"
+    } else {
+        "item-$n"
+    }
+}
+
+pub fn is_neutral_item_id(id: str) -> bool {
+    if !id.starts_with("item-") || id.len() < 7 {
+        return false
+    }
+    for i in 5..id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn next_neutral_proj_attachment_id(atts: [bglyph.model.ProjectAttachment]) -> str {
+    let n: u64 = 1
+    loop {
+        let cand = format_neutral_item_id(n)
+        let taken = false
+        for a in atts {
+            if a.id == cand {
+                taken = true
+                break
+            }
+        }
+        if !taken {
+            return cand
+        }
+        n += 1
+    }
+}
+
+pub fn next_neutral_standalone_id(entries: [StandaloneGuiEntry]) -> str {
+    let n: u64 = 1
+    loop {
+        let cand = format_neutral_item_id(n)
+        let taken = false
+        for e in entries {
+            if e.id == cand {
+                taken = true
+                break
+            }
+        }
+        if !taken {
+            return cand
+        }
+        n += 1
+    }
 }
 
 priv fn next_unique_proj_attachment_id(atts: [bglyph.model.ProjectAttachment], seed: str) -> str {
@@ -2731,20 +3797,35 @@ pub fn import_project_attachment_from_path_in_state(
         .Ok(pair) => {
             let rel_path = pair.0
             let raw_fname = pair.1
-            let new_id = next_unique_proj_attachment_id(s.project.attachments, raw_fname.clone())
+            let prot_mode: bglyph.attachments.AttachmentProtectionMode = if s.proj_att_add_protect_default {
+                .Passphrase
+            } else {
+                .None
+            }
+            // When adding a protected attachment, suggest/assign a neutral ID (`item-01`, `item-02`, ...)
+            // instead of leaking the original filename into the public BGAT index ID!
+            let new_id = if prot_mode == .Passphrase {
+                next_neutral_proj_attachment_id(s.project.attachments)
+            } else {
+                next_unique_proj_attachment_id(s.project.attachments, raw_fname.clone())
+            }
             let stored_name = next_unique_proj_stored_name(s.project.attachments, raw_fname, s.lang)
             push_undo_snapshot(mut s)
+            if prot_mode == .Passphrase && s.project.schema_version < 2 {
+                s.project.schema_version = 2
+            }
             s.project.attachments.push(bglyph.model.ProjectAttachment {
                 id: new_id.clone(),
                 path: rel_path.clone(),
                 name: stored_name.clone(),
                 rule_ids: [],
+                protection: prot_mode,
                 extra_json: [],
             })
             s.selected_proj_att_idx = s.project.attachments.len() - 1
             s.proj_att_add_path_input = ""
             mark_project_attachments_edited_fast(mut s)
-            s.status_banner = "Added project attachment '$new_id' ('$stored_name' <- $rel_path)"
+            s.status_banner = "Added project attachment '$new_id' ('$stored_name' <- $rel_path, protection=${prot_mode.as_str()})"
             s.status_is_error = false
         },
         .Err(msg) => {
@@ -2832,6 +3913,62 @@ pub fn save_project_as_in_state(mut s: GuiState, dest_path: str) needs { std.sys
     }
 }
 
+priv fn default_standalone_out_font_path(s: view GuiState, suffix: str) -> str needs { std.sys.Fs } {
+    if !s.standalone_save_out_input.trim().is_empty() {
+        return s.standalone_save_out_input.trim()
+    }
+    if s.standalone_font_path.is_empty() {
+        return ""
+    }
+    let parent = bglyph.model.project_dir_of(s.standalone_font_path.clone())
+    let base_name = bglyph.attachments.default_stored_name_from_path(s.standalone_font_path.clone())
+    let (stem, raw_ext) = split_stem_and_ext(base_name)
+    let ext = if !raw_ext.is_empty() {
+        raw_ext
+    } else if s.standalone_format_str == "woff2" {
+        ".woff2"
+    } else {
+        ".ttf"
+    }
+    let cand0 = bglyph.model.host_join(parent, "${stem}_$suffix$ext")
+    if !((try std.sys.Fs.exists(cand0)).ok() ?? false) {
+        return cand0
+    }
+    let n: u64 = 2
+    loop {
+        let cand = bglyph.model.host_join(parent, "${stem}_${suffix}_$n$ext")
+        if !((try std.sys.Fs.exists(cand)).ok() ?? false) {
+            return cand
+        }
+        n += 1
+    }
+}
+
+priv fn enqueue_export_with_passphrases_in_state(
+    mut s: GuiState,
+    target_out: str,
+    move passphrases: bglyph.attachments.PassphraseMap,
+) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    if s.async_worker_active {
+        s.pending_export_jobs.push(ExportJob {
+            project_dir: s.project_dir.clone(),
+            project: s.project.clone(),
+            lang: s.lang,
+            out_dir: target_out.clone(),
+            passphrases: move passphrases,
+        })
+        s.export_in_flight_count += 1
+        s.status_banner = bglyph.i18n.tr(s.lang, "gui.export.running")
+        s.status_is_error = false
+    } else if passphrases.is_empty() {
+        let empty_p = move passphrases
+        empty_p.wipe()
+        export_fonts_from_state(mut s, target_out)
+    } else {
+        export_fonts_from_state_with_passphrases(mut s, target_out, move passphrases)
+    }
+}
+
 pub fn gui_update(
     mut s: GuiState,
     move msg: Msg,
@@ -2843,7 +3980,10 @@ pub fn gui_update(
 } {
     match move msg {
         .NoOp => {},
-        .Quit => cmds.quit(),
+        .Quit => {
+            wipe_all_gui_secrets(mut s)
+            cmds.quit()
+        },
         .ViewportChanged { w, h } => {
             let was_vis = is_preview_visible(s)
             s.viewport_w = w
@@ -3062,19 +4202,126 @@ pub fn gui_update(
                 return
             }
             s.proj_att_export_dir_input = target_out.clone()
-            if s.async_worker_active {
-                s.pending_export_jobs.push(ExportJob {
-                    project_dir: s.project_dir.clone(),
-                    project: s.project.clone(),
-                    lang: s.lang,
+            wipe_export_pass_modal(mut s)
+            if bglyph.model.project_has_protected_attachments(s.project) {
+                let rows: Vec<ExportPassModalRow> = []
+                for att in s.project.attachments {
+                    if att.protection == .Passphrase {
+                        rows.push(ExportPassModalRow.new(att.id.clone(), att.name.clone()))
+                    }
+                }
+                s.export_pass_modal = .Some(ExportPassphraseModalState {
                     out_dir: target_out,
+                    rows: move rows,
+                    error_msg: "",
                 })
-                s.export_in_flight_count += 1
-                s.status_banner = bglyph.i18n.tr(s.lang, "gui.export.running")
-                s.status_is_error = false
             } else {
-                export_fonts_from_state(mut s, target_out)
+                enqueue_export_with_passphrases_in_state(
+                    mut s,
+                    target_out,
+                    bglyph.attachments.PassphraseMap.empty(),
+                )
             }
+        },
+        .EditExportPassNew { row_idx, change } => {
+            let cur = move s.export_pass_modal
+            s.export_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    m.rows[row_idx].new_field.apply_change(move change)
+                    m.rows[row_idx].refresh_live_flags(s.lang)
+                    m.error_msg = ""
+                } else {
+                    let chg = move change
+                    bglyph.crypto_ffi.memzero_str(mut chg.text)
+                }
+                s.export_pass_modal = .Some(move m)
+            } else {
+                let chg = move change
+                bglyph.crypto_ffi.memzero_str(mut chg.text)
+            }
+        },
+        .EditExportPassConfirm { row_idx, change } => {
+            let cur = move s.export_pass_modal
+            s.export_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    m.rows[row_idx].confirm_field.apply_change(move change)
+                    m.rows[row_idx].refresh_live_flags(s.lang)
+                    m.error_msg = ""
+                } else {
+                    let chg = move change
+                    bglyph.crypto_ffi.memzero_str(mut chg.text)
+                }
+                s.export_pass_modal = .Some(move m)
+            } else {
+                let chg = move change
+                bglyph.crypto_ffi.memzero_str(mut chg.text)
+            }
+        },
+        .ToggleExportPassReveal { row_idx, is_confirm } => {
+            let cur = move s.export_pass_modal
+            s.export_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    if is_confirm {
+                        m.rows[row_idx].confirm_field.toggle_reveal()
+                    } else {
+                        m.rows[row_idx].new_field.toggle_reveal()
+                    }
+                }
+                s.export_pass_modal = .Some(move m)
+            }
+        },
+        .CancelExportPassphraseModal => {
+            // Never silently downgrade protected attachments to plaintext on cancel!
+            wipe_export_pass_modal(mut s)
+            s.status_banner = bglyph.i18n.tr(s.lang, "gui.att.cancel")
+            s.status_is_error = false
+        },
+        .SubmitExportPassphraseModal => {
+            let cur = move s.export_pass_modal
+            s.export_pass_modal = .None
+            let .Some(m) = move cur else { return }
+            let pm = bglyph.attachments.PassphraseMap.empty()
+            for ri in 0..m.rows.len() {
+                let rid = m.rows[ri].id.clone()
+                let new_sb = match m.rows[ri].new_field.to_normalized_secret(rid.clone(), "new", s.lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        pm.wipe()
+                        m.error_msg = "[${d.code}] ${d.message}"
+                        s.export_pass_modal = .Some(move m)
+                        return
+                    },
+                }
+                let conf_sb = match m.rows[ri].confirm_field.to_normalized_secret(rid.clone(), "confirm", s.lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        new_sb.wipe()
+                        pm.wipe()
+                        m.error_msg = "[${d.code}] ${d.message}"
+                        s.export_pass_modal = .Some(move m)
+                        return
+                    },
+                }
+                if !new_sb.ct_equals(conf_sb) {
+                    new_sb.wipe()
+                    conf_sb.wipe()
+                    pm.wipe()
+                    m.error_msg = "[PASSPHRASE_CONFIRM_MISMATCH] ${bglyph.i18n.fmt(s.lang, "diag.pass_mismatch_confirm", [rid])}"
+                    s.export_pass_modal = .Some(move m)
+                    return
+                }
+                conf_sb.wipe()
+                let _ = pm.insert_entry(
+                    rid,
+                    bglyph.attachments.PassphraseEntry.only_new(move new_sb),
+                )
+            }
+            let target_out = m.out_dir.clone()
+            m.wipe()
+            enqueue_export_with_passphrases_in_state(mut s, target_out, move pm)
         },
         .SetProjExportDirInput { text } => {
             s.proj_att_export_dir_input = text
@@ -3703,6 +4950,40 @@ pub fn gui_update(
                 mark_project_attachments_edited_fast(mut s)
             }
         },
+        .ToggleProjAttAddProtectDefault => {
+            s.proj_att_add_protect_default = !s.proj_att_add_protect_default
+        },
+        .ToggleSelectedProjectAttachmentProtection => {
+            if s.selected_proj_att_idx < s.project.attachments.len() {
+                let ix = s.selected_proj_att_idx
+                push_undo_snapshot(mut s)
+                let next_mode: bglyph.attachments.AttachmentProtectionMode = match s.project.attachments[ix].protection {
+                    .None => .Passphrase,
+                    .Passphrase => .None,
+                }
+                s.project.attachments[ix].protection = next_mode
+                if next_mode == .Passphrase && s.project.schema_version < 2 {
+                    s.project.schema_version = 2
+                }
+                mark_project_attachments_edited_fast(mut s)
+            }
+        },
+        .ApplySuggestedNeutralProjectAttachmentId => {
+            if s.selected_proj_att_idx < s.project.attachments.len() {
+                let ix = s.selected_proj_att_idx
+                let old_id = s.project.attachments[ix].id.clone()
+                if !is_neutral_item_id(old_id.clone()) {
+                    let neutral = next_neutral_proj_attachment_id(s.project.attachments)
+                    push_undo_snapshot(mut s)
+                    s.project.attachments[ix].id = neutral.clone()
+                    if (try s.proj_att_stats_map.get(old_id.clone())).ok() is .Some(st) {
+                        let _ = s.proj_att_stats_map.remove(old_id)
+                        s.proj_att_stats_map.insert(neutral, st)
+                    }
+                    mark_project_attachments_edited_fast(mut s)
+                }
+            }
+        },
         .RemoveSelectedProjectAttachment => {
             if s.selected_proj_att_idx < s.project.attachments.len() {
                 // Unregisters attachment from `project.json` WITHOUT deleting the underlying source file!
@@ -3750,16 +5031,76 @@ pub fn gui_update(
         },
         .VerifyStandaloneFontNow => {
             if !s.standalone_font_path.is_empty() {
-                let fp = s.standalone_font_path.clone()
-                let ents = s.standalone_entries.clone()
-                dispatch_standalone_job(
-                    mut s,
-                    StandaloneJob {
-                        lang: s.lang,
-                        kind: .VerifyEntries { font_path: fp, entries: ents },
-                    },
-                    "Verifying SHA-256 digests...",
-                )
+                wipe_standalone_pass_modal(mut s)
+                let rows: Vec<StandalonePassModalRow> = []
+                for e in s.standalone_entries {
+                    if (e.source is .ExistingInFont) && e.protection == .Passphrase {
+                        rows.push(StandalonePassModalRow.new(e.id.clone(), true, false))
+                    }
+                }
+                if !rows.is_empty() {
+                    s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                        generation: s.standalone_generation,
+                        input_font_path: s.standalone_font_path.clone(),
+                        out_font_path_input: "",
+                        action: .VerifyProtected { filter_ids: [] },
+                        rows: move rows,
+                        error_msg: "",
+                    })
+                } else {
+                    let fp = s.standalone_font_path.clone()
+                    let ents = s.standalone_entries.clone()
+                    let gen = s.standalone_generation
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .VerifyEntries {
+                                font_path: fp,
+                                filter_ids: [],
+                                entries: ents,
+                                passphrases: bglyph.attachments.PassphraseMap.empty(),
+                            },
+                        },
+                        "Verifying SHA-256 digests...",
+                    )
+                }
+            }
+        },
+        .VerifySelectedStandaloneEntry => {
+            if !s.standalone_font_path.is_empty() && s.standalone_selected_idx < s.standalone_entries.len() {
+                wipe_standalone_pass_modal(mut s)
+                let ent = s.standalone_entries[s.standalone_selected_idx].clone()
+                if (ent.source is .ExistingInFont) && ent.protection == .Passphrase {
+                    let row = StandalonePassModalRow.new(ent.id.clone(), true, false)
+                    s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                        generation: s.standalone_generation,
+                        input_font_path: s.standalone_font_path.clone(),
+                        out_font_path_input: "",
+                        action: .VerifyProtected { filter_ids: [ent.id] },
+                        rows: [move row],
+                        error_msg: "",
+                    })
+                } else {
+                    let fp = s.standalone_font_path.clone()
+                    let ents = s.standalone_entries.clone()
+                    let gen = s.standalone_generation
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .VerifyEntries {
+                                font_path: fp,
+                                filter_ids: [ent.id],
+                                entries: ents,
+                                passphrases: bglyph.attachments.PassphraseMap.empty(),
+                            },
+                        },
+                        "Verifying attachment SHA-256...",
+                    )
+                }
             }
         },
         .SelectStandaloneEntry { index } => {
@@ -3771,14 +5112,18 @@ pub fn gui_update(
             if index < s.standalone_entries.len() {
                 let cur = s.standalone_entries[index].selected_for_extract
                 s.standalone_entries[index].selected_for_extract = !cur
+                s.standalone_generation += 1
                 s.standalone_extract_plan = .None
+                wipe_standalone_pass_modal(mut s)
             }
         },
         .SetStandaloneAllExtractChecks { checked } => {
             for i in 0..s.standalone_entries.len() {
                 s.standalone_entries[i].selected_for_extract = checked
             }
+            s.standalone_generation += 1
             s.standalone_extract_plan = .None
+            wipe_standalone_pass_modal(mut s)
         },
         .SetStandaloneAddPathInput { text } => {
             s.standalone_add_path_input = text
@@ -3788,6 +5133,9 @@ pub fn gui_update(
         },
         .SetStandaloneAddNameInput { text } => {
             s.standalone_add_name_input = text
+        },
+        .ToggleStandaloneAddProtect => {
+            s.standalone_add_protect = !s.standalone_add_protect
         },
         .PickStandaloneAddFileDialog => {
             let picked = bglyph.platform.pick_open_path(
@@ -3820,19 +5168,24 @@ pub fn gui_update(
                 s.standalone_add_name_input.trim()
             }
             let chosen_id = if s.standalone_add_id_input.trim().is_empty() {
-                let base_id = sanitize_id_seed(def_name)
-                let cand = base_id.clone()
-                let k: u64 = 2
-                loop {
-                    let dup = false
-                    for e in s.standalone_entries {
-                        if e.id == cand { dup = true; break }
+                if s.standalone_add_protect {
+                    // Suggest neutral `item-01`, `item-02`, ... so public ID does not leak original filename!
+                    next_neutral_standalone_id(s.standalone_entries)
+                } else {
+                    let base_id = sanitize_id_seed(def_name)
+                    let cand = base_id.clone()
+                    let k: u64 = 2
+                    loop {
+                        let dup = false
+                        for e in s.standalone_entries {
+                            if e.id == cand { dup = true; break }
+                        }
+                        if !dup { break }
+                        cand = "${base_id}_$k"
+                        k += 1
                     }
-                    if !dup { break }
-                    cand = "${base_id}_$k"
-                    k += 1
+                    cand
                 }
-                cand
             } else {
                 s.standalone_add_id_input.trim()
             }
@@ -3855,21 +5208,28 @@ pub fn gui_update(
             }
             let nkey = bglyph.attachments.canonical_filename_collision_key(chosen_name.clone())
             for e in s.standalone_entries {
-                if bglyph.attachments.canonical_filename_collision_key(e.name) == nkey {
+                if !e.locked && !e.name.is_empty() && bglyph.attachments.canonical_filename_collision_key(e.name) == nkey {
                     s.status_banner = bglyph.i18n.fmt(s.lang, "diag.att_dup_name", [chosen_name, e.name.clone(), e.id.clone()])
                     s.status_is_error = true
                     return
                 }
             }
+            wipe_standalone_pass_modal(mut s)
+            s.standalone_generation += 1
+            s.standalone_extract_plan = .None
+            let gen = s.standalone_generation
+            let prot = s.standalone_add_protect
             dispatch_standalone_job(
                 mut s,
                 StandaloneJob {
+                    generation: gen,
                     lang: s.lang,
                     kind: .StageExternalFile {
                         entry_id: chosen_id,
                         entry_name: chosen_name,
                         file_path: src_p,
                         is_replace: false,
+                        protect: prot,
                     },
                 },
                 "Hashing new attachment file...",
@@ -3891,30 +5251,66 @@ pub fn gui_update(
         .ReplaceStandaloneEntryFromPath { path } => {
             if s.standalone_selected_idx < s.standalone_entries.len() && !path.trim().is_empty() {
                 let ix = s.standalone_selected_idx
-                let eid = s.standalone_entries[ix].id.clone()
-                let ename = s.standalone_entries[ix].name.clone()
-                dispatch_standalone_job(
-                    mut s,
-                    StandaloneJob {
-                        lang: s.lang,
-                        kind: .StageExternalFile {
-                            entry_id: eid,
-                            entry_name: ename,
-                            file_path: path.trim(),
-                            is_replace: true,
+                let ent = s.standalone_entries[ix].clone()
+                if (ent.source is .ExistingInFont) && ent.protection == .Passphrase {
+                    if s.standalone_dirty {
+                        s.status_banner = "Save or Reset staged standalone edits before replacing an existing protected attachment."
+                        s.status_is_error = true
+                        return
+                    }
+                    wipe_standalone_pass_modal(mut s)
+                    let sug_out = default_standalone_out_font_path(s, "replaced")
+                    let row = StandalonePassModalRow.new(ent.id.clone(), true, false)
+                    s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                        generation: s.standalone_generation,
+                        input_font_path: s.standalone_font_path.clone(),
+                        out_font_path_input: sug_out,
+                        action: .ReplaceProtectedSingle {
+                            target_id: ent.id,
+                            replacement_file_path: path.trim(),
+                            name_override: "",
                         },
-                    },
-                    "Hashing replacement attachment file...",
-                )
+                        rows: [move row],
+                        error_msg: "",
+                    })
+                } else {
+                    let ename = if ent.name.is_empty() {
+                        bglyph.attachments.default_stored_name_from_path(path.trim())
+                    } else {
+                        ent.name
+                    }
+                    let keep_prot = ent.protection == .Passphrase
+                    wipe_standalone_pass_modal(mut s)
+                    s.standalone_generation += 1
+                    s.standalone_extract_plan = .None
+                    let gen = s.standalone_generation
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .StageExternalFile {
+                                entry_id: ent.id,
+                                entry_name: ename,
+                                file_path: path.trim(),
+                                is_replace: true,
+                                protect: keep_prot,
+                            },
+                        },
+                        "Hashing replacement attachment file...",
+                    )
+                }
             }
         },
         .SetSelectedStandaloneEntryName { text } => {
             if s.standalone_selected_idx < s.standalone_entries.len() {
                 let ix = s.standalone_selected_idx
-                if s.standalone_entries[ix].name != text {
+                if !s.standalone_entries[ix].locked && s.standalone_entries[ix].name != text {
                     s.standalone_entries[ix].name = text
                     s.standalone_dirty = true
+                    s.standalone_generation += 1
                     s.standalone_extract_plan = .None
+                    wipe_standalone_pass_modal(mut s)
                 }
             }
         },
@@ -3932,7 +5328,9 @@ pub fn gui_update(
                     s.standalone_selected_idx = if s.standalone_entries.is_empty() { 0 } else { s.standalone_entries.len() - 1 }
                 }
                 s.standalone_dirty = true
+                s.standalone_generation += 1
                 s.standalone_extract_plan = .None
+                wipe_standalone_pass_modal(mut s)
                 let tail_note = if s.standalone_entries.is_empty() {
                     " (0 items remain: BGAT table will be omitted completely on Save As)"
                 } else {
@@ -3941,6 +5339,81 @@ pub fn gui_update(
                 s.status_banner = "Staged removal of '$removed_id'$tail_note"
                 s.status_is_error = false
             }
+        },
+        .OpenStandaloneProtectModal => {
+            if s.standalone_font_path.is_empty() || s.standalone_selected_idx >= s.standalone_entries.len() {
+                return
+            }
+            if s.standalone_dirty {
+                s.status_banner = "Save or Reset staged standalone edits before setting passphrase protection on an entry."
+                s.status_is_error = true
+                return
+            }
+            let ent = s.standalone_entries[s.standalone_selected_idx].clone()
+            if !(ent.source is .ExistingInFont) || ent.protection == .Passphrase {
+                return
+            }
+            wipe_standalone_pass_modal(mut s)
+            let sug_out = default_standalone_out_font_path(s, "protected")
+            let row = StandalonePassModalRow.new(ent.id.clone(), false, true)
+            s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                generation: s.standalone_generation,
+                input_font_path: s.standalone_font_path.clone(),
+                out_font_path_input: sug_out,
+                action: .ProtectSingle { target_id: ent.id },
+                rows: [move row],
+                error_msg: "",
+            })
+        },
+        .OpenStandaloneChangePassModal => {
+            if s.standalone_font_path.is_empty() || s.standalone_selected_idx >= s.standalone_entries.len() {
+                return
+            }
+            if s.standalone_dirty {
+                s.status_banner = "Save or Reset staged standalone edits before changing passphrase."
+                s.status_is_error = true
+                return
+            }
+            let ent = s.standalone_entries[s.standalone_selected_idx].clone()
+            if !(ent.source is .ExistingInFont) || ent.protection != .Passphrase {
+                return
+            }
+            wipe_standalone_pass_modal(mut s)
+            let sug_out = default_standalone_out_font_path(s, "rekeyed")
+            let row = StandalonePassModalRow.new(ent.id.clone(), true, true)
+            s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                generation: s.standalone_generation,
+                input_font_path: s.standalone_font_path.clone(),
+                out_font_path_input: sug_out,
+                action: .ChangePassphraseSingle { target_id: ent.id },
+                rows: [move row],
+                error_msg: "",
+            })
+        },
+        .OpenStandaloneUnprotectModal => {
+            if s.standalone_font_path.is_empty() || s.standalone_selected_idx >= s.standalone_entries.len() {
+                return
+            }
+            if s.standalone_dirty {
+                s.status_banner = "Save or Reset staged standalone edits before removing protection."
+                s.status_is_error = true
+                return
+            }
+            let ent = s.standalone_entries[s.standalone_selected_idx].clone()
+            if !(ent.source is .ExistingInFont) || ent.protection != .Passphrase {
+                return
+            }
+            wipe_standalone_pass_modal(mut s)
+            let sug_out = default_standalone_out_font_path(s, "unprotected")
+            let row = StandalonePassModalRow.new(ent.id.clone(), true, false)
+            s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                generation: s.standalone_generation,
+                input_font_path: s.standalone_font_path.clone(),
+                out_font_path_input: sug_out,
+                action: .UnprotectSingle { target_id: ent.id },
+                rows: [move row],
+                error_msg: "",
+            })
         },
         .ResetStandaloneStagedEdits => {
             if !s.standalone_font_path.is_empty() {
@@ -3975,24 +5448,51 @@ pub fn gui_update(
                 s.status_is_error = true
                 return
             }
-            let in_p = s.standalone_font_path.clone()
-            let ents = s.standalone_entries.clone()
-            dispatch_standalone_job(
-                mut s,
-                StandaloneJob {
-                    lang: s.lang,
-                    kind: .SaveModifiedAs {
-                        input_font_path: in_p,
-                        out_font_path: out_p,
-                        entries: ents,
+            wipe_standalone_pass_modal(mut s)
+            let new_prot_rows: Vec<StandalonePassModalRow> = []
+            for e in s.standalone_entries {
+                if (e.source is .ExternalFile { .. }) && e.protection == .Passphrase {
+                    new_prot_rows.push(StandalonePassModalRow.new(e.id.clone(), false, true))
+                }
+            }
+            if !new_prot_rows.is_empty() {
+                // Only asks for passphrases on newly added/staged protected attachments;
+                // untouched existing locked attachments are preserved verbatim without asking!
+                s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                    generation: s.standalone_generation,
+                    input_font_path: s.standalone_font_path.clone(),
+                    out_font_path_input: out_p.clone(),
+                    action: .SaveModifiedWithNewProtected { out_font_path: out_p },
+                    rows: move new_prot_rows,
+                    error_msg: "",
+                })
+            } else {
+                let in_p = s.standalone_font_path.clone()
+                let ents = s.standalone_entries.clone()
+                let gen = s.standalone_generation
+                dispatch_standalone_job(
+                    mut s,
+                    StandaloneJob {
+                        generation: gen,
+                        lang: s.lang,
+                        kind: .SaveModifiedAs {
+                            input_font_path: in_p,
+                            out_font_path: out_p,
+                            entries: ents,
+                            new_passphrases: bglyph.attachments.PassphraseMap.empty(),
+                        },
                     },
-                },
-                "Rebuilding font container & verifying written attachments...",
-            )
+                    "Rebuilding font container & verifying written attachments...",
+                )
+            }
         },
         .SetStandaloneExtractDirInput { text } => {
-            s.standalone_extract_dir_input = text
-            s.standalone_extract_plan = .None
+            if s.standalone_extract_dir_input != text {
+                s.standalone_extract_dir_input = text
+                s.standalone_generation += 1
+                s.standalone_extract_plan = .None
+                wipe_standalone_pass_modal(mut s)
+            }
         },
         .PickStandaloneExtractDirDialog => {
             let start_dir: Option<str> = if !s.standalone_font_path.is_empty() {
@@ -4001,8 +5501,12 @@ pub fn gui_update(
                 .Some(s.project_dir.clone())
             }
             if bglyph.platform.pick_open_path("Choose Folder for Attachment Extraction", start_dir, [], true) is .Some(dir) {
-                s.standalone_extract_dir_input = dir
-                s.standalone_extract_plan = .None
+                if s.standalone_extract_dir_input != dir {
+                    s.standalone_extract_dir_input = dir
+                    s.standalone_generation += 1
+                    s.standalone_extract_plan = .None
+                    wipe_standalone_pass_modal(mut s)
+                }
             }
         },
         .PlanStandaloneExtract { select_all } => {
@@ -4030,12 +5534,15 @@ pub fn gui_update(
                     }
                 }
             }
+            wipe_standalone_pass_modal(mut s)
             s.standalone_plan_select_all = select_all
             s.standalone_plan_req_ids = req_ids.clone()
             let fp = s.standalone_font_path.clone()
+            let gen = s.standalone_generation
             dispatch_standalone_job(
                 mut s,
                 StandaloneJob {
+                    generation: gen,
                     lang: s.lang,
                     kind: .PlanExtract {
                         font_path: fp,
@@ -4050,29 +5557,63 @@ pub fn gui_update(
         .ConfirmStandaloneExtract => {
             if s.standalone_font_path.is_empty() { return }
             let .Some(plan) = s.standalone_extract_plan.clone() else { return }
+            if s.standalone_plan_generation != s.standalone_generation {
+                s.standalone_extract_plan = .None
+                wipe_standalone_pass_modal(mut s)
+                s.status_banner = "Selection, destination folder, or font changed after pre-check — please click Review Extract again."
+                s.status_is_error = true
+                return
+            }
             if !plan.ok {
                 s.status_banner = "Cannot extract while destination collisions or verification errors exist."
                 s.status_is_error = true
                 return
             }
-            let fp = s.standalone_font_path.clone()
+            wipe_standalone_pass_modal(mut s)
+            let rows: Vec<StandalonePassModalRow> = []
+            for pit in plan.items {
+                if pit.protection == .Passphrase {
+                    rows.push(StandalonePassModalRow.new(pit.id.clone(), true, false))
+                }
+            }
             let sel_all = s.standalone_plan_select_all
             let rids = s.standalone_plan_req_ids.clone()
-            dispatch_standalone_job(
-                mut s,
-                StandaloneJob {
-                    lang: s.lang,
-                    kind: .ExecuteExtract {
-                        font_path: fp,
+            if !rows.is_empty() {
+                s.standalone_pass_modal = .Some(StandalonePassphraseModalState {
+                    generation: s.standalone_generation,
+                    input_font_path: s.standalone_font_path.clone(),
+                    out_font_path_input: "",
+                    action: .ExtractProtected {
                         out_dir: plan.out_dir,
                         select_all: sel_all,
                         requested_ids: rids,
                     },
-                },
-                "Extracting & verifying attachments...",
-            )
+                    rows: move rows,
+                    error_msg: "",
+                })
+            } else {
+                let fp = s.standalone_font_path.clone()
+                let gen = s.standalone_generation
+                dispatch_standalone_job(
+                    mut s,
+                    StandaloneJob {
+                        generation: gen,
+                        lang: s.lang,
+                        kind: .ExecuteExtract {
+                            font_path: fp,
+                            out_dir: plan.out_dir,
+                            select_all: sel_all,
+                            requested_ids: rids,
+                            passphrases: bglyph.attachments.PassphraseMap.empty(),
+                        },
+                    },
+                    "Extracting & verifying attachments...",
+                )
+            }
         },
         .CancelStandaloneExtract => {
+            wipe_standalone_pass_modal(mut s)
+            s.standalone_generation += 1
             s.standalone_extract_plan = .None
             if s.standalone_busy {
                 s.pending_cancel_standalone_extract = true
@@ -4081,6 +5622,416 @@ pub fn gui_update(
             } else {
                 s.status_banner = bglyph.i18n.tr(s.lang, "gui.att.cancel")
                 s.status_is_error = false
+            }
+        },
+        .SetStandaloneModalOutFontInput { text } => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            if move cur is .Some(m) {
+                m.out_font_path_input = text
+                m.error_msg = ""
+                s.standalone_pass_modal = .Some(move m)
+            }
+        },
+        .PickStandaloneModalOutFontDialog => {
+            let ext = if s.standalone_format_str == "woff2" { "woff2" } else { "ttf" }
+            let parent = if !s.standalone_font_path.is_empty() {
+                bglyph.model.project_dir_of(s.standalone_font_path.clone())
+            } else {
+                s.project_dir.clone()
+            }
+            if bglyph.platform.pick_save_path("Choose Output Font Path (New File)", .Some(parent), "output.$ext", [ext]) is .Some(picked) {
+                let cur = move s.standalone_pass_modal
+                s.standalone_pass_modal = .None
+                if move cur is .Some(m) {
+                    m.out_font_path_input = picked
+                    m.error_msg = ""
+                    s.standalone_pass_modal = .Some(move m)
+                }
+            }
+        },
+        .SetStandaloneModalReplaceNameInput { text } => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            if move cur is .Some(m) {
+                let next_act: StandaloneModalActionKind = match move m.action {
+                    .ReplaceProtectedSingle { target_id, replacement_file_path, .. } => {
+                        .ReplaceProtectedSingle {
+                            target_id,
+                            replacement_file_path,
+                            name_override: text,
+                        }
+                    },
+                    other => move other,
+                }
+                m.action = move next_act
+                m.error_msg = ""
+                s.standalone_pass_modal = .Some(move m)
+            }
+        },
+        .EditStandalonePassCurrent { row_idx, change } => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    m.rows[row_idx].current_field.apply_change(move change)
+                    m.rows[row_idx].refresh_live_flags(s.lang)
+                    m.error_msg = ""
+                } else {
+                    let chg = move change
+                    bglyph.crypto_ffi.memzero_str(mut chg.text)
+                }
+                s.standalone_pass_modal = .Some(move m)
+            } else {
+                let chg = move change
+                bglyph.crypto_ffi.memzero_str(mut chg.text)
+            }
+        },
+        .EditStandalonePassNew { row_idx, change } => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    m.rows[row_idx].new_field.apply_change(move change)
+                    m.rows[row_idx].refresh_live_flags(s.lang)
+                    m.error_msg = ""
+                } else {
+                    let chg = move change
+                    bglyph.crypto_ffi.memzero_str(mut chg.text)
+                }
+                s.standalone_pass_modal = .Some(move m)
+            } else {
+                let chg = move change
+                bglyph.crypto_ffi.memzero_str(mut chg.text)
+            }
+        },
+        .EditStandalonePassConfirm { row_idx, change } => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    m.rows[row_idx].confirm_field.apply_change(move change)
+                    m.rows[row_idx].refresh_live_flags(s.lang)
+                    m.error_msg = ""
+                } else {
+                    let chg = move change
+                    bglyph.crypto_ffi.memzero_str(mut chg.text)
+                }
+                s.standalone_pass_modal = .Some(move m)
+            } else {
+                let chg = move change
+                bglyph.crypto_ffi.memzero_str(mut chg.text)
+            }
+        },
+        .ToggleStandalonePassReveal { row_idx, field_slot } => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            if move cur is .Some(m) {
+                if row_idx < m.rows.len() {
+                    if field_slot == 0 {
+                        m.rows[row_idx].current_field.toggle_reveal()
+                    } else if field_slot == 1 {
+                        m.rows[row_idx].new_field.toggle_reveal()
+                    } else {
+                        m.rows[row_idx].confirm_field.toggle_reveal()
+                    }
+                }
+                s.standalone_pass_modal = .Some(move m)
+            }
+        },
+        .CancelStandalonePassphraseModal => {
+            wipe_standalone_pass_modal(mut s)
+            s.status_banner = bglyph.i18n.tr(s.lang, "gui.att.cancel")
+            s.status_is_error = false
+        },
+        .SubmitStandalonePassphraseModal => {
+            let cur = move s.standalone_pass_modal
+            s.standalone_pass_modal = .None
+            let .Some(m) = move cur else { return }
+
+            if m.generation != s.standalone_generation || m.input_font_path != s.standalone_font_path {
+                m.wipe()
+                s.standalone_extract_plan = .None
+                s.status_banner = "Target font, selection, or output folder changed — cancelled stale passphrase dialog."
+                s.status_is_error = true
+                return
+            }
+
+            let needs_out_font = match m.action {
+                .ProtectSingle { .. }
+                | .ChangePassphraseSingle { .. }
+                | .UnprotectSingle { .. }
+                | .ReplaceProtectedSingle { .. }
+                | .SaveModifiedWithNewProtected { .. } => true,
+                _ => false,
+            }
+            let out_font_trimmed = m.out_font_path_input.trim()
+            if needs_out_font && out_font_trimmed.is_empty() {
+                m.error_msg = bglyph.i18n.fmt(s.lang, "err.missing_arg", ["--out"])
+                s.standalone_pass_modal = .Some(move m)
+                return
+            }
+
+            let pm = bglyph.attachments.PassphraseMap.empty()
+            for ri in 0..m.rows.len() {
+                let rid = m.rows[ri].id.clone()
+                let has_cur = m.rows[ri].need_current
+                let has_new = m.rows[ri].need_new
+
+                let cur_sb = if has_cur {
+                    match m.rows[ri].current_field.to_normalized_secret(rid.clone(), "current", s.lang) {
+                        .Ok(sb) => sb,
+                        .Err(d) => {
+                            pm.wipe()
+                            m.error_msg = "[${d.code}] ${d.message}"
+                            s.standalone_pass_modal = .Some(move m)
+                            return
+                        },
+                    }
+                } else {
+                    bglyph.crypto_ffi.SecretBuf.empty()
+                }
+
+                let new_sb = if has_new {
+                    let nsb = match m.rows[ri].new_field.to_normalized_secret(rid.clone(), "new", s.lang) {
+                        .Ok(sb) => sb,
+                        .Err(d) => {
+                            cur_sb.wipe()
+                            pm.wipe()
+                            m.error_msg = "[${d.code}] ${d.message}"
+                            s.standalone_pass_modal = .Some(move m)
+                            return
+                        },
+                    }
+                    let csb = match m.rows[ri].confirm_field.to_normalized_secret(rid.clone(), "confirm", s.lang) {
+                        .Ok(sb) => sb,
+                        .Err(d) => {
+                            cur_sb.wipe()
+                            nsb.wipe()
+                            pm.wipe()
+                            m.error_msg = "[${d.code}] ${d.message}"
+                            s.standalone_pass_modal = .Some(move m)
+                            return
+                        },
+                    }
+                    if !nsb.ct_equals(csb) {
+                        cur_sb.wipe()
+                        nsb.wipe()
+                        csb.wipe()
+                        pm.wipe()
+                        m.error_msg = "[PASSPHRASE_CONFIRM_MISMATCH] ${bglyph.i18n.fmt(s.lang, "diag.pass_mismatch_confirm", [rid])}"
+                        s.standalone_pass_modal = .Some(move m)
+                        return
+                    }
+                    csb.wipe()
+                    move nsb
+                } else {
+                    bglyph.crypto_ffi.SecretBuf.empty()
+                }
+
+                let _ = pm.insert_entry(
+                    rid,
+                    bglyph.attachments.PassphraseEntry {
+                        has_current: has_cur,
+                        current: move cur_sb,
+                        has_new,
+                        new_pass: move new_sb,
+                    },
+                )
+            }
+
+            // If replacing a protected entry, read replacement file bytes & validate optional name override before wiping modal
+            if m.action is .ReplaceProtectedSingle { target_id, replacement_file_path, name_override } {
+                let tid = target_id.clone()
+                let rpath = replacement_file_path.clone()
+                let nov = name_override.trim()
+                if !nov.is_empty() {
+                    if bglyph.attachments.validate_stored_filename(nov.clone(), tid.clone(), "name", s.lang) is .Err(d) {
+                        pm.wipe()
+                        m.error_msg = "[${d.code}] ${d.message}"
+                        s.standalone_pass_modal = .Some(move m)
+                        return
+                    }
+                }
+                let limits = bglyph.attachments.resolve_attachment_limits()
+                let rep_bytes = match read_regular_file_checked_gui(rpath.clone(), rpath, tid.clone(), limits.max_single_bytes, "single attachment bytes ($tid)", s.lang) {
+                    .Ok(b) => b,
+                    .Err(d) => {
+                        pm.wipe()
+                        m.error_msg = "[${d.code}] ${d.message}"
+                        s.standalone_pass_modal = .Some(move m)
+                        return
+                    },
+                }
+                let cur_pass = if pm.get_current_view(tid.clone()) is .Some(cp) {
+                    cp.clone_secret()
+                } else {
+                    bglyph.crypto_ffi.SecretBuf.empty()
+                }
+                pm.wipe()
+                let in_font = m.input_font_path.clone()
+                let gen = m.generation
+                let nov_opt: Option<str> = if nov.is_empty() { .None } else { .Some(nov) }
+                m.wipe()
+                dispatch_standalone_job(
+                    mut s,
+                    StandaloneJob {
+                        generation: gen,
+                        lang: s.lang,
+                        kind: .MutateSingleAs {
+                            input_font_path: in_font,
+                            out_font_path: out_font_trimmed,
+                            op: .Replace {
+                                id: tid,
+                                name_override: nov_opt,
+                                data: move rep_bytes,
+                                current_passphrase: .Some(move cur_pass),
+                            },
+                        },
+                    },
+                    "Authenticating & re-encrypting replacement attachment...",
+                )
+                return
+            }
+
+            let in_font = m.input_font_path.clone()
+            let gen = m.generation
+            m.wipe()
+            let act = move m.action
+
+            match move act {
+                .ExtractProtected { out_dir, select_all, requested_ids } => {
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .ExecuteExtract {
+                                font_path: in_font,
+                                out_dir,
+                                select_all,
+                                requested_ids,
+                                passphrases: move pm,
+                            },
+                        },
+                        "Decrypting & extracting protected attachments...",
+                    )
+                },
+                .VerifyProtected { filter_ids } => {
+                    let ents = s.standalone_entries.clone()
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .VerifyEntries {
+                                font_path: in_font,
+                                filter_ids,
+                                entries: ents,
+                                passphrases: move pm,
+                            },
+                        },
+                        "Decrypting & verifying attachment integrity...",
+                    )
+                },
+                .ProtectSingle { target_id } => {
+                    let new_pass = if pm.get_new_view(target_id.clone()) is .Some(np) {
+                        np.clone_secret()
+                    } else {
+                        bglyph.crypto_ffi.SecretBuf.empty()
+                    }
+                    pm.wipe()
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .MutateSingleAs {
+                                input_font_path: in_font,
+                                out_font_path: out_font_trimmed,
+                                op: .Protect {
+                                    id: target_id,
+                                    new_passphrase: move new_pass,
+                                },
+                            },
+                        },
+                        "Encrypting attachment (Argon2id + XChaCha20-Poly1305)...",
+                    )
+                },
+                .ChangePassphraseSingle { target_id } => {
+                    let cur_pass = if pm.get_current_view(target_id.clone()) is .Some(cp) {
+                        cp.clone_secret()
+                    } else {
+                        bglyph.crypto_ffi.SecretBuf.empty()
+                    }
+                    let new_pass = if pm.get_new_view(target_id.clone()) is .Some(np) {
+                        np.clone_secret()
+                    } else {
+                        bglyph.crypto_ffi.SecretBuf.empty()
+                    }
+                    pm.wipe()
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .MutateSingleAs {
+                                input_font_path: in_font,
+                                out_font_path: out_font_trimmed,
+                                op: .ChangePassphrase {
+                                    id: target_id,
+                                    current_passphrase: move cur_pass,
+                                    new_passphrase: move new_pass,
+                                },
+                            },
+                        },
+                        "Re-encrypting attachment with new passphrase...",
+                    )
+                },
+                .UnprotectSingle { target_id } => {
+                    let cur_pass = if pm.get_current_view(target_id.clone()) is .Some(cp) {
+                        cp.clone_secret()
+                    } else {
+                        bglyph.crypto_ffi.SecretBuf.empty()
+                    }
+                    pm.wipe()
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .MutateSingleAs {
+                                input_font_path: in_font,
+                                out_font_path: out_font_trimmed,
+                                op: .Unprotect {
+                                    id: target_id,
+                                    current_passphrase: move cur_pass,
+                                },
+                            },
+                        },
+                        "Decrypting & writing unprotected font copy...",
+                    )
+                },
+                .SaveModifiedWithNewProtected { .. } => {
+                    let ents = s.standalone_entries.clone()
+                    dispatch_standalone_job(
+                        mut s,
+                        StandaloneJob {
+                            generation: gen,
+                            lang: s.lang,
+                            kind: .SaveModifiedAs {
+                                input_font_path: in_font,
+                                out_font_path: out_font_trimmed,
+                                entries: ents,
+                                new_passphrases: move pm,
+                            },
+                        },
+                        "Encrypting new protected attachment(s) & rebuilding container...",
+                    )
+                },
+                .ReplaceProtectedSingle { .. } => {
+                    pm.wipe()
+                },
             }
         },
     }
@@ -4256,13 +6207,20 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
     let pal = ui.Theme.dark()
     let lang = s.lang
 
-    // Keyboard shortcuts (Cmd+S, Cmd+Shift+S, Cmd+Z, Cmd+Shift+Z, Cmd+N, Cmd+E)
-    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SaveProject)
-    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveProjectAsDialog)
-    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .UndoEdit)
-    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .RedoEdit)
-    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .AddRule)
-    v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true }, .ExportFontsDialog)
+    let modal_active = s.export_pass_modal.is_some() || s.standalone_pass_modal.is_some()
+    if !modal_active {
+        // Keyboard shortcuts (Cmd+S, Cmd+Shift+S, Cmd+Z, Cmd+Shift+Z, Cmd+N, Cmd+E)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SaveProject)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveProjectAsDialog)
+        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .UndoEdit)
+        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .RedoEdit)
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .AddRule)
+        v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true }, .ExportFontsDialog)
+    } else if s.export_pass_modal.is_some() {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelExportPassphraseModal)
+    } else {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelStandalonePassphraseModal)
+    }
 
     let root_st = v.style(ui.Style {
         bg: .Some(pal.bg),
@@ -4276,6 +6234,19 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
         radius: 10.0,
         pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
     })
+
+    if s.export_pass_modal is .Some(em) {
+        v.col("root_export_modal", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: root_st }) { mut v =>
+            draw_export_passphrase_modal(s, em, mut v, pal, card_st, muted_st)
+        }
+        return
+    }
+    if s.standalone_pass_modal is .Some(sm) {
+        v.col("root_standalone_modal", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: root_st }) { mut v =>
+            draw_standalone_passphrase_modal(s, sm, mut v, pal, card_st, muted_st)
+        }
+        return
+    }
 
     v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root_st }) { mut v =>
         v.row("topbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
@@ -4667,6 +6638,371 @@ priv fn draw_editor_column(
     }
 }
 
+priv fn draw_secret_passphrase_field_row(
+    mut v: ui.View<Msg>,
+    key_prefix: str,
+    label: str,
+    f: view SecretPassphraseField,
+    lang: bglyph.i18n.Lang,
+    move toggle_msg: Msg,
+    on_edit: (move ui.FieldChange) -> Msg,
+) {
+    // Masked by default (`f.mask_tf` contains only `"●"` bullets while `f.reveal == false`).
+    // Never attaches `.on_key(.Enter, ...)` so Japanese IME conversion Enter never prematurely submits!
+    v.row("${key_prefix}_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        if f.reveal {
+            ui.kit.field(mut v, "${key_prefix}_tf", label, f.real_tf, .Dark, on_edit)
+        } else {
+            ui.kit.field(mut v, "${key_prefix}_tf", label, f.mask_tf, .Dark, on_edit)
+        }
+        let btn_lbl = if f.reveal {
+            bglyph.i18n.tr(lang, "gui.att.pass_hide")
+        } else {
+            bglyph.i18n.tr(lang, "gui.att.pass_show")
+        }
+        ui.kit.button(
+            mut v,
+            "${key_prefix}_rev",
+            btn_lbl,
+            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
+            .Dark,
+            move toggle_msg,
+        )
+    }
+}
+
+priv fn draw_export_passphrase_modal(
+    s: view GuiState,
+    m: view ExportPassphraseModalState,
+    mut v: ui.View<Msg>,
+    pal: ui.Theme,
+    _card_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    let modal_w = std.num.min<f32>(740.0, std.num.max<f32>(480.0, s.viewport_w - 64.0))
+    let modal_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.accent),
+        border_w: 1.5,
+        radius: 12.0,
+        pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0, specified: true },
+    })
+    let row_card_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
+    })
+
+    let all_ready = !m.rows.is_empty()
+    for ri in 0..m.rows.len() {
+        if m.rows.get_view(ri) is .Some(rv) {
+            if rv.new_field.is_empty() || rv.confirm_field.is_empty() || rv.new_over_limit || !rv.nfc_matches {
+                all_ready = false
+            }
+        }
+    }
+
+    let title = if lang == .Ja {
+        "配布フォント書き出し：保護対象添付のパスフレーズ設定（BGAT v2）"
+    } else {
+        "Export TTF + WOFF2: Set Passphrases for Protected Attachments (BGAT v2)"
+    }
+
+    v.col("exp_pass_modal", ui.Box { w: .Fixed { pt: modal_w }, h: .Fill, gap: 10.0, style: modal_st }) { mut v =>
+        ui.kit.section_heading(mut v, "exp_m_hd", title, .Dark)
+        v.text("exp_m_dir", "Destination: ${m.out_dir}", muted_st)
+        v.text("exp_m_notice1", bglyph.i18n.tr(lang, "gui.att.plaintext_project_notice"), muted_st)
+        v.text("exp_m_notice2", bglyph.i18n.tr(lang, "gui.att.public_id_notice"), muted_st)
+
+        if !m.error_msg.is_empty() {
+            ui.kit.callout(mut v, "exp_m_err", .Danger, "PASSPHRASE_VALIDATION", m.error_msg, .Dark)
+        }
+
+        v.scroll("exp_m_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            for ri in 0..m.rows.len() {
+                let .Some(row) = m.rows.get_view(ri) else { continue }
+                let (badge_txt, badge_tone): (str, ui.kit.BadgeTone) = if row.new_field.is_empty() {
+                    (if lang == .Ja { "未入力" } else { "Empty" }, .Warn)
+                } else if row.new_over_limit {
+                    ("> 1024 UTF-8 B", .Danger)
+                } else if row.confirm_field.is_empty() {
+                    (if lang == .Ja { "確認未入力" } else { "Confirm required" }, .Warn)
+                } else if !row.nfc_matches {
+                    (if lang == .Ja { "不一致" } else { "Mismatch" }, .Danger)
+                } else {
+                    (if lang == .Ja { "一致 (OK)" } else { "Ready (NFC Match)" }, .Ok)
+                }
+
+                v.col_ix(ri, ui.Box { gap: 6.0, style: row_card_st }) { mut v =>
+                    v.row("er_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                        v.text("er_title", "[${row.id}]  ->  \"${row.stored_name}\"", ui.StyleId.none())
+                        ui.kit.badge(mut v, "er_badge", badge_txt, badge_tone, .Dark)
+                    }
+                    v.text("er_new_lbl", bglyph.i18n.tr(lang, "gui.att.pass_new"), muted_st)
+                    draw_secret_passphrase_field_row(
+                        mut v,
+                        "er_new_$ri",
+                        bglyph.i18n.tr(lang, "gui.att.pass_new"),
+                        row.new_field,
+                        lang,
+                        .ToggleExportPassReveal { row_idx: ri, is_confirm: false },
+                        { move chg => .EditExportPassNew { row_idx: ri, change: move chg } },
+                    )
+                    v.text("er_conf_lbl", bglyph.i18n.tr(lang, "gui.att.pass_confirm"), muted_st)
+                    draw_secret_passphrase_field_row(
+                        mut v,
+                        "er_conf_$ri",
+                        bglyph.i18n.tr(lang, "gui.att.pass_confirm"),
+                        row.confirm_field,
+                        lang,
+                        .ToggleExportPassReveal { row_idx: ri, is_confirm: true },
+                        { move chg => .EditExportPassConfirm { row_idx: ri, change: move chg } },
+                    )
+                }
+            }
+        }
+
+        v.row("exp_m_btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "exp_m_cancel",
+                bglyph.i18n.tr(lang, "gui.att.cancel"),
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
+                .Dark,
+                .CancelExportPassphraseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "exp_m_submit",
+                bglyph.i18n.tr(lang, "gui.export"),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0, disabled: !all_ready },
+                .Dark,
+                .SubmitExportPassphraseModal,
+            )
+        }
+    }
+}
+
+priv fn draw_standalone_passphrase_modal(
+    s: view GuiState,
+    m: view StandalonePassphraseModalState,
+    mut v: ui.View<Msg>,
+    pal: ui.Theme,
+    _card_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    let modal_w = std.num.min<f32>(740.0, std.num.max<f32>(480.0, s.viewport_w - 64.0))
+    let modal_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border: .Some(pal.accent),
+        border_w: 1.5,
+        radius: 12.0,
+        pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0, specified: true },
+    })
+    let row_card_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
+    })
+
+    let (title, submit_lbl, needs_out_font, is_unprotect): (str, str, bool, bool) = match m.action {
+        .ExtractProtected { out_dir, .. } => (
+            if lang == .Ja { "保護された添付ファイルの復号・抽出 ($out_dir)" } else { "Decrypt & Extract Protected Attachment(s) -> $out_dir" },
+            bglyph.i18n.tr(lang, "gui.att.confirm_extract"),
+            false,
+            false,
+        ),
+        .VerifyProtected { .. } => (
+            if lang == .Ja { "保護された添付ファイルの復号・完全検証" } else { "Authenticate & Verify Protected Attachment(s)" },
+            bglyph.i18n.tr(lang, "gui.att.verify_now"),
+            false,
+            false,
+        ),
+        .ProtectSingle { target_id } => (
+            if lang == .Ja { "パスフレーズ保護を設定 ($target_id)" } else { "Set Passphrase Protection ($target_id)" },
+            bglyph.i18n.tr(lang, "gui.att.save_font_to_path"),
+            true,
+            false,
+        ),
+        .ChangePassphraseSingle { target_id } => (
+            if lang == .Ja { "パスフレーズを変更 ($target_id)" } else { "Change Passphrase ($target_id)" },
+            bglyph.i18n.tr(lang, "gui.att.save_font_to_path"),
+            true,
+            false,
+        ),
+        .UnprotectSingle { target_id } => (
+            if lang == .Ja { "パスフレーズ保護を解除 ($target_id)" } else { "Remove Passphrase Protection ($target_id)" },
+            bglyph.i18n.tr(lang, "gui.att.save_font_to_path"),
+            true,
+            true,
+        ),
+        .ReplaceProtectedSingle { target_id, .. } => (
+            if lang == .Ja { "保護された添付ファイルを差し替えて再暗号化 ($target_id)" } else { "Replace & Re-Encrypt Protected Attachment ($target_id)" },
+            bglyph.i18n.tr(lang, "gui.att.save_font_to_path"),
+            true,
+            false,
+        ),
+        .SaveModifiedWithNewProtected { .. } => (
+            if lang == .Ja { "新規追加した保護添付のパスフレーズ設定・別名保存" } else { "Set Passphrase(s) for New Protected Attachment(s) & Save Font" },
+            bglyph.i18n.tr(lang, "gui.att.save_font_to_path"),
+            true,
+            false,
+        ),
+    }
+
+    let all_ready = !m.rows.is_empty() && (!needs_out_font || !m.out_font_path_input.trim().is_empty())
+    for ri in 0..m.rows.len() {
+        if m.rows.get_view(ri) is .Some(rv) {
+            if rv.need_current && (rv.current_field.is_empty() || rv.cur_over_limit) {
+                all_ready = false
+            }
+            if rv.need_new && (rv.new_field.is_empty() || rv.confirm_field.is_empty() || rv.new_over_limit || !rv.nfc_matches) {
+                all_ready = false
+            }
+        }
+    }
+
+    v.col("sa_pass_modal", ui.Box { w: .Fixed { pt: modal_w }, h: .Fill, gap: 10.0, style: modal_st }) { mut v =>
+        ui.kit.section_heading(mut v, "sa_m_hd", title, .Dark)
+        v.text("sa_m_src", "Source Font: ${m.input_font_path}", muted_st)
+
+        if is_unprotect {
+            // Explicit pre-save warning that removing protection outputs an UNPROTECTED plaintext font!
+            ui.kit.callout(
+                mut v,
+                "sa_m_unprot_warn",
+                .Warn,
+                "PLAINTEXT_OUTPUT_WARNING",
+                bglyph.i18n.tr(lang, "gui.att.unprotect_warning"),
+                .Dark,
+            )
+        } else {
+            v.text("sa_m_pub_notice", bglyph.i18n.tr(lang, "gui.att.public_id_notice"), muted_st)
+        }
+
+        if m.action is .ReplaceProtectedSingle { replacement_file_path, name_override, .. } {
+            v.text("sa_m_rep_src", "Replacement File: $replacement_file_path", muted_st)
+            v.field(
+                "sa_m_rep_name_f",
+                "Optional Stored Filename Override (leave blank to keep existing encrypted filename)",
+                name_override,
+                ui.FieldSpec {},
+                { move txt => .SetStandaloneModalReplaceNameInput { text: move txt } },
+            )
+        }
+
+        if needs_out_font {
+            v.text("sa_m_out_lbl", "New Output Font Path (never overwrites source font):", muted_st)
+            v.row("sa_m_out_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.field(
+                    "sa_m_out_f",
+                    "output_font.ttf",
+                    m.out_font_path_input,
+                    ui.FieldSpec {},
+                    { move txt => .SetStandaloneModalOutFontInput { text: move txt } },
+                )
+                ui.kit.button(
+                    mut v,
+                    "sa_m_pick_out",
+                    bglyph.i18n.tr(lang, "gui.save_as"),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                    .Dark,
+                    .PickStandaloneModalOutFontDialog,
+                )
+            }
+        }
+
+        if !m.error_msg.is_empty() {
+            ui.kit.callout(mut v, "sa_m_err", .Danger, "PASSPHRASE_VALIDATION", m.error_msg, .Dark)
+        }
+
+        v.scroll("sa_m_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            for ri in 0..m.rows.len() {
+                let .Some(row) = m.rows.get_view(ri) else { continue }
+                let (badge_txt, badge_tone): (str, ui.kit.BadgeTone) = if row.need_current && row.current_field.is_empty() {
+                    (if lang == .Ja { "現在値未入力" } else { "Current required" }, .Warn)
+                } else if row.cur_over_limit || row.new_over_limit {
+                    ("> 1024 UTF-8 B", .Danger)
+                } else if row.need_new && row.new_field.is_empty() {
+                    (if lang == .Ja { "新規未入力" } else { "New required" }, .Warn)
+                } else if row.need_new && row.confirm_field.is_empty() {
+                    (if lang == .Ja { "確認未入力" } else { "Confirm required" }, .Warn)
+                } else if row.need_new && !row.nfc_matches {
+                    (if lang == .Ja { "不一致" } else { "Mismatch" }, .Danger)
+                } else {
+                    (if lang == .Ja { "入力完了" } else { "Ready" }, .Ok)
+                }
+
+                v.col_ix(ri, ui.Box { gap: 6.0, style: row_card_st }) { mut v =>
+                    v.row("sr_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                        v.text("sr_title", "Attachment ID: ${row.id}", ui.StyleId.none())
+                        ui.kit.badge(mut v, "sr_badge", badge_txt, badge_tone, .Dark)
+                    }
+                    if row.need_current {
+                        v.text("sr_cur_lbl", bglyph.i18n.tr(lang, "gui.att.pass_current"), muted_st)
+                        draw_secret_passphrase_field_row(
+                            mut v,
+                            "sr_cur_$ri",
+                            bglyph.i18n.tr(lang, "gui.att.pass_current"),
+                            row.current_field,
+                            lang,
+                            .ToggleStandalonePassReveal { row_idx: ri, field_slot: 0 },
+                            { move chg => .EditStandalonePassCurrent { row_idx: ri, change: move chg } },
+                        )
+                    }
+                    if row.need_new {
+                        v.text("sr_new_lbl", bglyph.i18n.tr(lang, "gui.att.pass_new"), muted_st)
+                        draw_secret_passphrase_field_row(
+                            mut v,
+                            "sr_new_$ri",
+                            bglyph.i18n.tr(lang, "gui.att.pass_new"),
+                            row.new_field,
+                            lang,
+                            .ToggleStandalonePassReveal { row_idx: ri, field_slot: 1 },
+                            { move chg => .EditStandalonePassNew { row_idx: ri, change: move chg } },
+                        )
+                        v.text("sr_conf_lbl", bglyph.i18n.tr(lang, "gui.att.pass_confirm"), muted_st)
+                        draw_secret_passphrase_field_row(
+                            mut v,
+                            "sr_conf_$ri",
+                            bglyph.i18n.tr(lang, "gui.att.pass_confirm"),
+                            row.confirm_field,
+                            lang,
+                            .ToggleStandalonePassReveal { row_idx: ri, field_slot: 2 },
+                            { move chg => .EditStandalonePassConfirm { row_idx: ri, change: move chg } },
+                        )
+                    }
+                }
+            }
+        }
+
+        v.row("sa_m_btns", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "sa_m_cancel",
+                bglyph.i18n.tr(lang, "gui.att.cancel"),
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 },
+                .Dark,
+                .CancelStandalonePassphraseModal,
+            )
+            ui.kit.button(
+                mut v,
+                "sa_m_submit",
+                submit_lbl,
+                ui.kit.ButtonStyle { kind: if is_unprotect { .Danger } else { .Primary }, size: .Sm, radius: 6.0, disabled: !all_ready },
+                .Dark,
+                .SubmitStandalonePassphraseModal,
+            )
+        }
+    }
+}
+
 priv fn draw_proposals_panel(
     s: view GuiState,
     mut v: ui.View<Msg>,
@@ -4690,19 +7026,42 @@ priv fn draw_proposals_panel(
             if item is .Some(it) {
                 let cur_rev = s.loaded_disk_revision.clone()
                 let rev_mismatch = !cur_rev.is_empty() && it.proposal.base_revision != cur_rev
-                v.text("prop_id_txt", "${it.proposal.proposal_id} (base: ${it.proposal.base_revision})", muted_st)
+                v.text("prop_id_txt", "${it.proposal.proposal_id} (schema v${it.proposal.schema_version}, base: ${it.proposal.base_revision})", muted_st)
                 if rev_mismatch {
                     ui.kit.callout(mut v, "prop_stale", .Danger, "REVISION_CONFLICT", bglyph.i18n.fmt(lang, "diag.conflict", [it.proposal.base_revision.clone(), cur_rev]), .Dark)
+                }
+                for ci in 0..it.proposal.changes.len() {
+                    if it.proposal.changes.get_view(ci) is .Some(ch) {
+                        if ch.protection_removed {
+                            ui.kit.callout(
+                                mut v,
+                                "prop_prot_rem_$ci",
+                                .Warn,
+                                "ATTACHMENT_PROTECTION_REMOVED (${ch.rule_id})",
+                                bglyph.i18n.tr(lang, "gui.att.unprotect_warning"),
+                                .Dark,
+                            )
+                        }
+                    }
                 }
                 for oi in 0..it.proposal.operations.len() {
                     let op = it.proposal.operations.get_view(oi)
                     let .Some(opv) = op else { continue }
                     let checked = if oi < it.selected_ops.len() { it.selected_ops[oi] } else { true }
                     let chk_state: ui.kit.CheckState = if checked { .Checked } else { .Unchecked }
+                    let prot_suffix = match opv {
+                        .AddAttachment { attachment, .. } => " (protection=${attachment.protection.as_str()})",
+                        .UpdateAttachment { patch, .. } => if patch.protection is .Some(pm) {
+                            " (protection -> ${pm.as_str()})"
+                        } else {
+                            ""
+                        },
+                        _ => "",
+                    }
                     ui.kit.checkbox(
                         mut v,
                         "p_op_$oi",
-                        "[${opv.op_name()}] ${opv.target_id()}",
+                        "[${opv.op_name()}] ${opv.target_id()}$prot_suffix",
                         chk_state,
                         .ToggleProposalOp { op_index: oi },
                         .Dark,
@@ -4914,6 +7273,14 @@ priv fn draw_project_attachments_list_pane(
         v.field("pa_add_path_f", "path/to/file.wav", s.proj_att_add_path_input, ui.FieldSpec {}, { move txt => .SetProjAttAddPathInput { text: move txt } })
         ui.kit.button(mut v, "pa_add_path_btn", bglyph.i18n.tr(lang, "gui.att.add_from_path"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .AddProjectAttachmentFromPath)
     }
+    ui.kit.switch_compact(
+        mut v,
+        "pa_add_prot_sw",
+        bglyph.i18n.tr(lang, "gui.att.protect_toggle"),
+        s.proj_att_add_protect_default,
+        .ToggleProjAttAddProtectDefault,
+        .Dark,
+    )
 
     if s.project.attachments.is_empty() {
         v.text("pa_empty_txt", bglyph.i18n.tr(lang, "gui.att.status_none"), muted_st)
@@ -4935,16 +7302,29 @@ priv fn draw_project_attachments_list_pane(
                     v.on_click(.SelectProjectAttachment { index: idx })
                     v.row("pa_r_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
                         v.text("pa_r_name", att.name, ui.StyleId.none())
-                        if diag_sev is .Some(sev) {
-                            ui.kit.badge(mut v, "pa_r_sev", if sev == .Error { "!" } else { "W" }, if sev == .Error { .Danger } else { .Warn }, .Dark)
-                        } else if stat_opt is .Some(cs2) {
+                        v.row("pa_r_badges", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                             ui.kit.badge(
                                 mut v,
-                                "pa_r_ok",
-                                if cs2.exists { "OK" } else { "!" },
-                                if cs2.exists { .Ok } else { .Danger },
+                                "pa_r_prot",
+                                if att.protection == .Passphrase {
+                                    bglyph.i18n.tr(lang, "gui.att.badge_locked")
+                                } else {
+                                    bglyph.i18n.tr(lang, "gui.att.badge_unprotected")
+                                },
+                                if att.protection == .Passphrase { .Accent } else { .Neutral },
                                 .Dark,
                             )
+                            if diag_sev is .Some(sev) {
+                                ui.kit.badge(mut v, "pa_r_sev", if sev == .Error { "!" } else { "W" }, if sev == .Error { .Danger } else { .Warn }, .Dark)
+                            } else if stat_opt is .Some(cs2) {
+                                ui.kit.badge(
+                                    mut v,
+                                    "pa_r_ok",
+                                    if cs2.exists { "OK" } else { "!" },
+                                    if cs2.exists { .Ok } else { .Danger },
+                                    .Dark,
+                                )
+                            }
                         }
                     }
                     v.text("pa_r_sub", "ID: ${att.id}  |  $size_lbl  |  ${att.path}", muted_st)
@@ -4966,7 +7346,21 @@ priv fn draw_project_attachment_detail_pane(
             ui.kit.section_heading(mut v, "pa_det_hd", "${att.name} (${att.id})", .Dark)
 
             v.text("pa_id_lbl", bglyph.i18n.tr(lang, "gui.att.id"), muted_st)
-            v.field("pa_id_f", "call", att.id, ui.FieldSpec {}, { move txt => .SetSelectedProjectAttachmentId { text: move txt } })
+            v.row("pa_id_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.field("pa_id_f", "item-01", att.id, ui.FieldSpec {}, { move txt => .SetSelectedProjectAttachmentId { text: move txt } })
+                if att.protection == .Passphrase && !is_neutral_item_id(att.id) {
+                    let sug = next_neutral_proj_attachment_id(s.project.attachments)
+                    let sug_lbl = if lang == .Ja { "中立 ID ($sug) に変更" } else { "Use Neutral ID ($sug)" }
+                    ui.kit.button(
+                        mut v,
+                        "pa_sug_neutral_btn",
+                        sug_lbl,
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 },
+                        .Dark,
+                        .ApplySuggestedNeutralProjectAttachmentId,
+                    )
+                }
+            }
 
             v.text("pa_name_lbl", bglyph.i18n.tr(lang, "gui.att.name"), muted_st)
             v.field("pa_name_f", "record.wav", att.name, ui.FieldSpec {}, { move txt => .SetSelectedProjectAttachmentName { text: move txt } })
@@ -4988,6 +7382,20 @@ priv fn draw_project_attachment_detail_pane(
                 } else if !cs.error_msg.is_empty() {
                     ui.kit.callout(mut v, "pa_stat_err", .Danger, "ATTACHMENT_FILE_ERROR", cs.error_msg, .Dark)
                 }
+            }
+
+            ui.kit.divider_h(mut v, "div_pa_prot", .Dark)
+            ui.kit.switch(
+                mut v,
+                "pa_prot_sw",
+                bglyph.i18n.tr(lang, "gui.att.protect_toggle"),
+                att.protection == .Passphrase,
+                .ToggleSelectedProjectAttachmentProtection,
+                .Dark,
+            )
+            v.text("pa_plain_proj_txt", bglyph.i18n.tr(lang, "gui.att.plaintext_project_notice"), muted_st)
+            if att.protection == .Passphrase {
+                v.text("pa_pub_id_txt", bglyph.i18n.tr(lang, "gui.att.public_id_notice"), muted_st)
             }
 
             ui.kit.divider_h(mut v, "div_pa_rules", .Dark)
@@ -5035,7 +7443,8 @@ priv fn draw_project_attachment_detail_pane(
             } else {
                 "pending"
             }
-            v.text("pa_deliv_it_$di", "  • [${da.id}] -> \"${da.name}\" ($sz_s)", muted_st)
+            let prot_tag = if da.protection == .Passphrase { " [passphrase]" } else { " [none]" }
+            v.text("pa_deliv_it_$di", "  • [${da.id}]$prot_tag -> \"${da.name}\" ($sz_s)", muted_st)
         }
     }
     v.row("pa_exp_path_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
@@ -5132,6 +7541,7 @@ priv fn draw_standalone_list_pane(
         .NoFont => ("No font opened", .Neutral),
         .CleanNoAttachments => (bglyph.i18n.tr(lang, "gui.att.status_none"), .Neutral),
         .Unverified => (bglyph.i18n.tr(lang, "gui.att.status_unverified"), .Warn),
+        .HasLockedAttachments => (bglyph.i18n.tr(lang, "gui.att.badge_locked"), .Warn),
         .VerifiedOk => (bglyph.i18n.tr(lang, "gui.att.status_verified"), .Ok),
         .Corrupt => (bglyph.i18n.tr(lang, "gui.att.status_corrupt"), .Danger),
         .UnsupportedFormat => (bglyph.i18n.tr(lang, "gui.att.status_unsupported"), .Danger),
@@ -5140,9 +7550,10 @@ priv fn draw_standalone_list_pane(
 
     if !s.standalone_font_path.is_empty() {
         let dirty_tag = if s.standalone_dirty { " [staged edits unsaved]" } else { "" }
+        let bgat_tag = if s.standalone_bgat_version > 0 { " | BGAT v${s.standalone_bgat_version}" } else { "" }
         v.text(
             "sa_summary_txt",
-            "Format: ${s.standalone_format_str} (${s.standalone_font_bytes_len} B)$dirty_tag | Selected: $selected_cnt / ${s.standalone_entries.len()} | Payload: $total_payload_bytes B",
+            "Format: ${s.standalone_format_str} (${s.standalone_font_bytes_len} B)$bgat_tag$dirty_tag | Selected: $selected_cnt / ${s.standalone_entries.len()} | Stored: $total_payload_bytes B",
             muted_st,
         )
         if !s.standalone_last_saved_path.is_empty() {
@@ -5166,6 +7577,26 @@ priv fn draw_standalone_list_pane(
                     .ExistingInFont => "",
                     .ExternalFile { .. } => " [staged]",
                 }
+                // Locked entries display ONLY their public ID (never a fake filename or decrypted filename)!
+                let row_label = if ent.locked {
+                    "[${ent.id}]$src_tag"
+                } else {
+                    "${ent.name}$src_tag"
+                }
+                let (b_txt, b_tone): (str, ui.kit.BadgeTone) = if ent.protection == .Passphrase {
+                    if ent.verified {
+                        ("${bglyph.i18n.tr(lang, "gui.att.badge_verified")} (🔒)", .Ok)
+                    } else if s.standalone_status == .Corrupt {
+                        (bglyph.i18n.tr(lang, "gui.att.badge_error"), .Danger)
+                    } else {
+                        (bglyph.i18n.tr(lang, "gui.att.badge_locked"), .Warn)
+                    }
+                } else if ent.verified {
+                    (bglyph.i18n.tr(lang, "gui.att.badge_unprotected"), .Ok)
+                } else {
+                    (bglyph.i18n.tr(lang, "gui.att.badge_error"), .Danger)
+                }
+                let size_kind = if ent.locked { "ciphertext B" } else { "B" }
 
                 v.col_ix(idx, ui.Box { gap: 2.0, style: st }) { mut v =>
                     v.on_click(.SelectStandaloneEntry { index: idx })
@@ -5173,20 +7604,14 @@ priv fn draw_standalone_list_pane(
                         ui.kit.checkbox(
                             mut v,
                             "sa_chk_$idx",
-                            "${ent.name}$src_tag",
+                            row_label,
                             chk,
                             .ToggleStandaloneEntryExtractCheck { index: idx },
                             .Dark,
                         )
-                        ui.kit.badge(
-                            mut v,
-                            "sa_e_ver",
-                            if ent.verified { "OK" } else { "ERR" },
-                            if ent.verified { .Ok } else { .Danger },
-                            .Dark,
-                        )
+                        ui.kit.badge(mut v, "sa_e_ver", b_txt, b_tone, .Dark)
                     }
-                    v.text("sa_e_sub", "ID: ${ent.id}  |  ${ent.length} B", muted_st)
+                    v.text("sa_e_sub", "ID: ${ent.id}  |  ${ent.length} $size_kind", muted_st)
                 }
             }
         }
@@ -5205,19 +7630,76 @@ priv fn draw_standalone_detail_and_actions_pane(
     if s.standalone_selected_idx < s.standalone_entries.len() {
         if s.standalone_entries.get_view(s.standalone_selected_idx) is .Some(ent) {
             ui.kit.section_heading(mut v, "sa_det_hd", "Attachment Detail: ${ent.id}", .Dark)
-            v.text("sa_det_name_lbl", bglyph.i18n.tr(lang, "gui.att.name"), muted_st)
-            v.field("sa_det_name_f", "filename", ent.name, ui.FieldSpec {}, { move txt => .SetSelectedStandaloneEntryName { text: move txt } })
 
-            v.text("sa_det_sha_lbl", "${bglyph.i18n.tr(lang, "gui.att.sha256")} (${ent.length} bytes)", muted_st)
-            v.row("sa_det_sha_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                let sha_c = ent.sha256.clone()
-                v.field("sa_det_sha_f", "sha256", ent.sha256, ui.FieldSpec {}, { move _ => .NoOp })
-                ui.kit.button(mut v, "sa_copy_sha_btn", bglyph.i18n.tr(lang, "gui.att.copy_sha"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .CopySha256Text { sha: sha_c })
+            if ent.locked {
+                // Public-only view for locked protected entries: ID, protection mode, ciphertext byte count.
+                // Never displays fake filename or placeholder SHA-256!
+                v.text(
+                    "sa_det_locked_info",
+                    "Protection: passphrase (BGAT v2)  |  Public ID: ${ent.id}  |  Ciphertext Size: ${ent.length} bytes",
+                    muted_st,
+                )
+                v.text(
+                    "sa_det_locked_sub",
+                    if lang == .Ja {
+                        "格納ファイル名・平文サイズ・SHA-256・ファイル本体は暗号化されています。抽出・検証・変更・解除の実行時にパスフレーズを入力してください。"
+                    } else {
+                        "Stored filename, plaintext size, SHA-256 digest, and file payload are encrypted. Enter this item's passphrase when verifying, extracting, changing passphrase, or removing protection."
+                    },
+                    muted_st,
+                )
+            } else {
+                v.text("sa_det_name_lbl", bglyph.i18n.tr(lang, "gui.att.name"), muted_st)
+                v.field("sa_det_name_f", "filename", ent.name, ui.FieldSpec {}, { move txt => .SetSelectedStandaloneEntryName { text: move txt } })
+
+                v.text("sa_det_sha_lbl", "${bglyph.i18n.tr(lang, "gui.att.sha256")} (${ent.length} bytes)", muted_st)
+                v.row("sa_det_sha_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    let sha_c = ent.sha256.clone()
+                    v.field("sa_det_sha_f", "sha256", ent.sha256, ui.FieldSpec {}, { move _ => .NoOp })
+                    ui.kit.button(mut v, "sa_copy_sha_btn", bglyph.i18n.tr(lang, "gui.att.copy_sha"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .CopySha256Text { sha: sha_c })
+                }
             }
 
+            let is_existing = ent.source is .ExistingInFont
             v.row("sa_det_mut_btns", ui.Box { gap: 6.0 }) { mut v =>
-                ui.kit.button(mut v, "sa_rep_dlg_btn", bglyph.i18n.tr(lang, "gui.att.replace_file"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .PickStandaloneReplaceFileDialog)
-                ui.kit.button(mut v, "sa_rem_ent_btn", bglyph.i18n.tr(lang, "gui.att.remove"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0 }, .Dark, .RemoveSelectedStandaloneEntry)
+                ui.kit.button(
+                    mut v,
+                    "sa_ver_one_btn",
+                    bglyph.i18n.tr(lang, "gui.att.verify_now"),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: s.standalone_busy },
+                    .Dark,
+                    .VerifySelectedStandaloneEntry,
+                )
+                if is_existing && ent.protection == .None {
+                    ui.kit.button(
+                        mut v,
+                        "sa_prot_one_btn",
+                        bglyph.i18n.tr(lang, "gui.att.btn_protect"),
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: s.standalone_busy || s.standalone_dirty },
+                        .Dark,
+                        .OpenStandaloneProtectModal,
+                    )
+                }
+                if is_existing && ent.protection == .Passphrase {
+                    ui.kit.button(
+                        mut v,
+                        "sa_chg_pass_btn",
+                        bglyph.i18n.tr(lang, "gui.att.btn_change_pass"),
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: s.standalone_busy || s.standalone_dirty },
+                        .Dark,
+                        .OpenStandaloneChangePassModal,
+                    )
+                    ui.kit.button(
+                        mut v,
+                        "sa_unprot_btn",
+                        bglyph.i18n.tr(lang, "gui.att.btn_unprotect"),
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: s.standalone_busy || s.standalone_dirty },
+                        .Dark,
+                        .OpenStandaloneUnprotectModal,
+                    )
+                }
+                ui.kit.button(mut v, "sa_rep_dlg_btn", bglyph.i18n.tr(lang, "gui.att.replace_file"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0, disabled: s.standalone_busy }, .Dark, .PickStandaloneReplaceFileDialog)
+                ui.kit.button(mut v, "sa_rem_ent_btn", bglyph.i18n.tr(lang, "gui.att.remove"), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 6.0, disabled: s.standalone_busy }, .Dark, .RemoveSelectedStandaloneEntry)
             }
             ui.kit.divider_h(mut v, "div_sa_1", .Dark)
         }
@@ -5294,9 +7776,17 @@ priv fn draw_standalone_detail_and_actions_pane(
         && s.standalone_status != .UnsupportedFormat
         && !s.standalone_busy
     v.row("sa_add_fields_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-        v.field("sa_new_id_f", "ID (optional)", s.standalone_add_id_input, ui.FieldSpec {}, { move txt => .SetStandaloneAddIdInput { text: move txt } })
+        v.field("sa_new_id_f", "ID (optional; neutral item-XX when protected)", s.standalone_add_id_input, ui.FieldSpec {}, { move txt => .SetStandaloneAddIdInput { text: move txt } })
         v.field("sa_new_name_f", "Stored Name (optional)", s.standalone_add_name_input, ui.FieldSpec {}, { move txt => .SetStandaloneAddNameInput { text: move txt } })
     }
+    ui.kit.switch_compact(
+        mut v,
+        "sa_new_prot_sw",
+        bglyph.i18n.tr(lang, "gui.att.protect_toggle"),
+        s.standalone_add_protect,
+        .ToggleStandaloneAddProtect,
+        .Dark,
+    )
     v.row("sa_add_file_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
         v.field("sa_new_path_f", "path/to/attach.bin", s.standalone_add_path_input, ui.FieldSpec {}, { move txt => .SetStandaloneAddPathInput { text: move txt } })
         ui.kit.button(
@@ -5384,22 +7874,17 @@ pub fn run_worker_loop(
             if mb.shutdown {
                 should_stop = true
             } else if !mb.pending_exports.is_empty() {
-                let rem: Vec<ExportJob> = Vec.with_capacity(mb.pending_exports.len())
-                for i in 1..mb.pending_exports.len() {
-                    rem.push(ExportJob {
-                        project_dir: mb.pending_exports[i].project_dir.clone(),
-                        project: mb.pending_exports[i].project.clone(),
-                        lang: mb.pending_exports[i].lang,
-                        out_dir: mb.pending_exports[i].out_dir.clone(),
-                    })
+                let all_e = move mb.pending_exports
+                mb.pending_exports = []
+                let first_e: Option<ExportJob> = .None
+                for ej in move all_e {
+                    if first_e.is_none() {
+                        first_e = .Some(move ej)
+                    } else {
+                        mb.pending_exports.push(move ej)
+                    }
                 }
-                next_export = .Some(ExportJob {
-                    project_dir: mb.pending_exports[0].project_dir.clone(),
-                    project: mb.pending_exports[0].project.clone(),
-                    lang: mb.pending_exports[0].lang,
-                    out_dir: mb.pending_exports[0].out_dir.clone(),
-                })
-                mb.pending_exports = move rem
+                next_export = move first_e
             } else if !mb.pending_standalone_jobs.is_empty() {
                 let all_s = move mb.pending_standalone_jobs
                 mb.pending_standalone_jobs = []
@@ -5439,7 +7924,7 @@ pub fn run_worker_loop(
         }
 
         if move next_export is .Some(ej) {
-            let eres = execute_export_job_with_limits(mut ctx.compile_cache, ej, ctx.shaper_cfg.att_limits)
+            let eres = execute_export_job_with_limits(mut ctx.compile_cache, mut ej, ctx.shaper_cfg.att_limits)
             let win_h: u64 = 0
             std.sync.Shared.with_mutex(mailbox) { mut mb =>
                 win_h = mb.win_handle
@@ -5455,7 +7940,7 @@ pub fn run_worker_loop(
         }
 
         if move next_standalone is .Some(sj) {
-            let sres = execute_standalone_job_with_limits(sj, ctx.shaper_cfg.att_limits, { =>
+            let sres = execute_standalone_job_with_limits(move sj, ctx.shaper_cfg.att_limits, { =>
                 let c = false
                 std.sync.Shared.with_mutex(mailbox) { mb =>
                     c = mb.cancel_requested
@@ -5544,7 +8029,7 @@ pub fn pump_async_worker_mailbox(
     mailbox: view std.sync.Shared<std.sync.Mutex<WorkerMailbox>>,
     wake_sink: std.sync.Sink<u8>,
     win_handle: u64,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let completed_p: Vec<PreviewResult> = []
     let completed_e: Vec<ExportResult> = []
     let completed_d: Option<DiskCheckResult> = .None
@@ -5823,14 +8308,26 @@ priv fn run_desktop_gui_with_tasks(
 
         // Close native window FIRST so window dismissal has zero join delay!
         runner.close()
+        wipe_all_gui_secrets(mut state)
 
-        // Signal worker to exit immediately and discard any queued unstarted preview work
+        // Signal worker to exit immediately and zeroize any queued unstarted passphrase jobs
+        let leftover_exports: Vec<ExportJob> = []
+        let leftover_standalone: Vec<StandaloneJob> = []
         std.sync.Shared.with_mutex(mailbox) { mut mb =>
             mb.shutdown = true
             mb.win_handle = 0
             mb.pending_preview = .None
-            mb.pending_exports.clear()
+            leftover_exports = move mb.pending_exports
+            mb.pending_exports = []
+            leftover_standalone = move mb.pending_standalone_jobs
+            mb.pending_standalone_jobs = []
             mb.pending_disk_check = .None
+        }
+        for ej in move leftover_exports {
+            ej.wipe()
+        }
+        for sj in move leftover_standalone {
+            (move sj).wipe()
         }
         wake_sink.close()
         std.sync.Sink.release(move wake_sink)

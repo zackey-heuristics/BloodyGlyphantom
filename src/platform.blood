@@ -20,6 +20,31 @@ pub shareable extern service PlatformSys {
     ) -> i32 = "bglyph_dialog_save_path"
     fn copy_clipboard_utf8(text: [u8]) -> i32 = "bglyph_copy_clipboard_utf8"
     fn path_is_symlink_or_reparse(path: [u8]) -> i32 = "bglyph_path_is_symlink_or_reparse"
+    fn crypto_init() -> i32 = "bglyph_crypto_init"
+    fn crypto_version(mut out_buf: [u8]) -> i32 = "bglyph_crypto_version"
+    fn crypto_memzero(mut buf_slice: [u8]) = "bglyph_crypto_memzero"
+    fn crypto_randombytes(mut out_buf: [u8]) -> i32 = "bglyph_crypto_randombytes"
+    fn crypto_pwhash_argon2id13(
+        pass: [u8],
+        salt: [u8],
+        opslimit: u64,
+        memlimit_bytes: u64,
+        mut out_key: [u8],
+    ) -> i32 = "bglyph_crypto_pwhash_argon2id13"
+    fn crypto_aead_xchacha20poly1305_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plain: [u8],
+        mut out_ct: [u8],
+    ) -> i32 = "bglyph_crypto_aead_xchacha20poly1305_seal"
+    fn crypto_aead_xchacha20poly1305_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        ct: [u8],
+        mut out_plain: [u8],
+    ) -> i32 = "bglyph_crypto_aead_xchacha20poly1305_open"
     fn post_ui_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
     fn ct_shape(
         font: [u8],

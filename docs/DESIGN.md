@@ -222,3 +222,99 @@ Measured on Apple Silicon Mac (`./build/bglyph-ui-bench`), separating interactiv
 | **Large Attachment (`3` files + `8 MiB` WAV)** | `0.19` / `0.21` / `0.25 ms` | `0.27` / `0.29` / `0.30 ms` | `0.13` / `0.19` / `0.22 ms` | **`0` / `0` / `0`** | **`0.20 ms`** / `557.88 ms` | **`0.12 ms`** / `13.42 ms` | **`0.16 ms`** / `33.81 ms` |
 
 Across all three attachment profiles, **100% of interactive UI frames complete in `<= 1.01 ms` (`p95 <= 0.65 ms`, `0` frames `> 16.7 ms`, `0` stalls `> 100 ms`)** with **`0` attachment file reads, `0` SHA-256 calculations, and `0` WOFF2 builds** on the UI thread or live preview path, and `ProjectAttachment` metadata-only snapshots keep raw `Vec<u8>` payloads completely out of `undo_stack`.
+
+---
+
+## 8. Per-Attachment Optional Passphrase Protection (`BGAT` v2) Specification & Cryptography
+
+### 8.1 Independence Principles & Version Selection Rules
+
+- **Strict separation of display shaping and attachment decryption:**
+  - OpenType display rules (`rules[].input`, `cmap`, `GSUB`, `glyf`) remain standard public font tables so text editors and browsers shape ligatures, diagrams, and QR codes with zero decryption, extraction, or runtime plugins.
+  - `attachments[].ruleIds` is strictly an authoring-time editorial cross-reference. It is never used to infer, auto-fill, sync, or substitute passphrases; editing or deleting a rule never alters attachment protection, and toggling protection never alters glyph outlines or `GSUB`.
+- **Independent `project.json` schema version vs `BGAT` table version:**
+  - `project.json` remains `schemaVersion: 1` until any attachment sets `"protection": "passphrase"`, at which point `project.json` (and any `ChangeRequest` / `Proposal` touching protection) upgrades to `schemaVersion: 2`, where every attachment must explicitly declare `"protection": "none" | "passphrase"`. Legacy v1 parsers reject `schemaVersion: 2` (`UNSUPPORTED_SCHEMA_VERSION`) rather than ignoring unknown fields, and v2 parsers reject `"protection": "passphrase"` inside v1 files (`SCHEMA_V1_PROTECTION_FORBIDDEN`).
+  - Output `BGAT` table version is determined purely from the exported attachments:
+    - `0` attachments → omit `BGAT` table completely.
+    - All attachments `"protection": "none"` → emit deterministic **`BGAT` v1** (`version = 1`), preserving exact v1 byte-identity even when exported from a `schemaVersion: 2` project.
+    - `>= 1` attachment `"protection": "passphrase"` → emit **`BGAT` v2** (`version = 2`), which v1-only readers fail-closed reject (`UNSUPPORTED_BGAT_VERSION`).
+
+### 8.2 `BGAT` v2 Table Layout, Encrypted `BGP2` Frame, and Canonical AAD
+
+`BGAT` v2 retains the 12-byte SFNT header (`"BGAT"` + `uint16 BE version = 2` + `uint16 BE reserved = 0` + `uint32 BE index_len`), followed by a compact UTF-8 JSON index (`entries` sorted strictly by `id` ascending) and gapless concatenated entry payloads:
+
+- **Unprotected entry (`"protection": "none"`, 6 keys):**
+  ```json
+  {"id":"item-03","protection":"none","name":"案内.txt","offset":0,"length":128,"sha256":"<64-lower-hex>"}
+  ```
+- **Protected entry (`"protection": "passphrase"`, 6 keys — no outer `name`, plaintext length, or `sha256`):**
+  ```json
+  {
+    "id":"item-01",
+    "protection":"passphrase",
+    "offset":128,
+    "length":8127,
+    "kdf":{"alg":"argon2id13","ops":2,"memKib":65536,"parallelism":1,"saltHex":"<32-lower-hex>"},
+    "aead":{"alg":"xchacha20poly1305_ietf","nonceHex":"<48-lower-hex>"}
+  }
+  ```
+
+- **Inner `BGP2` encrypted plaintext frame (`src/crypto_ffi.blood`):**
+  Each protected item packs its filename, length, SHA-256, and raw file bytes into a single frame before AEAD encryption:
+
+  | Inner Offset | Type | Description |
+  |---|---|---|
+  | `0..4` | `[u8; 4]` | Magic `"BGP2"` (`0x42, 0x47, 0x50, 0x32`) |
+  | `4..6` | `uint16` BE | `name_len` (`1..=255` UTF-8 bytes) |
+  | `6 .. 6 + name_len` | UTF-8 | Stored single-segment filename (`name`) |
+  | `+0 .. +8` | `uint64` BE | `plain_len` (exact byte length of `file_bytes`) |
+  | `+8 .. +40` | `[u8; 32]` | Raw 32-byte SHA-256 digest of `file_bytes` |
+  | `+40 .. end` | Raw bytes | Original `file_bytes` (`0..=max_single_bytes`) |
+
+  XChaCha20-Poly1305 appends a 16-byte authentication tag (`ciphertext_len = 46 + name_len + plain_len + 16`; `MIN_CIPHERTEXT_BYTES = 63`, `MAX_CIPHERTEXT_OVERHEAD_BYTES = 317`). On decryption, the entire ciphertext + AAD is authenticated by Poly1305 *before* any inner bytes are parsed or exposed; inner `BGP2` magic, `name_len`, single-segment filename rules, `plain_len <= max_single_bytes`, and constant-time SHA-256 (`std.crypto.ct_eq`) are then verified.
+
+- **Canonical AEAD Additional Authenticated Data (`encode_bgat_v2_aad`):**
+  ```text
+  "BGAT\x00\x02\x00\x01" (8B)
+  || u16_be(id.len) || id
+  || 0x01 (protection = "passphrase")
+  || u16_be(kdf.alg.len) || kdf.alg || u32_be(kdf.ops) || u32_be(kdf.mem_kib) || u32_be(kdf.parallelism) || kdf.salt (16B)
+  || u16_be(aead.alg.len) || aead.alg || aead.nonce (24B)
+  ```
+  `offset` and array position are deliberately excluded from AAD so standalone edits (`add`, `replace`, `protect`, `change-passphrase`, `unprotect`, `remove`) on one attachment relocate untouched protected siblings verbatim (`PreserveEncrypted`) without requiring their passphrases, while any tampering with an item's `id`, `protection`, KDF parameters, `salt`, `nonce`, or ciphertext fails authentication (`ATTACHMENT_AUTH_FAILED`).
+
+### 8.3 Vendored `libsodium 1.0.20`, Cross-OS Linkage, and Pinned KDF Policy
+
+- **Library & provenance:** Official `libsodium-1.0.20-stable.tar.gz` (`SHA-256 = ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19`, ISC License at `third_party/libsodium/LICENSE`, distributed in all 3 OS release archives at `licenses/libsodium-ISC-LICENSE.txt`).
+- **Cross-OS static compilation (`package.blood` + `csrc/bglyph_crypto.c`):** Compiled directly into `bglyph` across macOS (`arm64`), Linux (`x86_64`), and Windows (`x86_64`, linking `-ladvapi32` for OS CSPRNG) with `SODIUM_STATIC=1`, `CONFIGURED=1`, `NATIVE_LITTLE_ENDIAN=1`, exposing a thin 6-function C FFI (`sodium_init`, `randombytes_buf`, `crypto_pwhash` with `crypto_pwhash_ALG_ARGON2ID13`, `crypto_aead_xchacha20poly1305_ietf_encrypt`, `crypto_aead_xchacha20poly1305_ietf_decrypt`, `sodium_memzero`).
+- **Pinned KDF & AEAD parameters:**
+  - Key derivation: `Argon2id` v1.3 (`crypto_pwhash_ALG_ARGON2ID13`) pinned explicitly to `ops = 2`, `mem_kib = 65536` (`64 MiB`), `parallelism = 1` (never relying on mutable library defaults), deriving a 32-byte AEAD key from `(NFC_UTF8_passphrase, fresh_16B_random_salt)`.
+  - Encryption: `XChaCha20-Poly1305` IETF (`crypto_aead_xchacha20poly1305_ietf`) with a fresh 24-byte random `nonce` per encryption (`randombytes_buf`). Salts and nonces are never derived from attachment IDs, language flags, file hashes, or rule triggers.
+- **Untrusted font KDF DoS bounds:** Before calling `crypto_pwhash` on an input font, `validate_untrusted_kdf_params` enforces `alg == "argon2id13"`, `parallelism == 1` (`UNSUPPORTED_KDF_PARAMS`), `1 <= ops <= max_ops` (default `6`, `BGLYPH_MAX_KDF_OPS`, hard cap `16`), and `8192 <= mem_kib <= max_mem_kib` (default `262144` [`256 MiB`], `BGLYPH_MAX_KDF_MEM_KIB`, hard cap `512 MiB` → `KDF_LIMIT_EXCEEDED`), and `csrc/bglyph_crypto.c` serializes Argon2id derivations behind a process-wide mutex (`max_concurrent_kdf = 1`).
+
+### 8.4 Unicode NFC Passphrase Rules (`src/unicode_nfc.blood`)
+
+All CLI (`std.sys.Tty.prompt_no_echo` and `--passphrases-stdin`) and GUI (`SecretPassphraseField`) inputs normalize UTF-8 passphrases to **Unicode Standard Annex #15 Normalization Form C (NFC)** via `src/unicode_nfc.blood` (pure-Blood tables generated from Unicode `16.0.0`, including canonical decomposition, canonical ordering by CCC, canonical composition, and algorithmic Hangul syllable composition):
+- Composed and decomposed Japanese Dakuten/Handakuten sequences (e.g. macOS NFD `"か\u{3099}"` vs Windows/Linux NFC `"が"`) normalize to identical bytes across operating systems.
+- Leading/trailing spaces, ASCII/fullwidth case, and fullwidth/halfwidth characters are preserved verbatim without folding.
+- Empty strings (`EMPTY_PASSPHRASE`), invalid UTF-8 / NUL bytes (`INVALID_PASSPHRASE_UTF8`), and passphrases exceeding `1,024` UTF-8 bytes after NFC (`PASSPHRASE_TOO_LONG`) fail closed without truncation.
+
+### 8.5 Secret Zeroization Design & Blood Runtime Memory Caveats
+
+- **Dedicated secret containers:** `SecretBuf`, `PassphraseEntry`, and `PassphraseMap` intentionally omit `Show`, `Eq`, and `Json` implementations, use constant-time equality (`std.crypto.ct_eq`) for confirmation matching, and zeroize backing byte slices via `sodium_memzero` immediately after key derivation, modal cancellation, file switch, or worker shutdown.
+- **Zero persistence & clipboard hygiene:** Recursive JSON scanning rejects secret key names (`passphrase`, `passphrases`, `password`, `secret`, `key`, `decryptionKey`, `encryptionKey`, etc.) anywhere in `project.json`, `ChangeRequest`, or `Proposal` (including `extra_json`) with `FORBIDDEN_SECRET_FIELD` without quoting secret values. In the GUI, `SecretPassphraseField` displays `"●"` bullets while intercepting `Cut` (`Cut -> Backspace`) so masked passphrases are never copied to the OS clipboard.
+- **Documented runtime caveats:** Because Blood `0.0.26` `str` values and platform UI text events (`ui.FieldChange`, AppKit `NSTextInputClient`, Wayland/X11 text-input, Win32 IMM32/TSF IME composition buffers, and terminal stdin pipe reads) pass through standard heap allocations managed by the OS and Blood runtime before reaching `SecretBuf`, user-space `sodium_memzero` cannot guarantee erasure of transient copies held inside OS input-method servers, allocator free fragments from prior string growth, CPU registers/stack spills, or unencrypted OS swap/hibernation files.
+
+### 8.6 `BGAT` v2 Protected UI Responsiveness & Async Argon2id Benchmark (`n = 32` Warm Iterations, Apple Silicon Mac)
+
+Measured on Apple Silicon Mac (`./build/bglyph-ui-bench`, `25` active rules + mixed `BGAT` v2 project with protected `item-01` WAV [`1 MiB`], protected `item-02` PDF, and unprotected `item-03` TXT), strictly separating **UI Frame Latency** (`Event → gui_update + worker enqueue + ui.Scene.step_with(gui_draw)`) from **Background Worker Completion** (`Argon2id13 64 MiB ops=2` + `XChaCha20-Poly1305` + disk reload verification):
+
+| `BGAT` v2 Scenario | UI Frame Latency (`p50` / `p95` / `max` or single enqueue) | Frames `> 16.7 ms` / `> 50 ms` / `> 100 ms` | UI-Thread Attachment I/O (`reads` / `sha256` / `crypto` / `woff2`) | Background Worker Completion |
+|---|---:|---:|---:|---:|
+| **`P1` Interactive Edits on Protected Project** (rule typing, tab/output switches, scroll, glyph preview) | **`0.24` / `0.51` / `0.94 ms`** | **`0` / `0` / `0`** | **`0` / `0` / `0` / `0`** | Live TTF preview only (`0` KDF/AEAD) |
+| **`P2` Async `BGAT` v2 Export** (`2×` Argon2id13 encrypt + single `BGAT` v2 + TTF & WOFF2 disk reload & `4×` Argon2id13 decrypt-verify) | **`0.44 ms`** | **`0` / `0` / `0`** | **`0` / `0` / `0` / `0`** | `2040.23 ms` (`6×` 64 MiB Argon2id + WOFF2 Brotli) |
+| **`P3` Standalone `BGAT` v2 WOFF2 Open** (opens immediately in `Locked` state, `0` KDF prompts) | **`0.28 ms`** | **`0` / `0` / `0`** | **`0` / `0` / `0` / `0`** | `15.57 ms` |
+| **`P4` Standalone `BGAT` v2 WOFF2 Selective Extract `item-01`** (`1×` Argon2id13 64 MiB + AEAD auth + atomic commit; `item-02` untouched) | **`0.27 ms`** | **`0` / `0` / `0`** | **`0` / `0` / `0` / `0`** | **`83.15 ms`** |
+
+- **UI responsiveness target achieved with wide margin:** Interactive editing on a passphrase-protected project runs at **`p95 = 0.51 ms`** (`<= 50 ms` target by ~98×, `0` frames `> 16.7 ms`, `0` stalls `> 100 ms`) with **`0` attachment disk reads, `0` SHA-256 hashes, `0` Argon2id/AEAD operations, and `0` WOFF2 builds** on the UI thread, while single-item Argon2id13 (`64 MiB, ops=2, parallelism=1`) decryption completes asynchronously on the background worker in **`~83 ms`** with a **`0.27 ms`** UI submit frame.
+- **Zero-dependency client-side browser reference (`examples/browser-unlocker/`):** Because `BGAT` v1/v2 relies strictly on documented binary layouts and standard `Argon2id` v1.3 + `XChaCha20-Poly1305` IETF + `SHA-256`, `examples/browser-unlocker/bgat-unlocker.js` provides an independent, zero-CDN pure-JavaScript (Web Worker) reader/unlocker verified bit-for-bit against `bglyph`-built `.ttf` (`inspectFont`: `~1.2 ms`, `Argon2id` 64 MiB unlock: `~530 ms`) and `.woff2` (`inspectFont`: `~1.8 ms`, `Argon2id` 64 MiB unlock: `~520 ms`) artifacts so story creators can embed offline unlocking directly inside static web pages.

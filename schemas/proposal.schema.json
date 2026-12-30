@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "const": 1
+      "enum": [1, 2]
     },
     "proposalId": {
       "type": "string",
@@ -40,6 +40,7 @@
           "ruleId": { "type": "string", "minLength": 1 },
           "attachmentId": { "type": "string", "minLength": 1 },
           "expectedSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "protectionRemoved": { "type": "boolean" },
           "before": { "type": ["object", "null"] },
           "after": { "type": ["object", "null"] }
         }
@@ -47,6 +48,22 @@
     },
     "diagnostics": {
       "type": "array"
+    }
+  },
+  "propertyNames": {
+    "not": {
+      "enum": [
+        "passphrase",
+        "passphrases",
+        "password",
+        "passwords",
+        "secret",
+        "secrets",
+        "key",
+        "keys",
+        "decryptionKey",
+        "encryptionKey"
+      ]
     }
   },
   "additionalProperties": true

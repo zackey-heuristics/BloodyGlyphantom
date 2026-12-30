@@ -2173,44 +2173,183 @@ priv fn compile_project_ttf_cached_inner(
     })
 }
 
+/// Validates `passphrases` against `proj.attachments` (`new` role required for every `"passphrase"` attachment,
+/// rejecting missing passphrases, `current` role, or passphrases supplied for unprotected/unknown IDs)
+/// and builds `ContainerBuildItem` specifications from the project's on-disk attachment snapshot.
+pub fn load_and_prepare_project_build_items(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    passphrases: view bglyph.attachments.PassphraseMap,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> (Vec<bglyph.attachments.ContainerBuildItem>, u64) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    // Reject extra/unknown IDs or wrong roles (`current` instead of `new`) in `passphrases`
+    for i in 0..passphrases.entries.len() {
+        let pid = passphrases.entries[i].0.clone()
+        if passphrases.entries.get_view(i) is .Some(pv) {
+            if pv.1.has_current || !pv.1.has_new {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_PASSPHRASE_ROLE",
+                    rule_id: pid.clone(),
+                    field: "passphrases",
+                    message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["build/export expects only 'new' passphrase for '$pid'"]),
+                    suggestion: "",
+                })
+            }
+        }
+        let found_prot = false
+        for a in proj.attachments {
+            if a.id == pid && a.protection == .Passphrase {
+                found_prot = true
+                break
+            }
+        }
+        if !found_prot {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "UNEXPECTED_PASSPHRASE_ID",
+                rule_id: pid.clone(),
+                field: "passphrases",
+                message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["attachment '$pid' is not configured with protection=\"passphrase\""]),
+                suggestion: "",
+            })
+        }
+    }
+
+    if proj.attachments.is_empty() {
+        return ([], 0u64)
+    }
+
+    // Check upfront that every protected attachment has a non-empty `new` passphrase (never falling back to plaintext!)
+    for a in proj.attachments {
+        if a.protection == .Passphrase {
+            match passphrases.get_new_view(a.id.clone()) {
+                .Some(np) => {
+                    if np.is_empty() {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "EMPTY_PASSPHRASE",
+                            rule_id: a.id.clone(),
+                            field: "passphrase",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_empty", [a.id.clone()]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.pass_empty.fix"),
+                        })
+                    }
+                },
+                .None => {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "PASSPHRASE_REQUIRED",
+                        rule_id: a.id.clone(),
+                        field: "passphrase",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_required", [a.id.clone(), "new"]),
+                        suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                    })
+                },
+            }
+        }
+    }
+
+    let att_inputs = load_and_validate_project_attachments(
+        project_dir,
+        proj,
+        limits,
+        lang,
+        mut diags,
+    )
+    if bglyph.model.has_errors(diags) {
+        return ([], 0u64)
+    }
+
+    let prot_by_id: Map<str, bglyph.attachments.AttachmentProtectionMode> = Map.with_capacity(proj.attachments.len())
+    for a in proj.attachments {
+        prot_by_id.insert(a.id.clone(), a.protection)
+    }
+
+    let build_items: Vec<bglyph.attachments.ContainerBuildItem> = Vec.with_capacity(att_inputs.len())
+    let total_plain_bytes: u64 = 0
+    for inp in move att_inputs {
+        total_plain_bytes += inp.data.len()
+        let pm = (try prot_by_id.get(inp.id.clone())).ok() ?? .None
+        match pm {
+            .None => {
+                build_items.push(.Plain {
+                    id: inp.id,
+                    name: inp.name,
+                    data: inp.data,
+                })
+            },
+            .Passphrase => {
+                if passphrases.get_new_view(inp.id.clone()) is .Some(np) {
+                    build_items.push(.EncryptNew {
+                        id: inp.id,
+                        name: inp.name,
+                        data: inp.data,
+                        passphrase: np.clone_secret(),
+                    })
+                } else {
+                    bglyph.attachments.wipe_container_build_items(mut build_items)
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "PASSPHRASE_REQUIRED",
+                        rule_id: inp.id.clone(),
+                        field: "passphrase",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_required", [inp.id, "new"]),
+                        suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                    })
+                    return ([], 0u64)
+                }
+            },
+        }
+    }
+    (move build_items, total_plain_bytes)
+}
+
 priv fn finalize_and_write_distribution(
     project_dir: str,
     proj: view bglyph.model.Project,
     move compiled_ttf: CompiledTtf,
-    att_inputs: [bglyph.attachments.AttachmentInput],
+    move build_items: Vec<bglyph.attachments.ContainerBuildItem>,
+    att_total_bytes: u64,
     out_dir: str,
     want_ttf: bool,
     want_woff2: bool,
     limits: view bglyph.attachments.AttachmentLimits,
     lang: bglyph.i18n.Lang,
-) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let diags = compiled_ttf.diagnostics
-    let att_total_bytes: u64 = 0
-    for a in att_inputs {
-        att_total_bytes += a.data.len()
-    }
+    let att_count = build_items.len()
 
-    // 1. Embed BGAT attachments into the compiled TTF once
-    let final_ttf: Vec<u8> = if att_inputs.is_empty() {
-        compiled_ttf.ttf_bytes
-    } else {
-        match bglyph.attachments.embed_attachments_into_ttf_bytes(compiled_ttf.ttf_bytes, att_inputs, limits, lang) {
-            .Ok(pair) => {
-                for d in move pair.1 { diags.push(move d) }
-                pair.0
-            },
-            .Err(errs) => {
-                for d in move errs { diags.push(move d) }
-                return .Err(diags)
-            },
+    // 1. Embed BGAT (v1 if all Plain, v2 if >=1 protected, omitted if empty) into the compiled TTF once
+    let (final_ttf, expected_checks): (Vec<u8>, Vec<bglyph.attachments.ExpectedWrittenAttachmentCheck>) =
+        if build_items.is_empty() {
+            (compiled_ttf.ttf_bytes, [])
+        } else {
+            match bglyph.attachments.embed_build_items_into_ttf_bytes(
+                compiled_ttf.ttf_bytes,
+                move build_items,
+                limits,
+                lang,
+            ) {
+                .Ok(triple) => {
+                    for d in move triple.2 { diags.push(move d) }
+                    (triple.0, triple.1)
+                },
+                .Err(errs) => {
+                    for d in move errs { diags.push(move d) }
+                    return .Err(diags)
+                },
+            }
         }
-    }
 
-    // 2. Encode WOFF2 directly from that attachment-bearing TTF (never embedding twice!)
+    // 2. Encode WOFF2 directly from that attachment-bearing TTF (sharing the exact same BGAT table!)
     let woff2_bytes: Vec<u8> = if want_woff2 {
         match try bglyph.woff2.encode_woff2(final_ttf) {
             .Ok(w2) => w2,
             .Err(err) => {
+                bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Error,
                     code: "WOFF2_ENCODE_ERROR",
@@ -2228,6 +2367,7 @@ priv fn finalize_and_write_distribution(
 
     // 3. Write requested font files & base-font license files (never copying raw attachment source files!)
     if (try std.sys.Fs.make_dir_all(out_dir.clone())).is_err() {
+        bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
         diags.push(bglyph.model.Diagnostic {
             severity: .Error,
             code: "DIST_DIR_FAILED",
@@ -2247,6 +2387,7 @@ priv fn finalize_and_write_distribution(
     if want_ttf {
         let p = bglyph.model.host_join(out_dir.clone(), "$stem.ttf")
         if (try std.sys.Fs.write_atomic(p.clone(), final_ttf)).is_err() {
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
             diags.push(bglyph.model.Diagnostic {
                 severity: .Error,
                 code: "FONT_WRITE_FAILED",
@@ -2264,6 +2405,7 @@ priv fn finalize_and_write_distribution(
     if want_woff2 {
         let p = bglyph.model.host_join(out_dir.clone(), "$stem.woff2")
         if (try std.sys.Fs.write_atomic(p.clone(), woff2_bytes)).is_err() {
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
             diags.push(bglyph.model.Diagnostic {
                 severity: .Error,
                 code: "FONT_WRITE_FAILED",
@@ -2286,26 +2428,30 @@ priv fn finalize_and_write_distribution(
         }
     }
 
-    // 4. Reload written font files from disk and verify every attachment's ID, stored name, length, & SHA-256!
+    // 4. Reload written font files from disk and verify every attachment (decrypting newly encrypted items
+    //    and comparing against original source name, byte length, & SHA-256!)
     if ttf_written_path is .Some(tp) {
-        if bglyph.attachments.verify_written_font_attachments_on_disk(tp, att_inputs, limits, lang) is .Err(vdiags) {
+        if bglyph.attachments.verify_written_font_attachments_v2_on_disk(tp, expected_checks, limits, lang) is .Err(vdiags) {
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
             for vd in move vdiags { diags.push(move vd) }
             return .Err(diags)
         }
     }
     if woff2_written_path is .Some(wp) {
-        if bglyph.attachments.verify_written_font_attachments_on_disk(wp, att_inputs, limits, lang) is .Err(vdiags) {
+        if bglyph.attachments.verify_written_font_attachments_v2_on_disk(wp, expected_checks, limits, lang) is .Err(vdiags) {
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
             for vd in move vdiags { diags.push(move vd) }
             return .Err(diags)
         }
     }
+    bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
 
     .Ok(ExportDistributionOutcome {
         ttf_path: ttf_written_path,
         woff2_path: woff2_written_path,
         ttf_bytes_len: if want_ttf { final_ttf.len() } else { 0u64 },
         woff2_bytes_len: woff2_bytes.len(),
-        attachment_count: att_inputs.len(),
+        attachment_count: att_count,
         attachment_total_bytes: att_total_bytes,
         active_rule_count: compiled_ttf.active_rule_count,
         appended_glyph_count: compiled_ttf.appended_glyph_count,
@@ -2316,23 +2462,33 @@ priv fn finalize_and_write_distribution(
 }
 
 /// Shared export core used by `bglyph build` (`--format ttf`, `--format woff2`, `--format ttf,woff2`).
-pub fn export_project_distribution(
+pub fn export_project_distribution_with_passphrases(
     project_dir: str,
     proj: view bglyph.model.Project,
+    passphrases: view bglyph.attachments.PassphraseMap,
     out_dir: str,
     want_ttf: bool,
     want_woff2: bool,
     limits: view bglyph.attachments.AttachmentLimits,
     lang: bglyph.i18n.Lang,
-) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let diags: Vec<bglyph.model.Diagnostic> = []
-    let att_inputs = load_and_validate_project_attachments(project_dir.clone(), proj, limits, lang, mut diags)
+    let (build_items, att_total_bytes) = load_and_prepare_project_build_items(
+        project_dir.clone(),
+        proj,
+        passphrases,
+        limits,
+        lang,
+        mut diags,
+    )
     if bglyph.model.has_errors(diags) {
+        bglyph.attachments.wipe_container_build_items(mut build_items)
         return .Err(diags)
     }
     let compiled_ttf = match compile_project_ttf(project_dir.clone(), proj, lang) {
         .Ok(c) => c,
         .Err(cdiags) => {
+            bglyph.attachments.wipe_container_build_items(mut build_items)
             for d in move cdiags { diags.push(move d) }
             return .Err(diags)
         },
@@ -2341,7 +2497,30 @@ pub fn export_project_distribution(
         project_dir,
         proj,
         move compiled_ttf,
-        att_inputs,
+        move build_items,
+        att_total_bytes,
+        out_dir,
+        want_ttf,
+        want_woff2,
+        limits,
+        lang,
+    )
+}
+
+pub fn export_project_distribution(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    out_dir: str,
+    want_ttf: bool,
+    want_woff2: bool,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let empty_pm = bglyph.attachments.PassphraseMap.empty()
+    export_project_distribution_with_passphrases(
+        project_dir,
+        proj,
+        empty_pm,
         out_dir,
         want_ttf,
         want_woff2,
@@ -2351,6 +2530,52 @@ pub fn export_project_distribution(
 }
 
 /// Shared export core variant reusing an interactive worker's `CompileCache` (used by GUI `execute_export_job`).
+pub fn export_project_distribution_cached_with_passphrases(
+    mut cache: CompileCache,
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    passphrases: view bglyph.attachments.PassphraseMap,
+    out_dir: str,
+    want_ttf: bool,
+    want_woff2: bool,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    let (build_items, att_total_bytes) = load_and_prepare_project_build_items(
+        project_dir.clone(),
+        proj,
+        passphrases,
+        limits,
+        lang,
+        mut diags,
+    )
+    if bglyph.model.has_errors(diags) {
+        bglyph.attachments.wipe_container_build_items(mut build_items)
+        return .Err(diags)
+    }
+    let compiled_ttf = match compile_project_ttf_cached(mut cache, project_dir.clone(), proj, lang) {
+        .Ok(c) => c,
+        .Err(cdiags) => {
+            bglyph.attachments.wipe_container_build_items(mut build_items)
+            for d in move cdiags { diags.push(move d) }
+            return .Err(diags)
+        },
+    }
+    finalize_and_write_distribution(
+        project_dir,
+        proj,
+        move compiled_ttf,
+        move build_items,
+        att_total_bytes,
+        out_dir,
+        want_ttf,
+        want_woff2,
+        limits,
+        lang,
+    )
+}
+
 pub fn export_project_distribution_cached(
     mut cache: CompileCache,
     project_dir: str,
@@ -2360,24 +2585,13 @@ pub fn export_project_distribution_cached(
     want_woff2: bool,
     limits: view bglyph.attachments.AttachmentLimits,
     lang: bglyph.i18n.Lang,
-) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
-    let diags: Vec<bglyph.model.Diagnostic> = []
-    let att_inputs = load_and_validate_project_attachments(project_dir.clone(), proj, limits, lang, mut diags)
-    if bglyph.model.has_errors(diags) {
-        return .Err(diags)
-    }
-    let compiled_ttf = match compile_project_ttf_cached(mut cache, project_dir.clone(), proj, lang) {
-        .Ok(c) => c,
-        .Err(cdiags) => {
-            for d in move cdiags { diags.push(move d) }
-            return .Err(diags)
-        },
-    }
-    finalize_and_write_distribution(
+) -> Result<ExportDistributionOutcome, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let empty_pm = bglyph.attachments.PassphraseMap.empty()
+    export_project_distribution_cached_with_passphrases(
+        mut cache,
         project_dir,
         proj,
-        move compiled_ttf,
-        att_inputs,
+        empty_pm,
         out_dir,
         want_ttf,
         want_woff2,

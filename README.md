@@ -1,6 +1,6 @@
 # BloodyGlyphantom (`bglyph`)
 
-[日本語の説明書はこちら (README.ja.md)](./README.ja.md) | [AI Agent Proposal Guide (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [Architecture & Profiling Log (docs/DESIGN.md)](./docs/DESIGN.md)
+[日本語の説明書はこちら (README.ja.md)](./README.ja.md) | [Story & ARG Web Embedding Manual (docs/STORY_EMBEDDING_GUIDE.md)](./docs/STORY_EMBEDDING_GUIDE.md) | [AI Agent Proposal Guide (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [Architecture & Profiling Log (docs/DESIGN.md)](./docs/DESIGN.md)
 
 **BloodyGlyphantom** (`bglyph`) is a bilingual (English and Japanese) native desktop application and CLI written in **[Blood](https://blood-lang.org/)** for collaboratively authoring static OpenType fonts (`.ttf` and `.woff2`) that react to specific literal words or phrases.
 
@@ -12,7 +12,7 @@ When a player or reader installs or views a document set in a generated font, no
 
 ## License Policy (Important Distinction)
 
-- **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[MIT License](./LICENSE)** (`SPDX-License-Identifier: MIT`). Third-party bundled components retain their respective licenses (`third_party/quirc/LICENSE` under ISC; sample base font `assets/sample/BIZUDGothic-Regular.ttf` under SIL Open Font License 1.1 in `assets/sample/OFL.txt`).
+- **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[MIT License](./LICENSE)** (`SPDX-License-Identifier: MIT`). Third-party bundled components retain their respective licenses (`third_party/libsodium/LICENSE` for `libsodium 1.0.20` under ISC; `third_party/quirc/LICENSE` under ISC; sample base font `assets/sample/BIZUDGothic-Regular.ttf` under SIL Open Font License 1.1 in `assets/sample/OFL.txt`).
 - **Generated Fonts (`.ttf` and `.woff2`):** **Governed by the BASE FONT's license terms—NEVER automatically MIT-licensed.**
   - BloodyGlyphantom preserves the base font's embedded copyright (`name` ID 0), license description (`name` ID 13), and license URL (`name` ID 14) in both TTF and WOFF2 outputs, and attaches required license notices (`OFL.txt` / `FONT_LICENSE_NOTICE.txt`) to the export folder.
   - Before modifying, embedding, or redistributing a generated font, always verify that your base font permits modification and derivative redistribution (and follow any naming rules such as SIL OFL Reserved Font Names). If a base font's license terms are unclear, do **not** assume modification or redistribution is allowed—check the distributor's terms of use or bundled license files. Also verify that you hold rights to any embedded images and text.
@@ -26,7 +26,11 @@ When a player or reader installs or views a document set in a generated font, no
 - **Run-level literal substring matching:** OpenType `GSUB` operates within a single text-shaping run (contiguous characters sharing the same font, script itemization, direction, and style). It does not enforce whole-field exact matching or natural-language semantic understanding, and single triggers do not span across line breaks.
 - **Underlying Unicode text is unchanged:** `GSUB` substitutes glyph IDs during display shaping only. Copy/paste, full-text search, accessibility screen readers, and DOM inspection still see the original Unicode characters.
 - **URLs are visual glyph sequences only:** A `url` rule expands to visual glyphs of the URL string without fetching the network or creating a clickable hyperlink/redirect.
-- **Not for secrets or access control:** Anyone with font inspection tools or `bglyph attachments` can examine `cmap`, `GSUB`, `glyf`, and `BGAT` tables inside distributed `.ttf`/`.woff2` files. Trigger phrases are narrative clues inside a work—**never** extraction passwords. Embedded attachments are openly readable without encryption or cryptographic authenticity guarantees, and standard text editors never auto-play, auto-execute, preview, auto-extract, or transmit attached files over the network. Never embed passwords, secret keys, confidential personal data, or access-control tokens.
+- **Display triggers and decryption passphrases are completely independent:**
+  - OpenType `rules[].input` triggers control visual glyph shaping only (`cmap`/`GSUB`/`glyf` remain public inside the font so standard text editors can render ligatures with zero decryption, extraction, or playback), and `attachments[].ruleIds` is strictly an authoring-time editorial association—never used to auto-fill, infer, sync, or substitute passphrases.
+  - Attachments with `"protection": "none"` (`BGAT` v1 when all attachments are unprotected) are openly readable without a passphrase.
+  - Attachments with `"protection": "passphrase"` (`BGAT` v2) independently authenticate and encrypt each protected item's stored filename, plaintext length, original SHA-256, and file bytes using `libsodium 1.0.20` (`Argon2id13` key derivation + `XChaCha20-Poly1305` AEAD).
+  - **Scope & practical security boundaries:** Protection applies to embedded payloads inside distributed `.ttf`/`.woff2` files—**source assets and `project.json` inside your working project folder remain plaintext**. Public table metadata (`id`, item count, ciphertext length, public KDF/AEAD parameters, and display rule triggers) remains visible; use neutral IDs such as `item-01` and never write secret answers into attachment IDs or display triggers. `BGAT` v2 authenticates individual protected entries rather than preventing attachment removal or whole-font modification. Short words or clues easily guessed from a work have limited brute-force strength, and **forgotten passphrases cannot be recovered** from distributed fonts.
 
 ---
 
@@ -194,21 +198,26 @@ Copy `dist/ArchiveSeven.woff2` into `examples/browser-test/ArchiveSeven.woff2` a
 
 ---
 
-## Embedded Font File Attachments & Extraction (`BGAT` v1)
+## Embedded Font File Attachments & Per-Attachment Passphrase Protection (`BGAT` v1 / v2)
 
-BloodyGlyphantom can embed multiple arbitrary files (`.wav`, `.pdf`, `.bin`, `.png`, extensionless files, 0-byte files, arbitrary binary bytes) directly inside a single `.ttf` or `.woff2` font file (`BGAT` v1 custom OpenType table) without altering text shaping or glyph rendering.
+BloodyGlyphantom can embed multiple arbitrary files (`.wav`, `.pdf`, `.txt`, `.bin`, `.png`, extensionless files, 0-byte files, arbitrary binary bytes) directly inside a single `.ttf` or `.woff2` font file (`BGAT` custom OpenType table) without altering text shaping or glyph rendering, with **optional per-attachment passphrase protection (`BGAT` v2)**.
 
-A recipient who receives **only** that single `.ttf` or `.woff2` file—with **no** `project.json`, **no** original asset folder, **no** external index file, **no** OS font installation, and **no** network connection—can list, verify (SHA-256), and extract selected or all embedded files byte-for-byte via CLI or desktop GUI.
+- **Complete independence from display triggers:** Suppose a single `.ttf` or `.woff2` embeds:
+  - `item-01` (`通報記録.wav`, associated with rule `"最後の通報"` → cassette diagram, protected by passphrase **A**)
+  - `item-02` (`調査報告書.pdf`, associated with the same `"最後の通報"` rule, protected by passphrase **B**)
+  - `item-03` (`案内.txt`, no linked rule, unprotected `"none"`)
+  Typing `"最後の通報"` in a normal text editor shapes the cassette ligature glyph as usual without triggering decryption, extraction, or audio playback. A recipient with **only** the font file can immediately extract `item-03` with no passphrase, extract `item-01` using only **A** (without needing **B** or touching `item-02`; using **A** on `item-02` fails authentication), protect unlinked items, or explicitly assign the same passphrase to multiple items (one item's input is never auto-tried against other items).
+- **Backward-compatible table selection:** `0` attachments omits `BGAT`; all `"none"` emits deterministic **`BGAT` v1** (`version = 1`); one or more `"passphrase"` items emits **`BGAT` v2** (`version = 2`), hiding the stored filename, plaintext length, original SHA-256, and file payload inside per-item authenticated ciphertext (`Argon2id13` + `XChaCha20-Poly1305`).
 
 ### 1. Shortest Guide for Creators
 
-#### Option A: Embed attachments from a project (`project.json` + CLI or GUI)
+#### Option A: Embed unprotected or protected attachments from a project (`project.json` + CLI or GUI)
 
-Add an optional top-level `"attachments"` array to `project.json` (or click **Attachments / 添付ファイル** in `bglyph gui` to pick files, copy external files safely into `assets/attachments/`, edit `id` / stored `name` / optional `ruleIds`, review the pre-export recipient delivery list, and click **Export TTF + WOFF2**):
+Legacy `schemaVersion: 1` projects continue working unchanged (`"protection"` defaults to `"none"`). Enabling passphrase protection on any attachment upgrades `project.json` to `schemaVersion: 2`, where every attachment explicitly declares `"protection": "none"` or `"protection": "passphrase"` (**only policy is saved—passphrases are never stored in `project.json`, proposals, history, or logs, and files inside your working project folder remain plaintext**):
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "font": { "family": "Archive Seven", "base": "assets/base.ttf" },
   "rules": [
     {
@@ -219,71 +228,117 @@ Add an optional top-level `"attachments"` array to `project.json` (or click **At
     }
   ],
   "attachments": [
-    { "id": "call", "path": "assets/attachments/call.wav", "name": "通報記録.wav", "ruleIds": ["call-sign"] },
-    { "id": "report", "path": "assets/attachments/report.pdf", "name": "report.pdf", "ruleIds": ["call-sign"] },
-    { "id": "notes", "path": "assets/attachments/notes.bin", "name": "notes.bin" }
+    {
+      "id": "item-01",
+      "path": "assets/attachments/call.wav",
+      "name": "通報記録.wav",
+      "ruleIds": ["call-sign"],
+      "protection": "passphrase"
+    },
+    {
+      "id": "item-02",
+      "path": "assets/attachments/report.pdf",
+      "name": "調査報告書.pdf",
+      "ruleIds": ["call-sign"],
+      "protection": "passphrase"
+    },
+    {
+      "id": "item-03",
+      "path": "assets/attachments/readme.txt",
+      "name": "案内.txt",
+      "protection": "none"
+    }
   ]
 }
 ```
 
 ```sh
-./build/bglyph build project.json --format ttf,woff2 --out dist --json
-./build/bglyph verify project.json --out dist --json
+# Interactive TTY (prompts with echo disabled + confirmation for each protected ID):
+./build/bglyph build project.json --format ttf,woff2 --out dist
+./build/bglyph verify project.json --out dist
+
+# Non-interactive automation via --passphrases-stdin UTF-8 JSON pipe ("new" for build, "current" for verify):
+cat << 'EOF' | ./build/bglyph build project.json --format ttf,woff2 --out dist --passphrases-stdin --json
+{"item-01":{"new":"午前零時のカセット"},"item-02":{"new":"第七調査室の封蝋"}}
+EOF
+
+cat << 'EOF' | ./build/bglyph verify project.json --out dist --passphrases-stdin --json
+{"item-01":{"current":"午前零時のカセット"},"item-02":{"current":"第七調査室の封蝋"}}
+EOF
 ```
 
-Raw attachment files and `project.json` are **never** copied separately into `dist/`—everything is self-contained inside `dist/ArchiveSeven.ttf` and `dist/ArchiveSeven.woff2`, and `build` automatically reloads each written font from disk to verify every embedded file's SHA-256 before reporting success.
+In `bglyph gui`, open **Attachments / 添付ファイル**, toggle **Protect with passphrase / パスフレーズで保護** (separate from **Linked rules**; enabling protection on a newly auto-named item suggests neutral IDs like `item-01` without renaming custom IDs), and click **Export TTF + WOFF2**—an **Export Passphrases** dialog prompts for `New` + `Confirm` per protected ID with live mismatch/limit indicators, builds `BGAT` once across `.ttf` and `.woff2`, reloads both files from disk, and decrypts newly encrypted items to verify exact byte/SHA-256 roundtrip before finishing.
 
-#### Option B: Add, replace, or remove attachments on any standalone `.ttf` or `.woff2` (no project required)
+#### Option B: Add, protect, re-key, unprotect, replace, or remove attachments on a standalone `.ttf` or `.woff2`
 
 ```sh
-# Add attachments to a standalone .ttf (or .woff2) without modifying the input file
-./build/bglyph attachments add base.ttf --id call --file call.wav --name "通報記録.wav" --out step1.ttf
-./build/bglyph attachments add step1.ttf --id report --file report.pdf --out archive.ttf
+# Interactive TTY (no passphrases on the command line; echo is suppressed automatically):
+./build/bglyph attachments add base.ttf --id item-01 --file call.wav --name "通報記録.wav" --protect --out first.ttf
+./build/bglyph attachments add first.ttf --id item-02 --file report.pdf --name "調査報告書.pdf" --protect --out second.ttf
+./build/bglyph attachments add second.ttf --id item-03 --file readme.txt --name "案内.txt" --out archive.ttf
 
-# Replace an existing ID's bytes (keeps stored name unless --name is specified)
-./build/bglyph attachments replace archive.ttf --id call --file revised.wav --out revised.ttf
+# Replace a protected item (verifies current passphrase, re-encrypts item-01, leaves item-02 untouched without needing B)
+./build/bglyph attachments replace archive.ttf --id item-01 --file revised.wav --out revised.ttf
 
-# Remove an ID (removing the last attachment omits the BGAT table completely)
-./build/bglyph attachments remove revised.ttf --id report --out final.ttf
+# Change passphrase (verifies current passphrase, re-encrypts into a new output font; original font is unchanged)
+./build/bglyph attachments change-passphrase archive.ttf --id item-01 --out changed.ttf
 
-# Re-verify final font before redistribution
-./build/bglyph attachments verify final.ttf --json
+# Unprotect (authenticates current passphrase, writes a new font with item-01 stored in plaintext; emits BGAT v1 if last protected item is unlocked)
+./build/bglyph attachments unprotect changed.ttf --id item-01 --out unlocked.ttf
+
+# Protect an existing unprotected item (or remove an ID by explicit Save-As)
+./build/bglyph attachments protect unlocked.ttf --id item-01 --out relocked.ttf
+./build/bglyph attachments remove relocked.ttf --id item-02 --out trimmed.ttf
 ```
 
-In the desktop GUI, launch `./build/bglyph gui` (no project needed), open **Attachments → Open Font Directly**, pick any `.ttf` or `.woff2`, stage **Add / Replace / Remove** edits, and click **Save Modified Font As...** (existing files are never overwritten in-place).
+In the desktop GUI, open **Attachments → Open Font Directly** on any `.ttf` or `.woff2`: protected items open immediately in **Locked** state without upfront prompts, and you can run **Set Passphrase**, **Change Passphrase**, **Remove Protection** (with an explicit plaintext-output warning prior to saving), **Replace**, **Remove**, and **Save Modified Font As...** without re-entering passphrases for untouched locked siblings.
 
 ### 2. Shortest Guide for Recipients (Font File Only)
 
 #### Via CLI (in an empty directory with only `ArchiveSeven.ttf` or `ArchiveSeven.woff2`)
 
 ```sh
-# 1. List embedded entries (unverified index metadata) and verify SHA-256 integrity
+# 1. List public index metadata (no passphrase needed; protected items show id, protection, and ciphertext length only)
 ./bglyph attachments list ArchiveSeven.ttf --json
-./bglyph attachments verify ArchiveSeven.ttf --json
 
-# 2. Extract specific attachment ID(s) or extract all attachments
-./bglyph attachments extract ArchiveSeven.ttf --id call --out-dir ./selected
-./bglyph attachments extract ArchiveSeven.ttf --all --out-dir ./recovered
+# 2. Extract an unprotected item immediately (no passphrase prompt)
+./bglyph attachments extract ArchiveSeven.ttf --id item-03 --out-dir ./public-files
+
+# 3. Extract or cryptographically verify a specific protected item (prompts only for that ID's passphrase)
+./bglyph attachments extract ArchiveSeven.ttf --id item-01 --out-dir ./recordings
+./bglyph attachments verify ArchiveSeven.ttf --id item-02
+
+# Non-interactive extraction via --passphrases-stdin:
+printf '%s' '{"item-01":{"current":"午前零時のカセット"}}' \
+  | ./bglyph attachments extract ArchiveSeven.ttf --id item-01 --out-dir ./recordings --passphrases-stdin --json
 ```
+
+When extracting multiple IDs or `--all`, `bglyph` authenticates every selected item and checks all post-decryption filenames for collisions **before** committing any file—if any passphrase is missing or wrong, a filename collides, or the operation is cancelled, **zero plaintext files are committed**.
 
 #### Via Native Desktop GUI (no terminal required)
 
 1. Launch `BloodyGlyphantom.app` (or `./bglyph gui ArchiveSeven.ttf` / `./bglyph gui ArchiveSeven.woff2`).
-2. In **Attachments → Open Font Directly**, inspect the verification badge (`Verified`, `No attachments`, `Corrupt`, or `Unsupported format`), attachment count, byte sizes, and click **Copy SHA-256** on any item.
-3. Choose an output folder (via native folder picker or path field), check specific items or use **Extract All**, review the **Pre-Extraction Destination & Collision Review** panel (existing files are never overwritten), and click **Confirm & Extract**.
+2. Protected items appear immediately as **Locked** (showing only public ID, protection mode, and ciphertext size—never fake filenames or hashes), alongside **Unprotected**, **Verified**, and **Error** badges.
+3. Select only the item(s) you want (e.g. `item-03` requires no passphrase; selecting `item-01` prompts only for `item-01` in a masked, Japanese-IME-compatible passphrase modal with show/hide toggle), review the destination folder, and confirm extraction. One-off authentication applies strictly to the active operation and is wiped immediately afterward (a **Verified** badge never bypasses passphrase entry on subsequent actions).
 
-### 3. Attachment Format Scope, Safety Limits, and Third-Party Tools
+#### Via Web Browser Only — No App Installation ([`docs/STORY_EMBEDDING_GUIDE.md`](./docs/STORY_EMBEDDING_GUIDE.md) / [`examples/browser-unlocker/`](./examples/browser-unlocker/README.md))
 
-- **Supported container formats:** Standalone static TrueType `.ttf` and `bglyph`-compatible `.woff2`. Standalone attachment operations (`add`, `replace`, `remove`, `list`, `verify`, `extract`) do not recompile glyphs or `GSUB` and do not require Core Text, `hb-shape`, or a GUI display. If an input `.ttf` carries an OpenType `DSIG` digital signature table, modifying tables invalidates it, so `bglyph` strips `DSIG` and emits an explicit `DSIG_STRIPPED` info diagnostic rather than leaving a broken signature. Unrelated custom tables (such as `BGSA`/`BGSX`) are preserved untouched.
-- **Default untrusted input limits (and environment overrides):**
+For players who do not have `bglyph` installed—or for creators who want to embed an in-universe archive terminal directly inside a story website—see the step-by-step **[Story & ARG Web Embedding Manual (`docs/STORY_EMBEDDING_GUIDE.md`)](./docs/STORY_EMBEDDING_GUIDE.md)** and open [`examples/browser-unlocker/index.html`](./examples/browser-unlocker/index.html) in any modern browser (works offline via `file://` or static hosting with zero external CDNs and zero server communication), or include [`examples/browser-unlocker/bgat-unlocker.js`](./examples/browser-unlocker/bgat-unlocker.js) (`BgatUnlocker.inspectFont` / `BgatUnlocker.extractAttachment`) in your own webpage to inspect and unlock `.ttf` and `.woff2` attachments locally via Web Worker `Argon2id` + `XChaCha20-Poly1305`.
+
+### 3. Passphrase Rules, Safety Limits, and Third-Party Tools
+
+- **Passphrase normalization & limits:** Supports Japanese and English words/sentences, spaces, and symbols. Every input path normalizes to **Unicode NFC** UTF-8 without trimming leading/trailing whitespace, folding ASCII case, or folding fullwidth/halfwidth forms. Empty passphrases are rejected (`EMPTY_PASSPHRASE`), and inputs over **`1,024` UTF-8 bytes** (after NFC) are rejected without truncation (`PASSPHRASE_TOO_LONG`). No CLI flags, environment variables, or project files are accepted for secret passphrases (`--json` or non-TTY invocations without `--passphrases-stdin` fail immediately with `PASSPHRASE_REQUIRED` and the target ID).
+- **Supported container formats:** Standalone static TrueType `.ttf` and `bglyph`-compatible `.woff2`. Standalone attachment operations do not recompile glyphs or `GSUB` and do not require Core Text, `hb-shape`, or a GUI display. Modifying a font with an OpenType `DSIG` table strips the invalidated signature and emits `DSIG_STRIPPED`. Unrelated custom tables (such as `BGSA`/`BGSX`) are preserved untouched.
+- **Default untrusted input & KDF limits (and environment overrides):**
   - Max SFNT tables: `256` (`BGLYPH_MAX_SFNT_TABLES`)
   - Max attachments per font: `256` (`BGLYPH_MAX_ATTACHMENTS`)
   - Max `BGAT` JSON index size: `1 MiB` (`BGLYPH_MAX_BGAT_INDEX_BYTES`)
-  - Max single attachment size: `64 MiB` (`BGLYPH_MAX_SINGLE_ATTACHMENT_BYTES`)
-  - Max total embedded attachments size: `256 MiB` (`BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES`)
+  - Max single attachment plaintext size: `64 MiB` (`BGLYPH_MAX_SINGLE_ATTACHMENT_BYTES`, plus `317`-byte `BGP2`+AEAD ciphertext envelope margin)
+  - Max total attachments plaintext size: `256 MiB` (`BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES`)
   - Max WOFF2 decompressed total size: `512 MiB` (`BGLYPH_MAX_WOFF2_DECOMPRESSED_BYTES`)
-- **Stored filename & extraction protections:** Stored names must be single filenames (no slashes, backslashes, `..`, drive letters, NTFS alternate data streams, control characters, trailing spaces/dots, Windows reserved device names `CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`, or case / Unicode NFC-NFD collisions). Extraction writes strictly to direct children of `--out-dir`, refuses symlink/junction traversal and existing-file overwrites, stages and re-verifies SHA-256 in same-directory temporary files before atomic hard-link commit, and explicitly reports partial completion if cancelled mid-batch.
-- **Third-party font subsetters (`fontTools`):** Tools such as `pyftsubset` drop unknown custom tables by default. To preserve `BGAT` when subsetting, pass `--no-subset-tables+=BGAT` (or `--passthrough-tables`), and always run `bglyph attachments verify <final.ttf|final.woff2> --json` on the final artifact before redistribution.
+  - Pinned Argon2id13 output parameters: `ops = 2`, `memKib = 65536` (`64 MiB`), `parallelism = 1`; untrusted font KDF ceilings default to `ops <= 6` (`BGLYPH_MAX_KDF_OPS`, hard cap `16`) and `memKib <= 262144` (`256 MiB`, `BGLYPH_MAX_KDF_MEM_KIB`, hard cap `512 MiB`) with serialized derivation concurrency (`1`).
+- **Stored filename & extraction protections:** Stored names (both public `"none"` and decrypted `"passphrase"` names) must be single filenames (no slashes, backslashes, `..`, drive letters, NTFS alternate data streams, control characters, trailing spaces/dots, Windows reserved device names `CON`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`, or case / Unicode NFC-NFD collisions). Extraction writes strictly to direct children of `--out-dir`, refuses symlink/junction traversal and existing-file overwrites, verifies every selected payload before committing, and rolls back cleanly on error or cancellation.
+- **Third-party font subsetters (`fontTools`):** Tools such as `pyftsubset` drop unknown custom tables by default. To preserve `BGAT` when subsetting, pass `--no-subset-tables+=BGAT` (or `--passthrough-tables`), and always run `bglyph attachments verify <final.ttf|final.woff2>` on the final artifact before redistribution.
 
 ---
 

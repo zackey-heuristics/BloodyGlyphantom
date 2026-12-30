@@ -73,6 +73,7 @@ pub struct ProjectAttachment {
     pub path: str
     pub name: str
     pub rule_ids: Vec<str>
+    pub protection: bglyph.attachments.AttachmentProtectionMode
     pub extra_json: Vec<(str, str)>
 }
 
@@ -204,6 +205,119 @@ priv fn err_diag(code: str, rule_id: str, field: str, message: str) -> Diagnosti
     }
 }
 
+/// Checks if a JSON property name attempts to store a secret passphrase, password, or cryptographic key.
+pub fn is_forbidden_secret_field_name(key: str) -> bool {
+    let norm = ""
+    for ch in key.chars() {
+        let u: u32 = ch
+        if u == 0x5F || u == 0x2D {
+            continue
+        }
+        if u >= 0x41 && u <= 0x5A {
+            let b: [u8; 1] = [(u + 32).to_u8()]
+            if (try std.text.from_utf8_slice(b)).ok() is .Some(s) {
+                norm.push(s)
+            }
+        } else if u <= 0x7F {
+            let b: [u8; 1] = [u.to_u8()]
+            if (try std.text.from_utf8_slice(b)).ok() is .Some(s) {
+                norm.push(s)
+            }
+        } else {
+            return false
+        }
+    }
+    norm == "passphrase"
+        || norm == "passphrases"
+        || norm == "password"
+        || norm == "passwords"
+        || norm == "secret"
+        || norm == "secrets"
+        || norm == "key"
+        || norm == "keys"
+        || norm == "decryptionkey"
+        || norm == "encryptionkey"
+        || norm == "passphrasehash"
+        || norm == "passwordhash"
+        || norm == "derivedkey"
+        || norm == "rawkey"
+        || norm == "aeadkey"
+        || norm == "currentpassphrase"
+        || norm == "newpassphrase"
+}
+
+/// Recursively scans a JSON value tree and rejects any forbidden secret-bearing field names
+/// WITHOUT quoting or inspecting their values.
+pub fn reject_forbidden_secret_fields_in_json(
+    val: view std.json.Value,
+    field_path: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), Diagnostic> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let child_path = if field_path.is_empty() { k.clone() } else { "$field_path.$k" }
+                if is_forbidden_secret_field_name(k.clone()) {
+                    return .Err(Diagnostic {
+                        severity: .Error,
+                        code: "FORBIDDEN_SECRET_FIELD",
+                        rule_id: "",
+                        field: child_path,
+                        message: bglyph.i18n.fmt(lang, "diag.forbidden_secret_field", [k.clone()]),
+                        suggestion: "",
+                    })
+                }
+                match reject_forbidden_secret_fields_in_json(values.get(i), child_path, lang) {
+                    .Ok(_) => {},
+                    .Err(d) => return .Err(d),
+                }
+            }
+        },
+        _ => {
+            if val.is_array() {
+                for i in 0..val.len() {
+                    if val.at_view(i) is .Some(item_v) {
+                        let child_path = if field_path.is_empty() { "[$i]" } else { "$field_path[$i]" }
+                        match reject_forbidden_secret_fields_in_json(item_v, child_path, lang) {
+                            .Ok(_) => {},
+                            .Err(d) => return .Err(d),
+                        }
+                    }
+                }
+            }
+        },
+    }
+    .Ok(())
+}
+
+/// Rejects duplicate JSON object keys on security-sensitive configuration objects.
+pub fn check_no_duplicate_object_keys(
+    val: view std.json.Value,
+    field_path: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), Diagnostic> {
+    match val {
+        .Object { keys, .. } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                let k = keys.get(i).clone()
+                if !seen.insert(k.clone()) {
+                    let fp = if field_path.is_empty() { k.clone() } else { "$field_path.$k" }
+                    return .Err(err_diag(
+                        "DUPLICATE_JSON_KEY",
+                        "",
+                        fp.clone(),
+                        bglyph.i18n.fmt(lang, "err.json_parse", [fp, "duplicate JSON property key"]),
+                    ))
+                }
+            }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
 pub fn parse_rule_output_value(
     val: view std.json.Value,
     rule_id: str,
@@ -326,14 +440,20 @@ pub fn parse_rule_value(val: view std.json.Value, idx_label: str, lang: bglyph.i
     .Ok(Rule { id, enabled, input, output, extra_json: move extras })
 }
 
-pub fn parse_attachment_value(
+pub fn parse_attachment_value_with_policy(
     val: view std.json.Value,
+    schema_version: u64,
+    require_explicit_protection: bool,
+    allow_protection_key: bool,
     idx_label: str,
     lang: bglyph.i18n.Lang,
 ) -> Result<ProjectAttachment, Diagnostic> {
     if !val.is_object() {
         return .Err(err_diag("INVALID_SCHEMA", "", idx_label, bglyph.i18n.fmt(lang, "err.json_parse", [idx_label.clone(), "expected attachment object"])))
     }
+    reject_forbidden_secret_fields_in_json(val, idx_label.clone(), lang)?
+    check_no_duplicate_object_keys(val, idx_label.clone(), lang)?
+
     let .Some(id_v) = val.get_view("id") else {
         return .Err(err_diag("MISSING_FIELD", "", "$idx_label.id", bglyph.i18n.fmt(lang, "err.missing_arg", ["$idx_label.id"])))
     }
@@ -382,24 +502,100 @@ pub fn parse_attachment_value(
         }
     }
 
-    let extras = collect_unknown_fields(val, ["id", "path", "name", "ruleIds"])
+    let protection: bglyph.attachments.AttachmentProtectionMode = if val.get_view("protection") is .Some(prot_v) {
+        if !allow_protection_key {
+            return .Err(Diagnostic {
+                severity: .Error,
+                code: "SCHEMA_V1_PROTECTION_FORBIDDEN",
+                rule_id: id.clone(),
+                field: "$idx_label.protection",
+                message: bglyph.i18n.fmt(lang, "diag.schema_v1_protection", [id]),
+                suggestion: bglyph.i18n.tr(lang, "diag.schema_v1_protection.fix"),
+            })
+        }
+        let .Some(prot_s) = prot_v.as_str() else {
+            return .Err(Diagnostic {
+                severity: .Error,
+                code: "INVALID_ATTACHMENT_PROTECTION",
+                rule_id: id.clone(),
+                field: "$idx_label.protection",
+                message: bglyph.i18n.fmt(lang, "diag.invalid_protection", [prot_v.encode(), id]),
+                suggestion: bglyph.i18n.tr(lang, "diag.schema_v2_missing_prot.fix"),
+            })
+        }
+        let .Some(pm) = bglyph.attachments.AttachmentProtectionMode.parse_opt(prot_s.clone()) else {
+            return .Err(Diagnostic {
+                severity: .Error,
+                code: "INVALID_ATTACHMENT_PROTECTION",
+                rule_id: id.clone(),
+                field: "$idx_label.protection",
+                message: bglyph.i18n.fmt(lang, "diag.invalid_protection", [prot_s, id]),
+                suggestion: bglyph.i18n.tr(lang, "diag.schema_v2_missing_prot.fix"),
+            })
+        }
+        if schema_version < 2 && pm == .Passphrase {
+            return .Err(Diagnostic {
+                severity: .Error,
+                code: "SCHEMA_V1_PROTECTION_FORBIDDEN",
+                rule_id: id.clone(),
+                field: "$idx_label.protection",
+                message: bglyph.i18n.fmt(lang, "diag.schema_v1_protection", [id]),
+                suggestion: bglyph.i18n.tr(lang, "diag.schema_v1_protection.fix"),
+            })
+        }
+        pm
+    } else {
+        if require_explicit_protection {
+            return .Err(Diagnostic {
+                severity: .Error,
+                code: "MISSING_ATTACHMENT_PROTECTION",
+                rule_id: id.clone(),
+                field: "$idx_label.protection",
+                message: bglyph.i18n.fmt(lang, "diag.schema_v2_missing_prot", [id]),
+                suggestion: bglyph.i18n.tr(lang, "diag.schema_v2_missing_prot.fix"),
+            })
+        }
+        .None
+    }
+
+    let extras = collect_unknown_fields(val, ["id", "path", "name", "ruleIds", "protection"])
     .Ok(ProjectAttachment {
         id,
         path,
         name,
         rule_ids: move rule_ids,
+        protection,
         extra_json: move extras,
     })
 }
 
-/// Parses `project.json` text strictly per schemaVersion 1 while preserving unknown fields.
+pub fn parse_attachment_value(
+    val: view std.json.Value,
+    idx_label: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<ProjectAttachment, Diagnostic> {
+    parse_attachment_value_with_policy(val, 2, false, true, idx_label, lang)
+}
+
+/// Parses `project.json` text strictly per schemaVersion 1 or 2 while preserving non-secret unknown fields.
 pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<Project, Diagnostic> {
+    parse_project_json_with_max_schema(text, source_name, 2, lang)
+}
+
+pub fn parse_project_json_with_max_schema(
+    text: str,
+    source_name: str,
+    max_schema_version: u64,
+    lang: bglyph.i18n.Lang,
+) -> Result<Project, Diagnostic> {
     let root = std.json.Value.parse(text) catch {
         _ => return .Err(err_diag("INVALID_JSON", "", "", bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "malformed JSON syntax"]))),
     }
     if !root.is_object() {
         return .Err(err_diag("INVALID_SCHEMA", "", "", bglyph.i18n.fmt(lang, "err.json_parse", [source_name.clone(), "top-level value must be an object"])))
     }
+    reject_forbidden_secret_fields_in_json(root, "", lang)?
+    check_no_duplicate_object_keys(root, "", lang)?
 
     let .Some(sv_v) = root.get_view("schemaVersion") else {
         return .Err(Diagnostic {
@@ -421,7 +617,7 @@ pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -
             suggestion: bglyph.i18n.tr(lang, "diag.schema_version.fix"),
         })
     }
-    if sv != 1 {
+    if sv < 1 || sv.to_u64() > max_schema_version {
         return .Err(Diagnostic {
             severity: .Error,
             code: "UNSUPPORTED_SCHEMA_VERSION",
@@ -431,6 +627,7 @@ pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -
             suggestion: bglyph.i18n.tr(lang, "diag.schema_version.fix"),
         })
     }
+    let sv_u64 = sv.to_u64()
 
     let .Some(font_v) = root.get_view("font") else {
         return .Err(Diagnostic {
@@ -540,7 +737,14 @@ pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -
         }
         for i in 0..atts_v.len() {
             if atts_v.at_view(i) is .Some(av) {
-                let parsed_att = match parse_attachment_value(av, "attachments[$i]", lang) {
+                let parsed_att = match parse_attachment_value_with_policy(
+                    av,
+                    sv_u64,
+                    sv_u64 >= 2,
+                    true,
+                    "attachments[$i]",
+                    lang,
+                ) {
                     .Ok(a) => a,
                     .Err(d) => return .Err(d),
                 }
@@ -551,7 +755,7 @@ pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -
 
     let proj_extras = collect_unknown_fields(root, ["schemaVersion", "font", "rules", "attachments"])
     .Ok(Project {
-        schema_version: 1,
+        schema_version: sv_u64,
         font: FontConfig { family, base, extra_json: move font_extras },
         rules: move rules,
         attachments: move attachments,
@@ -609,7 +813,34 @@ pub fn write_rule_json(mut w: std.json.Writer, r: view Rule) {
     }
 }
 
-pub fn write_attachment_json(mut w: std.json.Writer, a: view ProjectAttachment) {
+/// Computes the effective project `schemaVersion` (`1` for legacy unprotected v1 projects;
+/// automatically upgrades to `2` once any attachment sets `protection: "passphrase"` or `proj.schema_version >= 2`).
+pub fn effective_project_schema_version(proj: view Project) -> u64 {
+    if proj.schema_version >= 2 {
+        return 2
+    }
+    for a in proj.attachments {
+        if a.protection == .Passphrase {
+            return 2
+        }
+    }
+    1
+}
+
+pub fn project_has_protected_attachments(proj: view Project) -> bool {
+    for a in proj.attachments {
+        if a.protection == .Passphrase {
+            return true
+        }
+    }
+    false
+}
+
+pub fn write_attachment_json_for_schema(
+    mut w: std.json.Writer,
+    a: view ProjectAttachment,
+    schema_version: u64,
+) {
     w.object { mut w =>
         w.field_str("id", a.id)
         w.field_str("path", a.path)
@@ -622,16 +853,25 @@ pub fn write_attachment_json(mut w: std.json.Writer, a: view ProjectAttachment) 
                 }
             }
         }
+        if schema_version >= 2 || a.protection == .Passphrase {
+            w.field_str("protection", a.protection.as_str())
+        }
         for ex in a.extra_json {
             let _ = try w.field_raw(ex.0, ex.1)
         }
     }
 }
 
+pub fn write_attachment_json(mut w: std.json.Writer, a: view ProjectAttachment) {
+    let sv: u64 = if a.protection == .Passphrase { 2 } else { 1 }
+    write_attachment_json_for_schema(mut w, a, sv)
+}
+
 pub fn encode_project_compact(proj: view Project) -> str {
+    let eff_sv = effective_project_schema_version(proj)
     let w = std.json.Writer.new()
     w.object { mut w =>
-        w.field_u64("schemaVersion", proj.schema_version)
+        w.field_u64("schemaVersion", eff_sv)
         w.key("font")
         w.object { mut w =>
             w.field_str("family", proj.font.family)
@@ -650,7 +890,7 @@ pub fn encode_project_compact(proj: view Project) -> str {
             w.key("attachments")
             w.array { mut w =>
                 for a in proj.attachments {
-                    write_attachment_json(mut w, a)
+                    write_attachment_json_for_schema(mut w, a, eff_sv)
                 }
             }
         }

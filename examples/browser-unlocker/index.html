@@ -1,0 +1,754 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BloodyGlyphantom — ブラウザ単体フォント添付解錠リファレンス (BGAT v1 / v2)</title>
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="topbar-title-group">
+        <h1 id="ui-title">フォント添付資料 解錠台帳</h1>
+        <p class="topbar-sub" id="ui-subtitle">
+          配布フォント（.ttf / .woff2）内の BGAT v1 / v2 添付資料を、外部通信なしでブラウザ内のみで検査・復号します。
+        </p>
+      </div>
+      <div class="topbar-controls" role="group" aria-label="Language">
+        <button type="button" class="btn btn-sm btn-lang" id="lang-ja" aria-pressed="true">日本語</button>
+        <button type="button" class="btn btn-sm btn-lang" id="lang-en" aria-pressed="false">English</button>
+      </div>
+    </header>
+
+    <noscript>
+      <div class="notice-bar is-error">
+        BGAT v1 / v2 添付ファイルのローカル検査・Argon2id 復号にはブラウザの JavaScript を有効にしてください（外部サーバー通信は行いません）。
+      </div>
+    </noscript>
+
+    <section class="intake-band" aria-labelledby="intake-heading">
+      <div class="drop-zone" id="drop-zone" tabindex="0" role="region" aria-labelledby="intake-heading">
+        <div>
+          <h2 id="intake-heading">対象フォントを読み込む</h2>
+          <p class="section-caption" id="intake-hint">
+            ここに .ttf または .woff2 ファイルをドロップするか、ファイルを選択してください。ファイルは端末外へ送信されません。
+          </p>
+        </div>
+        <div class="drop-actions">
+          <input type="file" id="font-file-input" class="file-input-hidden" accept=".ttf,.woff2,font/ttf,font/woff2">
+          <button type="button" class="btn btn-primary" id="btn-pick-font">フォントを選択</button>
+          <button type="button" class="btn" id="btn-try-adjacent" hidden>同階層の ArchiveSeven.woff2 を開く</button>
+          <button type="button" class="btn" id="btn-clear-font" disabled>閉じる</button>
+        </div>
+      </div>
+
+      <aside class="meta-summary" aria-labelledby="summary-heading">
+        <h2 id="summary-heading">読み込み状態</h2>
+        <dl class="fact-dl">
+          <dt id="lbl-file">ファイル名</dt>
+          <dd class="num" id="val-file">—</dd>
+          <dt id="lbl-format">コンテナ形式</dt>
+          <dd class="num" id="val-format">—</dd>
+          <dt id="lbl-bgat">BGAT テーブル版</dt>
+          <dd class="num" id="val-bgat">—</dd>
+          <dt id="lbl-count">格納添付数</dt>
+          <dd class="num" id="val-count">0</dd>
+          <dt id="lbl-bytes">格納領域合計</dt>
+          <dd class="num" id="val-bytes">0 B</dd>
+        </dl>
+      </aside>
+    </section>
+
+    <div class="notice-bar" id="global-notice" role="status" aria-live="polite" hidden></div>
+
+    <section class="sheet-section" aria-labelledby="ledger-heading">
+      <div class="section-head">
+        <h2 id="ledger-heading">格納添付台帳</h2>
+        <p class="section-caption" id="ledger-caption">
+          保護なし項目は即時保存でき、ロック中項目は該当 ID のパスフレーズのみで個別に解錠されます。
+        </p>
+      </div>
+
+      <!-- State 1: Empty -->
+      <div class="state-panel" id="ledger-empty">
+        <p id="empty-text">フォントがまだ読み込まれていません。上の枠から .ttf または .woff2 を選択してください。</p>
+      </div>
+
+      <!-- State 2: Loading -->
+      <div class="state-panel" id="ledger-loading" hidden>
+        <div class="skeleton-lines" aria-busy="true">
+          <div class="skeleton-bar"></div>
+          <div class="skeleton-bar"></div>
+        </div>
+      </div>
+
+      <!-- State 3: Error -->
+      <div class="state-panel" id="ledger-error" hidden>
+        <p id="error-text"></p>
+      </div>
+
+      <!-- State 4: Full Table -->
+      <div class="ledger-wrap" id="ledger-full" hidden>
+        <table class="ledger-table">
+          <thead>
+            <tr>
+              <th scope="col" id="th-id">添付 ID</th>
+              <th scope="col" id="th-status">保護状態</th>
+              <th scope="col" id="th-name">格納ファイル名</th>
+              <th scope="col" class="col-num" id="th-size">格納サイズ</th>
+              <th scope="col" class="col-act" id="th-action">操作</th>
+            </tr>
+          </thead>
+          <tbody id="ledger-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="sheet-section" aria-labelledby="specimen-heading">
+      <div class="section-head">
+        <h2 id="specimen-heading">表示トリガー試写欄（OpenType 組版・復号とは独立）</h2>
+        <div class="specimen-toolbar">
+          <span id="specimen-note">表示語句を入力しても添付の自動復号や自動再生は起きません。</span>
+          <button type="button" class="btn btn-sm" id="btn-toggle-liga" aria-pressed="true">合字 (liga): 有効</button>
+        </div>
+      </div>
+      <div class="specimen-grid">
+        <textarea
+          id="specimen-input"
+          class="specimen-textarea"
+          aria-labelledby="specimen-heading"
+          spellcheck="false"
+        >議事録抜粋：旧市庁舎および最後の通報を確認せよ。第七倉庫</textarea>
+      </div>
+    </section>
+
+    <section class="reference-band" aria-labelledby="embed-heading">
+      <details>
+        <summary id="embed-heading">制作者向け：物語サイトへの組み込みコード例（bgat-unlocker.js）</summary>
+        <p id="embed-desc" class="embed-desc">
+          bgat-unlocker.js 1 ファイルを作品ページと同じフォルダに置くだけで、サーバー通信・外部 CDN なしで任意の添付 ID を解錠できます。
+        </p>
+        <pre class="code-block"><code>&lt;script src="./bgat-unlocker.js"&gt;&lt;/script&gt;
+&lt;script&gt;
+async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
+  const resp = await fetch(fontUrl);
+  const fontBytes = new Uint8Array(await resp.arrayBuffer());
+
+  // 1. パスフレーズ不要で公開索引（ID・ロック状態）を取得
+  const info = BgatUnlocker.inspectFont(fontBytes);
+
+  // 2. 指定 ID だけを Argon2id13 + XChaCha20-Poly1305 で認証・復号（Web Worker 非同期）
+  const file = await BgatUnlocker.extractAttachment(fontBytes, attachmentId, passphrase);
+
+  // 3. ファイルとして保存させる（または Blob URL で作品内の音声・PDF ビューアへ渡す）
+  BgatUnlocker.triggerDownload(file);
+}
+&lt;/script&gt;</code></pre>
+      </details>
+    </section>
+
+    <footer class="footer-note">
+      <span id="footer-left">BloodyGlyphantom Browser Unlocker Reference (MIT License). All cryptographic operations run locally in your browser.</span>
+      <span id="footer-right">Argon2id v1.3 (NFC UTF-8) + XChaCha20-Poly1305 + SHA-256</span>
+    </footer>
+  </div>
+
+  <script src="./bgat-unlocker.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const I18N = {
+        ja: {
+          title: "フォント添付資料 解錠台帳",
+          subtitle: "配布フォント（.ttf / .woff2）内の BGAT v1 / v2 添付資料を、外部通信なしでブラウザ内のみで検査・復号します。",
+          intakeHeading: "対象フォントを読み込む",
+          intakeHint: "ここに .ttf または .woff2 ファイルをドロップするか、ファイルを選択してください。ファイルは端末外へ送信されません。",
+          pickFont: "フォントを選択",
+          tryAdjacent: "同階層の ArchiveSeven.woff2 を開く",
+          clearFont: "閉じる",
+          summaryHeading: "読み込み状態",
+          lblFile: "ファイル名",
+          lblFormat: "コンテナ形式",
+          lblBgat: "BGAT テーブル版",
+          lblCount: "格納添付数",
+          lblBytes: "格納領域合計",
+          bgatNone: "なし",
+          ledgerHeading: "格納添付台帳",
+          ledgerCaption: "保護なし項目は即時保存でき、ロック中項目は該当 ID のパスフレーズのみで個別に解錠されます。",
+          emptyNoFont: "フォントがまだ読み込まれていません。上の枠から .ttf または .woff2 を選択してください。",
+          emptyNoBgat: "このフォントには添付ファイル（BGAT テーブル）が含まれていません。下の試写欄で組版は確認できます。",
+          thId: "添付 ID",
+          thStatus: "保護状態",
+          thName: "格納ファイル名",
+          thSize: "格納サイズ",
+          thAction: "操作",
+          tagUnprotected: "保護なし",
+          tagLocked: "ロック中",
+          tagUnlocked: "解錠済み",
+          tagError: "認証失敗",
+          hiddenName: "（解錠後に表示）",
+          btnSavePlain: "検証して保存",
+          btnOpenUnlock: "パスフレーズ入力",
+          btnCloseUnlock: "閉じる",
+          passLabel: "復号用パスフレーズ（Unicode NFC 正規化・空白と大小文字を保持）",
+          passPlaceholder: "この添付 ID に対応するパスフレーズを入力",
+          btnShow: "表示",
+          btnHide: "マスク",
+          btnUnlockSave: "解錠して保存",
+          btnVerifyOnly: "検証のみ",
+          workingKdf: "Argon2id 鍵導出と認証を実行中...",
+          unlockedOk: "認証に成功しました（復号名: {0} / {1} / SHA-256: {2}）。入力値は消去されました。",
+          savedPlainOk: "SHA-256 を検証して '{0}'（{1}）の保存を開始しました。",
+          specimenHeading: "表示トリガー試写欄（OpenType 組版・復号とは独立）",
+          specimenNote: "表示語句を入力しても添付の自動復号や自動再生は起きません。",
+          ligaOn: "合字 (liga): 有効",
+          ligaOff: "合字 (liga): 無効",
+          embedHeading: "制作者向け：物語サイトへの組み込みコード例（bgat-unlocker.js）",
+          embedDesc: "bgat-unlocker.js 1 ファイルを作品ページと同じフォルダに置くだけで、サーバー通信・外部 CDN なしで任意の添付 ID を解錠できます。"
+        },
+        en: {
+          title: "Font Attachment Unlock Ledger",
+          subtitle: "Inspect and decrypt BGAT v1 / v2 files embedded in .ttf or .woff2 fonts locally in your browser with zero network requests.",
+          intakeHeading: "Load distribution font",
+          intakeHint: "Drop a .ttf or .woff2 file here or choose a file from disk. Nothing leaves your device.",
+          pickFont: "Choose font",
+          tryAdjacent: "Load adjacent ArchiveSeven.woff2",
+          clearFont: "Close font",
+          summaryHeading: "Loaded container",
+          lblFile: "Filename",
+          lblFormat: "Container format",
+          lblBgat: "BGAT version",
+          lblCount: "Attachments",
+          lblBytes: "Stored payload",
+          bgatNone: "None",
+          ledgerHeading: "Embedded attachment ledger",
+          ledgerCaption: "Unprotected items save immediately; locked items unlock individually using only that item's passphrase.",
+          emptyNoFont: "No font loaded yet. Choose or drop a .ttf or .woff2 font above.",
+          emptyNoBgat: "This font contains no BGAT attachment table. You can still test its OpenType shaping below.",
+          thId: "Attachment ID",
+          thStatus: "Protection",
+          thName: "Stored filename",
+          thSize: "Stored size",
+          thAction: "Action",
+          tagUnprotected: "Unprotected",
+          tagLocked: "Locked",
+          tagUnlocked: "Unlocked",
+          tagError: "Auth failed",
+          hiddenName: "(revealed upon unlock)",
+          btnSavePlain: "Verify and save",
+          btnOpenUnlock: "Enter passphrase",
+          btnCloseUnlock: "Close",
+          passLabel: "Decryption passphrase (normalized to Unicode NFC; spaces and case preserved)",
+          passPlaceholder: "Enter passphrase for this attachment ID",
+          btnShow: "Show",
+          btnHide: "Hide",
+          btnUnlockSave: "Unlock and save",
+          btnVerifyOnly: "Verify only",
+          workingKdf: "Running Argon2id key derivation and AEAD authentication...",
+          unlockedOk: "Authenticated ({0}, {1}, SHA-256: {2}). Input secret cleared.",
+          savedPlainOk: "Verified SHA-256 and started download of '{0}' ({1}).",
+          specimenHeading: "Display trigger specimen (OpenType shaping, independent of decryption)",
+          specimenNote: "Typing trigger phrases shapes glyphs only and never decrypts or auto-plays attachments.",
+          ligaOn: "Ligatures (liga): On",
+          ligaOff: "Ligatures (liga): Off",
+          embedHeading: "For creators: embedding bgat-unlocker.js into an in-story web page",
+          embedDesc: "Place bgat-unlocker.js beside your HTML to inspect and unlock specific attachment IDs completely offline."
+        }
+      };
+
+      const state = {
+        lang: "ja",
+        fontName: "",
+        fontBytes: null,
+        inspectInfo: null,
+        loadError: "",
+        expandedId: null,
+        busyId: null,
+        ligaEnabled: true,
+        loadedFontFace: null,
+        // Transient metadata after explicit verify/unlock (never caches passphrases or plaintext bytes!)
+        rowNotes: new Map()
+      };
+
+      function tr(key, args) {
+        let s = (I18N[state.lang] && I18N[state.lang][key]) || I18N.en[key] || key;
+        if (args) {
+          for (let i = 0; i < args.length; i++) {
+            s = s.replace("{" + i + "}", String(args[i]));
+          }
+        }
+        return s;
+      }
+
+      function formatBytes(n) {
+        if (!Number.isFinite(n) || n <= 0) return "0 B";
+        if (n < 1024) return n + " B";
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KiB";
+        return (n / (1024 * 1024)).toFixed(2) + " MiB";
+      }
+
+      function setNotice(msg, kind) {
+        const el = document.getElementById("global-notice");
+        if (!msg) {
+          el.hidden = true;
+          el.textContent = "";
+          el.className = "notice-bar";
+          return;
+        }
+        el.hidden = false;
+        el.textContent = msg;
+        el.className = "notice-bar" + (kind === "error" ? " is-error" : kind === "ok" ? " is-ok" : "");
+      }
+
+      async function registerPreviewFontFace(bytes) {
+        if (typeof FontFace !== "function" || !document.fonts) return;
+        if (state.loadedFontFace) {
+          try { document.fonts.delete(state.loadedFontFace); } catch (_e) {}
+          state.loadedFontFace = null;
+        }
+        if (!bytes) return;
+        try {
+          const copy = bytes.slice().buffer;
+          const face = new FontFace("BgatLoadedStoryFont", copy);
+          await face.load();
+          document.fonts.add(face);
+          state.loadedFontFace = face;
+        } catch (_e) {
+          // Font preview registration is best-effort and never blocks BGAT extraction
+        }
+      }
+
+      function clearLoadedFont() {
+        if (state.fontBytes) state.fontBytes.fill(0);
+        state.fontName = "";
+        state.fontBytes = null;
+        state.inspectInfo = null;
+        state.loadError = "";
+        state.expandedId = null;
+        state.busyId = null;
+        state.rowNotes.clear();
+        registerPreviewFontFace(null);
+        setNotice("", "");
+        renderAll();
+      }
+
+      async function loadFontBytes(name, uint8) {
+        state.expandedId = null;
+        state.busyId = null;
+        state.rowNotes.clear();
+        state.loadError = "";
+        setNotice("", "");
+
+        document.getElementById("ledger-empty").hidden = true;
+        document.getElementById("ledger-full").hidden = true;
+        document.getElementById("ledger-error").hidden = true;
+        document.getElementById("ledger-loading").hidden = false;
+
+        try {
+          const info = BgatUnlocker.inspectFont(uint8);
+          state.fontName = name;
+          state.fontBytes = uint8;
+          state.inspectInfo = info;
+          await registerPreviewFontFace(uint8);
+        } catch (err) {
+          state.fontName = name;
+          state.fontBytes = null;
+          state.inspectInfo = null;
+          state.loadError = err && typeof err.localized === "function"
+            ? "[" + err.code + "] " + err.localized(state.lang)
+            : String(err);
+        } finally {
+          document.getElementById("ledger-loading").hidden = true;
+          renderAll();
+        }
+      }
+
+      async function handlePlainSave(entryId) {
+        if (!state.fontBytes || state.busyId) return;
+        state.busyId = entryId;
+        setNotice("", "");
+        renderLedger();
+        try {
+          const extracted = await BgatUnlocker.extractAttachment(state.fontBytes, entryId);
+          BgatUnlocker.triggerDownload(extracted);
+          const sizeStr = formatBytes(extracted.length);
+          const name = extracted.name;
+          extracted.bytes.fill(0);
+          setNotice(tr("savedPlainOk", [name, sizeStr]), "ok");
+        } catch (err) {
+          const msg = err && typeof err.localized === "function"
+            ? "[" + err.code + "] " + err.localized(state.lang)
+            : String(err);
+          setNotice(msg, "error");
+        } finally {
+          state.busyId = null;
+          renderLedger();
+        }
+      }
+
+      async function handleProtectedAction(entryId, passInputEl, shouldDownload) {
+        if (!state.fontBytes || state.busyId) return;
+        const rawPass = passInputEl.value;
+        state.busyId = entryId;
+        state.rowNotes.set(entryId, { kind: "info", text: tr("workingKdf") });
+        renderLedger();
+
+        try {
+          const extracted = await BgatUnlocker.extractAttachment(state.fontBytes, entryId, rawPass);
+          // Wipe input field immediately upon completion
+          passInputEl.value = "";
+          if (shouldDownload) {
+            BgatUnlocker.triggerDownload(extracted);
+          }
+          const shortSha = extracted.sha256.slice(0, 16) + "...";
+          state.rowNotes.set(entryId, {
+            kind: "ok",
+            unlockedName: extracted.name,
+            unlockedSize: extracted.length,
+            text: tr("unlockedOk", [extracted.name, formatBytes(extracted.length), shortSha])
+          });
+          extracted.bytes.fill(0);
+        } catch (err) {
+          passInputEl.value = "";
+          const msg = err && typeof err.localized === "function"
+            ? "[" + err.code + "] " + err.localized(state.lang)
+            : String(err);
+          state.rowNotes.set(entryId, { kind: "error", text: msg });
+        } finally {
+          state.busyId = null;
+          renderLedger();
+        }
+      }
+
+      function renderSummary() {
+        document.getElementById("val-file").textContent = state.fontName || "—";
+        if (!state.inspectInfo) {
+          document.getElementById("val-format").textContent = "—";
+          document.getElementById("val-bgat").textContent = "—";
+          document.getElementById("val-count").textContent = "0";
+          document.getElementById("val-bytes").textContent = "0 B";
+          document.getElementById("btn-clear-font").disabled = !state.loadError;
+          return;
+        }
+        const info = state.inspectInfo;
+        document.getElementById("val-format").textContent = info.format.toUpperCase();
+        document.getElementById("val-bgat").textContent = info.hasBgatTable ? ("v" + info.bgatVersion) : tr("bgatNone");
+        document.getElementById("val-count").textContent = String(info.attachmentCount);
+        document.getElementById("val-bytes").textContent = formatBytes(info.totalBytes);
+        document.getElementById("btn-clear-font").disabled = false;
+      }
+
+      function renderLedger() {
+        const emptyEl = document.getElementById("ledger-empty");
+        const errEl = document.getElementById("ledger-error");
+        const fullEl = document.getElementById("ledger-full");
+        const tbody = document.getElementById("ledger-tbody");
+        tbody.textContent = "";
+
+        if (state.loadError) {
+          emptyEl.hidden = true;
+          fullEl.hidden = true;
+          errEl.hidden = false;
+          document.getElementById("error-text").textContent = state.loadError;
+          return;
+        }
+        errEl.hidden = true;
+
+        if (!state.inspectInfo) {
+          fullEl.hidden = true;
+          emptyEl.hidden = false;
+          document.getElementById("empty-text").textContent = tr("emptyNoFont");
+          return;
+        }
+
+        if (!state.inspectInfo.hasBgatTable || state.inspectInfo.entries.length === 0) {
+          fullEl.hidden = true;
+          emptyEl.hidden = false;
+          document.getElementById("empty-text").textContent = tr("emptyNoBgat");
+          return;
+        }
+
+        emptyEl.hidden = true;
+        fullEl.hidden = false;
+
+        for (const entry of state.inspectInfo.entries) {
+          const note = state.rowNotes.get(entry.id) || null;
+          const isExpanded = state.expandedId === entry.id;
+          const trRow = document.createElement("tr");
+          trRow.className = "ledger-row" + (isExpanded ? " is-selected" : "");
+
+          const tdId = document.createElement("td");
+          tdId.className = "num";
+          tdId.textContent = entry.id;
+          trRow.appendChild(tdId);
+
+          const tdStatus = document.createElement("td");
+          const tag = document.createElement("span");
+          if (!entry.locked) {
+            tag.className = "status-tag";
+            tag.textContent = tr("tagUnprotected");
+          } else if (note && note.kind === "ok") {
+            tag.className = "status-tag is-unlocked";
+            tag.textContent = tr("tagUnlocked");
+          } else if (note && note.kind === "error") {
+            tag.className = "status-tag is-error";
+            tag.textContent = tr("tagError");
+          } else {
+            tag.className = "status-tag is-locked";
+            tag.textContent = tr("tagLocked");
+          }
+          tdStatus.appendChild(tag);
+          trRow.appendChild(tdStatus);
+
+          const tdName = document.createElement("td");
+          if (!entry.locked) {
+            tdName.textContent = entry.name;
+          } else if (note && note.unlockedName) {
+            tdName.textContent = note.unlockedName;
+          } else {
+            tdName.textContent = tr("hiddenName");
+            tdName.className = "is-muted-cell";
+          }
+          trRow.appendChild(tdName);
+
+          const tdSize = document.createElement("td");
+          tdSize.className = "col-num num";
+          tdSize.textContent = formatBytes(
+            note && typeof note.unlockedSize === "number" ? note.unlockedSize : entry.length
+          );
+          trRow.appendChild(tdSize);
+
+          const tdAct = document.createElement("td");
+          tdAct.className = "col-act";
+          const actBtn = document.createElement("button");
+          actBtn.type = "button";
+          actBtn.disabled = Boolean(state.busyId);
+          if (!entry.locked) {
+            actBtn.className = "btn btn-sm";
+            actBtn.textContent = tr("btnSavePlain");
+            actBtn.addEventListener("click", function () {
+              handlePlainSave(entry.id);
+            });
+          } else {
+            actBtn.className = isExpanded ? "btn btn-sm" : "btn btn-sm btn-primary";
+            actBtn.textContent = isExpanded ? tr("btnCloseUnlock") : tr("btnOpenUnlock");
+            actBtn.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+            actBtn.addEventListener("click", function () {
+              state.expandedId = isExpanded ? null : entry.id;
+              renderLedger();
+            });
+          }
+          tdAct.appendChild(actBtn);
+          trRow.appendChild(tdAct);
+          tbody.appendChild(trRow);
+
+          if (entry.locked && isExpanded) {
+            const discRow = document.createElement("tr");
+            const discTd = document.createElement("td");
+            discTd.colSpan = 5;
+            discTd.className = "disclosure-cell";
+
+            const form = document.createElement("div");
+            form.className = "unlock-form";
+
+            const fg = document.createElement("div");
+            fg.className = "field-group";
+            const inputId = "pass-input-" + entry.id;
+            const lbl = document.createElement("label");
+            lbl.className = "field-label";
+            lbl.htmlFor = inputId;
+            lbl.textContent = tr("passLabel");
+
+            const inp = document.createElement("input");
+            inp.type = "password";
+            inp.id = inputId;
+            inp.className = "text-input";
+            inp.autocomplete = "off";
+            inp.spellcheck = false;
+            inp.placeholder = tr("passPlaceholder");
+            inp.disabled = state.busyId === entry.id;
+
+            // Respect Japanese / CJK IME composition so pressing Enter to confirm kanji never submits early
+            inp.addEventListener("keydown", function (ev) {
+              if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) {
+                ev.preventDefault();
+                handleProtectedAction(entry.id, inp, true);
+              } else if (ev.key === "Escape") {
+                inp.value = "";
+                state.expandedId = null;
+                renderLedger();
+              }
+            });
+
+            fg.appendChild(lbl);
+            fg.appendChild(inp);
+            form.appendChild(fg);
+
+            const showBtn = document.createElement("button");
+            showBtn.type = "button";
+            showBtn.className = "btn btn-sm";
+            showBtn.textContent = tr("btnShow");
+            showBtn.disabled = state.busyId === entry.id;
+            showBtn.addEventListener("click", function () {
+              const hidden = inp.type === "password";
+              inp.type = hidden ? "text" : "password";
+              showBtn.textContent = hidden ? tr("btnHide") : tr("btnShow");
+            });
+
+            const verifyBtn = document.createElement("button");
+            verifyBtn.type = "button";
+            verifyBtn.className = "btn btn-sm";
+            verifyBtn.textContent = tr("btnVerifyOnly");
+            verifyBtn.disabled = state.busyId === entry.id;
+            verifyBtn.addEventListener("click", function () {
+              handleProtectedAction(entry.id, inp, false);
+            });
+
+            const unlockBtn = document.createElement("button");
+            unlockBtn.type = "button";
+            unlockBtn.className = "btn btn-sm btn-primary";
+            unlockBtn.textContent = tr("btnUnlockSave");
+            unlockBtn.disabled = state.busyId === entry.id;
+            unlockBtn.addEventListener("click", function () {
+              handleProtectedAction(entry.id, inp, true);
+            });
+
+            form.appendChild(showBtn);
+            form.appendChild(verifyBtn);
+            form.appendChild(unlockBtn);
+            discTd.appendChild(form);
+
+            if (note && note.text) {
+              const fb = document.createElement("p");
+              fb.className =
+                "inline-feedback" +
+                (note.kind === "error" ? " is-error" : note.kind === "ok" ? " is-ok" : "");
+              fb.textContent = note.text;
+              discTd.appendChild(fb);
+            }
+
+            discRow.appendChild(discTd);
+            tbody.appendChild(discRow);
+            setTimeout(function () {
+              if (!inp.disabled) inp.focus();
+            }, 0);
+          }
+        }
+      }
+
+      function renderStaticLabels() {
+        document.documentElement.lang = state.lang;
+        document.getElementById("lang-ja").setAttribute("aria-pressed", state.lang === "ja" ? "true" : "false");
+        document.getElementById("lang-en").setAttribute("aria-pressed", state.lang === "en" ? "true" : "false");
+
+        document.getElementById("ui-title").textContent = tr("title");
+        document.getElementById("ui-subtitle").textContent = tr("subtitle");
+        document.getElementById("intake-heading").textContent = tr("intakeHeading");
+        document.getElementById("intake-hint").textContent = tr("intakeHint");
+        document.getElementById("btn-pick-font").textContent = tr("pickFont");
+        document.getElementById("btn-try-adjacent").textContent = tr("tryAdjacent");
+        document.getElementById("btn-clear-font").textContent = tr("clearFont");
+        document.getElementById("summary-heading").textContent = tr("summaryHeading");
+        document.getElementById("lbl-file").textContent = tr("lblFile");
+        document.getElementById("lbl-format").textContent = tr("lblFormat");
+        document.getElementById("lbl-bgat").textContent = tr("lblBgat");
+        document.getElementById("lbl-count").textContent = tr("lblCount");
+        document.getElementById("lbl-bytes").textContent = tr("lblBytes");
+        document.getElementById("ledger-heading").textContent = tr("ledgerHeading");
+        document.getElementById("ledger-caption").textContent = tr("ledgerCaption");
+        document.getElementById("th-id").textContent = tr("thId");
+        document.getElementById("th-status").textContent = tr("thStatus");
+        document.getElementById("th-name").textContent = tr("thName");
+        document.getElementById("th-size").textContent = tr("thSize");
+        document.getElementById("th-action").textContent = tr("thAction");
+        document.getElementById("specimen-heading").textContent = tr("specimenHeading");
+        document.getElementById("specimen-note").textContent = tr("specimenNote");
+        document.getElementById("btn-toggle-liga").textContent = state.ligaEnabled ? tr("ligaOn") : tr("ligaOff");
+        document.getElementById("embed-heading").textContent = tr("embedHeading");
+        document.getElementById("embed-desc").textContent = tr("embedDesc");
+      }
+
+      function renderAll() {
+        renderStaticLabels();
+        renderSummary();
+        renderLedger();
+      }
+
+      // Wire events
+      const fileInput = document.getElementById("font-file-input");
+      const dropZone = document.getElementById("drop-zone");
+
+      document.getElementById("btn-pick-font").addEventListener("click", function () {
+        fileInput.click();
+      });
+
+      fileInput.addEventListener("change", async function () {
+        const f = fileInput.files && fileInput.files[0];
+        if (!f) return;
+        const buf = await f.arrayBuffer();
+        fileInput.value = "";
+        await loadFontBytes(f.name, new Uint8Array(buf));
+      });
+
+      dropZone.addEventListener("dragover", function (ev) {
+        ev.preventDefault();
+        dropZone.classList.add("is-dragover");
+      });
+      dropZone.addEventListener("dragleave", function () {
+        dropZone.classList.remove("is-dragover");
+      });
+      dropZone.addEventListener("drop", async function (ev) {
+        ev.preventDefault();
+        dropZone.classList.remove("is-dragover");
+        const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (!f) return;
+        const buf = await f.arrayBuffer();
+        await loadFontBytes(f.name, new Uint8Array(buf));
+      });
+
+      document.getElementById("btn-clear-font").addEventListener("click", clearLoadedFont);
+
+      document.getElementById("lang-ja").addEventListener("click", function () {
+        state.lang = "ja";
+        renderAll();
+      });
+      document.getElementById("lang-en").addEventListener("click", function () {
+        state.lang = "en";
+        renderAll();
+      });
+
+      document.getElementById("btn-toggle-liga").addEventListener("click", function () {
+        state.ligaEnabled = !state.ligaEnabled;
+        const btn = document.getElementById("btn-toggle-liga");
+        const area = document.getElementById("specimen-input");
+        btn.setAttribute("aria-pressed", state.ligaEnabled ? "true" : "false");
+        area.classList.toggle("is-liga-off", !state.ligaEnabled);
+        renderStaticLabels();
+      });
+
+      // If hosted over http(s) beside ArchiveSeven.woff2, surface a 1-click button for story demos
+      if (location.protocol === "http:" || location.protocol === "https:") {
+        fetch("./ArchiveSeven.woff2", { method: "HEAD" })
+          .then(function (r) {
+            if (r.ok) {
+              const adjBtn = document.getElementById("btn-try-adjacent");
+              adjBtn.hidden = false;
+              adjBtn.addEventListener("click", async function () {
+                const res = await fetch("./ArchiveSeven.woff2");
+                if (res.ok) {
+                  await loadFontBytes("ArchiveSeven.woff2", new Uint8Array(await res.arrayBuffer()));
+                }
+              });
+            }
+          })
+          .catch(function () {});
+      }
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

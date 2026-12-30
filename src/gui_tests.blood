@@ -388,6 +388,7 @@ test "multi-threaded PoolTasks worker coalesces burst edits while running concur
                 project: s.project.clone(),
                 lang: s.lang,
                 out_dir: export_dir.clone(),
+                passphrases: bglyph.attachments.PassphraseMap.empty(),
             })
             s.export_in_flight_count += 1
             let _ = pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
@@ -415,7 +416,9 @@ test "multi-threaded PoolTasks worker coalesces burst edits while running concur
             std.sync.Shared.with_mutex(mailbox) { mut mb =>
                 mb.shutdown = true
                 mb.pending_preview = .None
-                mb.pending_exports.clear()
+                for ej in move std.mem.take(mut mb.pending_exports) {
+                    ej.wipe()
+                }
                 mb.pending_disk_check = .None
             }
             wake_sink.close()

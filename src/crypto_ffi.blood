@@ -1,0 +1,642 @@
+namespace bglyph.crypto_ffi
+
+pub const KDF_ALG_ARGON2ID13: str = "argon2id13"
+pub const AEAD_ALG_XCHACHA20POLY1305: str = "xchacha20poly1305_ietf"
+
+pub const SALT_BYTES: u64 = 16
+pub const NONCE_BYTES: u64 = 24
+pub const KEY_BYTES: u64 = 32
+pub const AEAD_TAG_BYTES: u64 = 16
+
+/// Inner plaintext frame header size excluding variable `name_len` (`1..=255`):
+/// 4 (`BGP2`) + 2 (`name_len` u16 BE) + 8 (`plain_len` u64 BE) + 32 (`plain_sha256`) = 46 bytes.
+pub const INNER_HEADER_FIXED_BYTES: u64 = 46
+pub const MIN_CIPHERTEXT_BYTES: u64 = 63 // 46 + 1-byte name + 0-byte payload + 16-byte tag
+pub const MAX_CIPHERTEXT_OVERHEAD_BYTES: u64 = 317 // 46 + 255-byte max name + 16-byte tag
+
+pub const MAX_PASSPHRASE_UTF8_BYTES: u64 = 1024
+
+/// Pinned interactive Argon2id13 KDF parameters for newly encrypted attachments
+/// (`libsodium` `INTERACTIVE`: ops=2, mem=64 MiB, parallelism=1).
+/// Pinned explicitly so future library default changes never break decryption.
+pub const DEFAULT_KDF_OPS: u32 = 2
+pub const DEFAULT_KDF_MEM_KIB: u32 = 65536
+pub const DEFAULT_KDF_PARALLELISM: u32 = 1
+
+pub const MIN_ALLOWED_KDF_OPS: u32 = 1
+pub const DEFAULT_MAX_ALLOWED_KDF_OPS: u32 = 6
+pub const HARD_CAP_KDF_OPS: u32 = 16
+
+pub const MIN_ALLOWED_KDF_MEM_KIB: u32 = 8192 // 8 MiB
+pub const DEFAULT_MAX_ALLOWED_KDF_MEM_KIB: u32 = 262144 // 256 MiB
+pub const HARD_CAP_KDF_MEM_KIB: u32 = 524288 // 512 MiB
+pub const ALLOWED_KDF_PARALLELISM: u32 = 1
+
+/// Public KDF parameters stored in `BGAT` v2 index entries for protected attachments.
+@derive(Eq, Show)
+pub struct PublicKdfParams {
+    pub alg: str
+    pub ops: u32
+    pub mem_kib: u32
+    pub parallelism: u32
+    pub salt: [u8; 16]
+}
+
+pub fn PublicKdfParams.salt_hex(p: view PublicKdfParams) -> str {
+    std.enc.hex_str(p.salt)
+}
+
+/// Public AEAD parameters stored in `BGAT` v2 index entries for protected attachments.
+@derive(Eq, Show)
+pub struct PublicAeadParams {
+    pub alg: str
+    pub nonce: [u8; 24]
+}
+
+pub fn PublicAeadParams.nonce_hex(p: view PublicAeadParams) -> str {
+    std.enc.hex_str(p.nonce)
+}
+
+/// Bounds enforced on untrusted `BGAT` v2 KDF parameters before allocating memory or running Argon2id.
+@derive(Copy, Eq, Show)
+pub struct KdfPolicyLimits {
+    pub max_ops: u32
+    pub max_mem_kib: u32
+}
+
+pub fn KdfPolicyLimits.defaults() -> KdfPolicyLimits {
+    KdfPolicyLimits {
+        max_ops: DEFAULT_MAX_ALLOWED_KDF_OPS,
+        max_mem_kib: DEFAULT_MAX_ALLOWED_KDF_MEM_KIB,
+    }
+}
+
+/// Dedicated secret byte buffer for normalized passphrases and derived keys.
+/// Intentionally does NOT implement `Show`, `Eq`, or `Json` so secrets cannot be accidentally
+/// formatted into diagnostics, logs, debug traces, or serialized structures.
+pub struct SecretBuf {
+    priv bytes: Vec<u8>
+}
+
+pub fn SecretBuf.from_vec(move v: Vec<u8>) -> SecretBuf {
+    SecretBuf { bytes: move v }
+}
+
+pub fn SecretBuf.empty() -> SecretBuf {
+    SecretBuf { bytes: [] }
+}
+
+pub fn SecretBuf.is_empty(sb: view SecretBuf) -> bool {
+    sb.bytes.is_empty()
+}
+
+pub fn SecretBuf.len(sb: view SecretBuf) -> u64 {
+    sb.bytes.len()
+}
+
+pub fn SecretBuf.as_bytes(sb: view SecretBuf) -> [u8] {
+    sb.bytes
+}
+
+pub fn SecretBuf.clone_secret(sb: view SecretBuf) -> SecretBuf {
+    SecretBuf { bytes: sb.bytes.clone() }
+}
+
+pub fn SecretBuf.ct_equals(sb: view SecretBuf, other: view SecretBuf) -> bool {
+    std.crypto.ct_eq(sb.bytes, other.bytes)
+}
+
+pub fn SecretBuf.wipe(mut sb: SecretBuf) needs { bglyph.platform.PlatformSys } {
+    if !sb.bytes.is_empty() {
+        bglyph.platform.PlatformSys.crypto_memzero(mut sb.bytes)
+        sb.bytes.clear()
+    }
+}
+
+pub fn memzero_bytes(mut slice: [u8]) needs { bglyph.platform.PlatformSys } {
+    if !slice.is_empty() {
+        bglyph.platform.PlatformSys.crypto_memzero(mut slice)
+    }
+}
+
+pub fn memzero_vec(mut buf_vec: Vec<u8>) needs { bglyph.platform.PlatformSys } {
+    if !buf_vec.is_empty() {
+        bglyph.platform.PlatformSys.crypto_memzero(mut buf_vec)
+        buf_vec.clear()
+    }
+}
+
+pub fn memzero_str(mut s: str) {
+    std.text.zeroize(mut s)
+    std.text.clear(mut s)
+}
+
+pub fn ensure_crypto_initialized(lang: bglyph.i18n.Lang) -> Result<(), bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    if bglyph.platform.PlatformSys.crypto_init() < 0 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CRYPTO_INIT_FAILED",
+            rule_id: "",
+            field: "crypto",
+            message: bglyph.i18n.tr(lang, "diag.crypto_init_failed"),
+            suggestion: "",
+        })
+    }
+    .Ok(())
+}
+
+pub fn libsodium_version_string() -> str needs { bglyph.platform.PlatformSys } {
+    let buf_arr: [u8; 32] = [0u8; 32]
+    let n = bglyph.platform.PlatformSys.crypto_version(mut buf_arr)
+    if n <= 0 || n.to_u64() > 32 {
+        return "unknown"
+    }
+    std.text.from_utf8_lossy(buf_arr[0..n.to_u64()])
+}
+
+/// Normalizes raw passphrase UTF-8 bytes to Unicode NFC WITHOUT trimming spaces, changing case,
+/// or folding fullwidth/halfwidth characters. Rejects empty strings, invalid UTF-8, embedded NUL,
+/// or strings exceeding `MAX_PASSPHRASE_UTF8_BYTES` (1024 bytes) without silent truncation or quoting the input.
+pub fn normalize_passphrase_utf8(
+    raw_bytes: [u8],
+    attachment_id: str,
+    field_name: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<SecretBuf, bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    if raw_bytes.is_empty() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "EMPTY_PASSPHRASE",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.pass_empty", [attachment_id.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.pass_empty.fix"),
+        })
+    }
+    if raw_bytes.len() > MAX_PASSPHRASE_UTF8_BYTES * 2 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PASSPHRASE_TOO_LONG",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.pass_too_long", [attachment_id.clone(), "${raw_bytes.len()}", "$MAX_PASSPHRASE_UTF8_BYTES"]),
+            suggestion: "",
+        })
+    }
+    for b in raw_bytes {
+        if b == 0u8 {
+            return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "INVALID_PASSPHRASE_UTF8",
+                rule_id: attachment_id.clone(),
+                field: field_name.clone(),
+                message: bglyph.i18n.fmt(lang, "diag.pass_invalid_utf8", [attachment_id.clone()]),
+                suggestion: "",
+            })
+        }
+    }
+
+    let nfc_bytes: Vec<u8> = Vec.with_capacity(raw_bytes.len())
+    if !bglyph.unicode_nfc.normalize_utf8_nfc_into(raw_bytes, mut nfc_bytes) {
+        memzero_vec(mut nfc_bytes)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_PASSPHRASE_UTF8",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.pass_invalid_utf8", [attachment_id.clone()]),
+            suggestion: "",
+        })
+    }
+    if nfc_bytes.is_empty() {
+        memzero_vec(mut nfc_bytes)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "EMPTY_PASSPHRASE",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.pass_empty", [attachment_id.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.pass_empty.fix"),
+        })
+    }
+    if nfc_bytes.len() > MAX_PASSPHRASE_UTF8_BYTES {
+        let actual_len = nfc_bytes.len()
+        memzero_vec(mut nfc_bytes)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PASSPHRASE_TOO_LONG",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.pass_too_long", [attachment_id.clone(), "$actual_len", "$MAX_PASSPHRASE_UTF8_BYTES"]),
+            suggestion: "",
+        })
+    }
+
+    .Ok(SecretBuf.from_vec(move nfc_bytes))
+}
+
+/// Validates untrusted KDF parameters from an input `BGAT` v2 index against allowed algorithms and cost bounds.
+pub fn validate_untrusted_kdf_params(
+    params: view PublicKdfParams,
+    policy: KdfPolicyLimits,
+    attachment_id: str,
+    field_name: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> {
+    if params.alg != KDF_ALG_ARGON2ID13 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSUPPORTED_KDF_ALGORITHM",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.kdf_unsupported", [attachment_id.clone(), params.alg.clone()]),
+            suggestion: "",
+        })
+    }
+    if params.parallelism != ALLOWED_KDF_PARALLELISM {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSUPPORTED_KDF_PARAMS",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.kdf_bounds", [attachment_id.clone(), "parallelism=${params.parallelism}", "1"]),
+            suggestion: "",
+        })
+    }
+    if params.ops < MIN_ALLOWED_KDF_OPS || params.ops > policy.max_ops {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "KDF_LIMIT_EXCEEDED",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.kdf_bounds", [attachment_id.clone(), "ops=${params.ops}", "$MIN_ALLOWED_KDF_OPS..=${policy.max_ops}"]),
+            suggestion: "",
+        })
+    }
+    if params.mem_kib < MIN_ALLOWED_KDF_MEM_KIB || params.mem_kib > policy.max_mem_kib {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "KDF_LIMIT_EXCEEDED",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.kdf_bounds", [attachment_id.clone(), "memKib=${params.mem_kib}", "$MIN_ALLOWED_KDF_MEM_KIB..=${policy.max_mem_kib}"]),
+            suggestion: "",
+        })
+    }
+    .Ok(())
+}
+
+pub fn validate_untrusted_aead_params(
+    params: view PublicAeadParams,
+    attachment_id: str,
+    field_name: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<(), bglyph.model.Diagnostic> {
+    if params.alg != AEAD_ALG_XCHACHA20POLY1305 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "UNSUPPORTED_AEAD_ALGORITHM",
+            rule_id: attachment_id.clone(),
+            field: field_name.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.aead_unsupported", [attachment_id.clone(), params.alg.clone()]),
+            suggestion: "",
+        })
+    }
+    .Ok(())
+}
+
+/// Canonical, unambiguous binary Additional Authenticated Data (AAD) for `BGAT` v2 protected items.
+/// Binds format version (`2`), attachment ID, protection mode (`passphrase`), KDF algorithm & parameters
+/// (`ops`, `mem_kib`, `parallelism`, `salt`), and AEAD algorithm & `nonce`.
+/// Excludes `offset` and entry array index so adding/removing other attachments preserves unmodified ciphertexts.
+pub fn encode_bgat_v2_aad(
+    attachment_id: str,
+    kdf: view PublicKdfParams,
+    aead: view PublicAeadParams,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96 + attachment_id.len())
+    b.push_bytes(b"BGAT\x00\x02\x00\x01")
+    b.push_u16_be(attachment_id.len().to_u16())
+    b.push_str(attachment_id)
+    b.push_bytes([0x01u8]) // protection = "passphrase"
+    b.push_u16_be(kdf.alg.len().to_u16())
+    b.push_str(kdf.alg)
+    b.push_u32_be(kdf.ops)
+    b.push_u32_be(kdf.mem_kib)
+    b.push_u32_be(kdf.parallelism)
+    b.push_bytes(kdf.salt)
+    b.push_u16_be(aead.alg.len().to_u16())
+    b.push_str(aead.alg)
+    b.push_bytes(aead.nonce)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Generates fresh independent random KDF (`salt`) and AEAD (`nonce`) parameters via `libsodium` `randombytes_buf`.
+pub fn generate_fresh_protection_params(
+    lang: bglyph.i18n.Lang,
+) -> Result<(PublicKdfParams, PublicAeadParams), bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    ensure_crypto_initialized(lang)?
+    let salt: [u8; 16] = [0u8; 16]
+    let nonce: [u8; 24] = [0u8; 24]
+    if bglyph.platform.PlatformSys.crypto_randombytes(mut salt) != 0
+        || bglyph.platform.PlatformSys.crypto_randombytes(mut nonce) != 0
+    {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CRYPTO_RNG_FAILED",
+            rule_id: "",
+            field: "crypto",
+            message: bglyph.i18n.tr(lang, "diag.crypto_init_failed"),
+            suggestion: "",
+        })
+    }
+    .Ok((
+        PublicKdfParams {
+            alg: KDF_ALG_ARGON2ID13,
+            ops: DEFAULT_KDF_OPS,
+            mem_kib: DEFAULT_KDF_MEM_KIB,
+            parallelism: DEFAULT_KDF_PARALLELISM,
+            salt,
+        },
+        PublicAeadParams {
+            alg: AEAD_ALG_XCHACHA20POLY1305,
+            nonce,
+        },
+    ))
+}
+
+priv fn derive_aead_key(
+    nfc_passphrase: view SecretBuf,
+    kdf: view PublicKdfParams,
+    policy: KdfPolicyLimits,
+    attachment_id: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<[u8; 32], bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    validate_untrusted_kdf_params(kdf, policy, attachment_id.clone(), "BGAT.kdf", lang)?
+    let mem_bytes: u64 = kdf.mem_kib.to_u64() * 1024u64
+    let key: [u8; 32] = [0u8; 32]
+    let rc = bglyph.platform.PlatformSys.crypto_pwhash_argon2id13(
+        nfc_passphrase.as_bytes(),
+        kdf.salt,
+        kdf.ops.to_u64(),
+        mem_bytes,
+        mut key,
+    )
+    if rc != 0 {
+        memzero_bytes(mut key)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "KDF_DERIVATION_FAILED",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.kdf",
+            message: bglyph.i18n.fmt(lang, "diag.kdf_failed", [attachment_id.clone()]),
+            suggestion: "",
+        })
+    }
+    .Ok(key)
+}
+
+/// Encrypts `(stored_name, plain_data)` together inside one authenticated XChaCha20-Poly1305 ciphertext
+/// using freshly generated random Argon2id13 `salt` and 24-byte `nonce`.
+pub fn encrypt_attachment_v2(
+    attachment_id: str,
+    stored_name: str,
+    plain_data: [u8],
+    nfc_passphrase: view SecretBuf,
+    policy: KdfPolicyLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<(PublicKdfParams, PublicAeadParams, Vec<u8>), bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    if stored_name.is_empty() || stored_name.len() > 255 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_STORED_FILENAME",
+            rule_id: attachment_id.clone(),
+            field: "name",
+            message: bglyph.i18n.fmt(lang, "diag.att_bad_filename", [stored_name.clone(), "filename must be 1..255 UTF-8 bytes"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.att_bad_filename.fix"),
+        })
+    }
+
+    let (kdf, aead) = generate_fresh_protection_params(lang)?
+    let key = derive_aead_key(nfc_passphrase, kdf, policy, attachment_id.clone(), lang)?
+
+    let plain_sha = std.crypto.sha256(plain_data)
+    let inner_len: u64 = INNER_HEADER_FIXED_BYTES + stored_name.len() + plain_data.len()
+    let inner_b = std.bytes.Bytes.with_capacity(inner_len)
+    inner_b.push_bytes(b"BGP2")
+    inner_b.push_u16_be(stored_name.len().to_u16())
+    inner_b.push_str(stored_name)
+    inner_b.push_u64_be(plain_data.len())
+    inner_b.push_bytes(plain_sha)
+    inner_b.push_bytes(plain_data)
+    let inner_vec = std.bytes.Bytes.into_vec(move inner_b)
+
+    let aad = encode_bgat_v2_aad(attachment_id.clone(), kdf, aead)
+    let ct_len = inner_vec.len() + AEAD_TAG_BYTES
+    let ct_vec: Vec<u8> = Vec.filled(ct_len, 0u8)
+
+    let rc = bglyph.platform.PlatformSys.crypto_aead_xchacha20poly1305_seal(
+        key,
+        aead.nonce,
+        aad,
+        inner_vec,
+        mut ct_vec,
+    )
+    memzero_bytes(mut key)
+    memzero_vec(mut inner_vec)
+
+    if rc != 0 {
+        memzero_vec(mut ct_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "AEAD_ENCRYPT_FAILED",
+            rule_id: attachment_id.clone(),
+            field: "crypto",
+            message: bglyph.i18n.tr(lang, "diag.crypto_init_failed"),
+            suggestion: "",
+        })
+    }
+
+    .Ok((move kdf, move aead, move ct_vec))
+}
+
+pub struct DecryptedAttachmentPayload {
+    pub name: str
+    pub sha256_hex: str
+    pub data: Vec<u8>
+}
+
+/// Authenticates and decrypts a `BGAT` v2 protected entry using `nfc_passphrase`.
+/// Validates ciphertext size limits & KDF bounds *before* Argon2id, authenticates the entire
+/// ciphertext + AAD before exposing any bytes, and verifies inner frame structure & SHA-256.
+pub fn decrypt_attachment_v2(
+    attachment_id: str,
+    kdf: view PublicKdfParams,
+    aead: view PublicAeadParams,
+    ciphertext: [u8],
+    nfc_passphrase: view SecretBuf,
+    max_single_plain_bytes: u64,
+    policy: KdfPolicyLimits,
+    lang: bglyph.i18n.Lang,
+) -> Result<DecryptedAttachmentPayload, bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    validate_untrusted_kdf_params(kdf, policy, attachment_id.clone(), "BGAT.kdf", lang)?
+    validate_untrusted_aead_params(aead, attachment_id.clone(), "BGAT.aead", lang)?
+
+    if ciphertext.len() < MIN_CIPHERTEXT_BYTES {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CORRUPT_BGAT_TABLE",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.data",
+            message: bglyph.i18n.fmt(lang, "diag.att_corrupt_bgat", ["encrypted entry ciphertext shorter than minimum 63-byte envelope"]),
+            suggestion: "",
+        })
+    }
+    let max_ct = if max_single_plain_bytes > std.u64.MAX - MAX_CIPHERTEXT_OVERHEAD_BYTES {
+        std.u64.MAX
+    } else {
+        max_single_plain_bytes + MAX_CIPHERTEXT_OVERHEAD_BYTES
+    }
+    if ciphertext.len() > max_ct {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_LIMIT_EXCEEDED",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.entries",
+            message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["encrypted attachment ciphertext (${attachment_id})", "${ciphertext.len()}", "$max_ct"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        })
+    }
+
+    let key = derive_aead_key(nfc_passphrase, kdf, policy, attachment_id.clone(), lang)?
+    let aad = encode_bgat_v2_aad(attachment_id.clone(), kdf, aead)
+    let inner_len = ciphertext.len() - AEAD_TAG_BYTES
+    let inner_vec: Vec<u8> = Vec.filled(inner_len, 0u8)
+
+    let rc = bglyph.platform.PlatformSys.crypto_aead_xchacha20poly1305_open(
+        key,
+        aead.nonce,
+        aad,
+        ciphertext,
+        mut inner_vec,
+    )
+    memzero_bytes(mut key)
+
+    if rc != 0 {
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_AUTH_FAILED",
+            rule_id: attachment_id.clone(),
+            field: "passphrase",
+            message: bglyph.i18n.fmt(lang, "diag.pass_auth_failed", [attachment_id.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.pass_auth_failed.fix"),
+        })
+    }
+
+    if inner_vec.len() < INNER_HEADER_FIXED_BYTES + 1
+        || inner_vec[0] != 0x42u8
+        || inner_vec[1] != 0x47u8
+        || inner_vec[2] != 0x50u8
+        || inner_vec[3] != 0x32u8
+    {
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CORRUPT_BGAT_TABLE",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.data",
+            message: bglyph.i18n.fmt(lang, "diag.att_corrupt_bgat", ["decrypted BGP2 frame header invalid"]),
+            suggestion: "",
+        })
+    }
+
+    let name_len = ((inner_vec[4].to_u16() << 8) | inner_vec[5].to_u16()).to_u64()
+    if name_len == 0 || name_len > 255 || INNER_HEADER_FIXED_BYTES + name_len > inner_vec.len() {
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CORRUPT_BGAT_TABLE",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.data",
+            message: bglyph.i18n.fmt(lang, "diag.att_corrupt_bgat", ["decrypted filename length invalid"]),
+            suggestion: "",
+        })
+    }
+
+    let name_end = 6u64 + name_len
+    let .Some(dec_name) = (try std.text.from_utf8_slice(inner_vec[6..name_end])).ok() else {
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CORRUPT_BGAT_TABLE",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.data",
+            message: bglyph.i18n.fmt(lang, "diag.att_corrupt_bgat", ["decrypted filename is not valid UTF-8"]),
+            suggestion: "",
+        })
+    }
+
+    let p_off = name_end
+    let declared_plain_len: u64 = (inner_vec[p_off].to_u64() << 56)
+        | (inner_vec[p_off + 1].to_u64() << 48)
+        | (inner_vec[p_off + 2].to_u64() << 40)
+        | (inner_vec[p_off + 3].to_u64() << 32)
+        | (inner_vec[p_off + 4].to_u64() << 24)
+        | (inner_vec[p_off + 5].to_u64() << 16)
+        | (inner_vec[p_off + 6].to_u64() << 8)
+        | inner_vec[p_off + 7].to_u64()
+
+    let sha_off = p_off + 8u64
+    let data_off = sha_off + 32u64
+    let actual_plain_len = inner_vec.len() - data_off
+    if declared_plain_len != actual_plain_len {
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "CORRUPT_BGAT_TABLE",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.data",
+            message: bglyph.i18n.fmt(lang, "diag.att_corrupt_bgat", ["decrypted payload length mismatch"]),
+            suggestion: "",
+        })
+    }
+    if actual_plain_len > max_single_plain_bytes {
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_LIMIT_EXCEEDED",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.entries",
+            message: bglyph.i18n.fmt(lang, "diag.att_limit_exceeded", ["single attachment bytes (${attachment_id})", "$actual_plain_len", "$max_single_plain_bytes"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.att_limit_exceeded.fix"),
+        })
+    }
+
+    let expected_sha_slice = inner_vec[sha_off..data_off]
+    let payload_slice = inner_vec[data_off..inner_vec.len()]
+    let actual_sha = std.crypto.sha256(payload_slice)
+    if !std.crypto.ct_eq(expected_sha_slice, actual_sha) {
+        let exp_hex = std.enc.hex_str(expected_sha_slice)
+        let act_hex = std.enc.hex_str(actual_sha)
+        memzero_vec(mut inner_vec)
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_DIGEST_MISMATCH",
+            rule_id: attachment_id.clone(),
+            field: "BGAT.data",
+            message: bglyph.i18n.fmt(lang, "diag.att_sha_mismatch", [attachment_id.clone(), exp_hex, act_hex]),
+            suggestion: "",
+        })
+    }
+
+    let sha_hex = std.enc.hex_str(actual_sha)
+    let payload_vec = payload_slice.to_vec()
+    memzero_vec(mut inner_vec)
+
+    .Ok(DecryptedAttachmentPayload {
+        name: dec_name,
+        sha256_hex: sha_hex,
+        data: move payload_vec,
+    })
+}

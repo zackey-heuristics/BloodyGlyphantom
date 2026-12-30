@@ -397,16 +397,25 @@ pub fn run_doctor() -> DoctorReport needs { std.sys.Env, std.sys.Fs, bglyph.plat
     let hb_opt = find_executable_on_path("hb-shape")
     let ots_opt = find_executable_on_path("ots-sanitize")
     let self_ok = run_synthetic_pipeline_self_check(ct_ok)
+    let crypto_ok = bglyph.crypto_ffi.ensure_crypto_initialized(.En).is_ok()
+    let sodium_ver = bglyph.crypto_ffi.libsodium_version_string()
 
     // macOS requires Core Text; Linux/Windows require either in-process FreeType+HarfBuzz or hb-shape CLI.
     let mac_ok = !(std.os.target() is .MacOs) || ct_ok
-    let shaper_ok = mac_ok && (inproc_ok || hb_opt.is_some()) && self_ok
+    let shaper_ok = mac_ok && (inproc_ok || hb_opt.is_some()) && self_ok && crypto_ok
 
     items.push(DoctorItem {
         name: "pipeline-self-check",
         required: true,
         available: self_ok,
         detail: if self_ok { "In-memory sfnt/GSUB/QR/WOFF2 compilation & quirc decode verified" } else { "In-memory pipeline self-check failed" },
+    })
+
+    items.push(DoctorItem {
+        name: "libsodium-crypto",
+        required: true,
+        available: crypto_ok,
+        detail: if crypto_ok { "libsodium $sodium_ver (Argon2id13 + XChaCha20-Poly1305 AEAD)" } else { "libsodium initialization failed" },
     })
 
     items.push(DoctorItem {
@@ -660,6 +669,109 @@ pub fn verify_built_fonts(
     project_dir: str,
     proj: view bglyph.model.Project,
     dist_dir: str,
+    lang: bglyph.i18n.Lang,
+) -> VerifyReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, bglyph.platform.PlatformSys } {
+    let empty_pm = bglyph.attachments.PassphraseMap.empty()
+    verify_built_fonts_with_passphrases(project_dir, proj, dist_dir, empty_pm, lang)
+}
+
+priv fn check_font_attachment_protection_modes(
+    font_bytes: [u8],
+    font_path: str,
+    proj: view bglyph.model.Project,
+    limits: view bglyph.attachments.AttachmentLimits,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> bool {
+    let list_rep = match bglyph.attachments.list_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang) {
+        .Ok(r) => r,
+        .Err(d) => {
+            diags.push(d)
+            return false
+        },
+    }
+    if proj.attachments.is_empty() {
+        if list_rep.has_bgat_table {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "BGAT_NOT_REMOVED",
+                rule_id: "",
+                field: font_path.clone(),
+                message: "Project defines 0 attachments, but built font contains a BGAT table.",
+                suggestion: "",
+            })
+            return false
+        }
+        return true
+    }
+    if !list_rep.has_bgat_table {
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "POST_WRITE_ATTACHMENT_MISMATCH",
+            rule_id: "",
+            field: font_path.clone(),
+            message: "Built font is missing expected BGAT attachment table.",
+            suggestion: "",
+        })
+        return false
+    }
+    let ok = true
+    let by_id: Map<str, bglyph.attachments.AttachmentProtectionMode> = Map.with_capacity(list_rep.entries.len())
+    for e in list_rep.entries {
+        by_id.insert(e.id.clone(), e.protection)
+    }
+    for a in proj.attachments {
+        match (try by_id.get(a.id.clone())).ok() {
+            .Some(actual_pm) => {
+                if actual_pm != a.protection {
+                    ok = false
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "ATTACHMENT_PROTECTION_MISMATCH",
+                        rule_id: a.id.clone(),
+                        field: font_path.clone(),
+                        message: bglyph.i18n.fmt(lang, "diag.prot_mismatch", [a.id.clone(), a.protection.as_str(), actual_pm.as_str()]),
+                        suggestion: "",
+                    })
+                }
+            },
+            .None => {
+                ok = false
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "POST_WRITE_ATTACHMENT_MISMATCH",
+                    rule_id: a.id.clone(),
+                    field: font_path.clone(),
+                    message: "Missing expected attachment '${a.id}' in built font.",
+                    suggestion: "",
+                })
+            },
+        }
+    }
+    let exp_ver: u16 = if bglyph.model.project_has_protected_attachments(proj) {
+        bglyph.attachments.BGAT_VERSION_V2
+    } else {
+        bglyph.attachments.BGAT_VERSION_V1
+    }
+    if list_rep.bgat_version != exp_ver {
+        ok = false
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "ATTACHMENT_PROTECTION_MISMATCH",
+            rule_id: "",
+            field: font_path.clone(),
+            message: "Built font BGAT table version (${list_rep.bgat_version}) did not match expected version ($exp_ver).",
+            suggestion: "",
+        })
+    }
+    ok
+}
+
+pub fn verify_built_fonts_with_passphrases(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    dist_dir: str,
+    passphrases: view bglyph.attachments.PassphraseMap,
     lang: bglyph.i18n.Lang,
 ) -> VerifyReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, bglyph.platform.PlatformSys } {
     let diags: Vec<bglyph.model.Diagnostic> = []
@@ -1039,6 +1151,55 @@ pub fn verify_built_fonts(
     // Verify embedded BGAT attachments in built TTF (and WOFF2 when present) against project.json
     let limits = bglyph.attachments.resolve_attachment_limits()
     let att_diags_before = diags.len()
+
+    // Validate `passphrases` roles & IDs (`verify` expects `current` role for protected IDs only)
+    for i in 0..passphrases.entries.len() {
+        let pid = passphrases.entries[i].0.clone()
+        if passphrases.entries.get_view(i) is .Some(pv) {
+            if pv.1.has_new || !pv.1.has_current {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_PASSPHRASE_ROLE",
+                    rule_id: pid.clone(),
+                    field: "passphrases",
+                    message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["verify expects only 'current' passphrase for '$pid'"]),
+                    suggestion: "",
+                })
+            }
+        }
+        let found_prot = false
+        for a in proj.attachments {
+            if a.id == pid && a.protection == .Passphrase {
+                found_prot = true
+                break
+            }
+        }
+        if !found_prot {
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "UNEXPECTED_PASSPHRASE_ID",
+                rule_id: pid.clone(),
+                field: "passphrases",
+                message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["attachment '$pid' is not configured with protection=\"passphrase\""]),
+                suggestion: "",
+            })
+        }
+    }
+
+    // Cross-check public BGAT protection modes against project.json first (even before decryption!)
+    let ttf_mode_ok = if ttf_exists && !ttf_bytes.is_empty() {
+        check_font_attachment_protection_modes(ttf_bytes, ttf_path.clone(), proj, limits, lang, mut diags)
+    } else {
+        false
+    }
+    let woff2_mode_ok = if !woff2_exists {
+        true
+    } else if !woff2_bytes.is_empty() {
+        check_font_attachment_protection_modes(woff2_bytes, woff2_path.clone(), proj, limits, lang, mut diags)
+    } else {
+        false
+    }
+
     let expected_atts = bglyph.compiler.load_and_validate_project_attachments(
         project_dir.clone(),
         proj,
@@ -1051,6 +1212,47 @@ pub fn verify_built_fonts(
     for ea in expected_atts {
         attachments_total_bytes += ea.data.len()
     }
+
+    let prot_by_id: Map<str, bglyph.attachments.AttachmentProtectionMode> = Map.with_capacity(proj.attachments.len())
+    for a in proj.attachments {
+        prot_by_id.insert(a.id.clone(), a.protection)
+    }
+
+    let expected_checks: Vec<bglyph.attachments.ExpectedWrittenAttachmentCheck> = Vec.with_capacity(expected_atts.len())
+    for ea in expected_atts {
+        let pm = (try prot_by_id.get(ea.id.clone())).ok() ?? .None
+        match pm {
+            .None => {
+                expected_checks.push(.PlainCheck {
+                    id: ea.id.clone(),
+                    name: ea.name.clone(),
+                    length: ea.data.len(),
+                    sha256: bglyph.attachments.sha256_hex(ea.data),
+                })
+            },
+            .Passphrase => {
+                if passphrases.get_current_view(ea.id.clone()) is .Some(cp) {
+                    expected_checks.push(.FreshEncryptedCheck {
+                        id: ea.id.clone(),
+                        expected_name: ea.name.clone(),
+                        expected_plain_len: ea.data.len(),
+                        expected_plain_sha256: bglyph.attachments.sha256_hex(ea.data),
+                        verify_passphrase: cp.clone_secret(),
+                    })
+                } else {
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "PASSPHRASE_REQUIRED",
+                        rule_id: ea.id.clone(),
+                        field: "passphrase",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_required", [ea.id.clone(), "current"]),
+                        suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                    })
+                }
+            },
+        }
+    }
+
     let att_load_had_err = false
     for di in att_diags_before..diags.len() {
         if diags[di].severity == .Error {
@@ -1058,8 +1260,9 @@ pub fn verify_built_fonts(
             break
         }
     }
-    let ttf_att_ok = if ttf_exists && !att_load_had_err {
-        match bglyph.attachments.verify_written_font_attachments_on_disk(ttf_path.clone(), expected_atts, limits, lang) {
+
+    let ttf_att_ok = if ttf_exists && ttf_mode_ok && !att_load_had_err {
+        match bglyph.attachments.verify_written_font_attachments_v2_on_disk(ttf_path.clone(), expected_checks, limits, lang) {
             .Ok(_) => true,
             .Err(errs) => {
                 for ed in move errs { diags.push(move ed) }
@@ -1071,8 +1274,8 @@ pub fn verify_built_fonts(
     }
     let woff2_att_ok = if !woff2_exists {
         true
-    } else if !att_load_had_err {
-        match bglyph.attachments.verify_written_font_attachments_on_disk(woff2_path.clone(), expected_atts, limits, lang) {
+    } else if woff2_mode_ok && !att_load_had_err {
+        match bglyph.attachments.verify_written_font_attachments_v2_on_disk(woff2_path.clone(), expected_checks, limits, lang) {
             .Ok(_) => true,
             .Err(errs) => {
                 for ed in move errs { diags.push(move ed) }
@@ -1082,7 +1285,8 @@ pub fn verify_built_fonts(
     } else {
         false
     }
-    let attachments_verified = !att_load_had_err && ttf_att_ok && woff2_att_ok
+    bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
+    let attachments_verified = !att_load_had_err && ttf_mode_ok && woff2_mode_ok && ttf_att_ok && woff2_att_ok
 
     let any_verifiable_rule = false
     for r in proj.rules {

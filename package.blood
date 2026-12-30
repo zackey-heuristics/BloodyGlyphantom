@@ -25,19 +25,74 @@ Package {
             "bglyph_dialog_save_path"
             "bglyph_copy_clipboard_utf8"
             "bglyph_path_is_symlink_or_reparse"
+            "bglyph_crypto_init"
+            "bglyph_crypto_version"
+            "bglyph_crypto_memzero"
+            "bglyph_crypto_randombytes"
+            "bglyph_crypto_pwhash_argon2id13"
+            "bglyph_crypto_aead_xchacha20poly1305_seal"
+            "bglyph_crypto_aead_xchacha20poly1305_open"
             "blood_ui_post_event"
         ]
         common: Link {
             c_sources: [
                 "csrc/bglyph_platform.c"
+                "csrc/bglyph_crypto.c"
                 "third_party/quirc/quirc.c"
                 "third_party/quirc/decode.c"
                 "third_party/quirc/identify.c"
                 "third_party/quirc/version_db.c"
+                "third_party/libsodium/src/sodium/core.c"
+                "third_party/libsodium/src/sodium/runtime.c"
+                "third_party/libsodium/src/sodium/utils.c"
+                "third_party/libsodium/src/sodium/version.c"
+                "third_party/libsodium/src/sodium/codecs.c"
+                "third_party/libsodium/src/randombytes/randombytes.c"
+                "third_party/libsodium/src/randombytes/sysrandom/randombytes_sysrandom.c"
+                "third_party/libsodium/src/crypto_verify/verify.c"
+                "third_party/libsodium/src/crypto_generichash/crypto_generichash.c"
+                "third_party/libsodium/src/crypto_generichash/blake2b/generichash_blake2.c"
+                "third_party/libsodium/src/crypto_generichash/blake2b/ref/blake2b-ref.c"
+                "third_party/libsodium/src/crypto_generichash/blake2b/ref/blake2b-compress-ref.c"
+                "third_party/libsodium/src/crypto_generichash/blake2b/ref/generichash_blake2b.c"
+                "third_party/libsodium/src/crypto_pwhash/crypto_pwhash.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/argon2.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/argon2-core.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/argon2-encoding.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/argon2-fill-block-ref.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/blake2b-long.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/pwhash_argon2i.c"
+                "third_party/libsodium/src/crypto_pwhash/argon2/pwhash_argon2id.c"
+                "third_party/libsodium/src/crypto_onetimeauth/crypto_onetimeauth.c"
+                "third_party/libsodium/src/crypto_onetimeauth/poly1305/onetimeauth_poly1305.c"
+                "third_party/libsodium/src/crypto_onetimeauth/poly1305/donna/poly1305_donna.c"
+                "third_party/libsodium/src/crypto_core/ed25519/ref10/ed25519_ref10.c"
+                "third_party/libsodium/src/crypto_core/hchacha20/core_hchacha20.c"
+                "third_party/libsodium/src/crypto_core/salsa/ref/core_salsa_ref.c"
+                "third_party/libsodium/src/crypto_core/softaes/softaes.c"
+                "third_party/libsodium/src/crypto_scalarmult/crypto_scalarmult.c"
+                "third_party/libsodium/src/crypto_scalarmult/curve25519/scalarmult_curve25519.c"
+                "third_party/libsodium/src/crypto_scalarmult/curve25519/ref10/x25519_ref10.c"
+                "third_party/libsodium/src/crypto_stream/chacha20/stream_chacha20.c"
+                "third_party/libsodium/src/crypto_stream/chacha20/ref/chacha20_ref.c"
+                "third_party/libsodium/src/crypto_stream/salsa20/stream_salsa20.c"
+                "third_party/libsodium/src/crypto_stream/salsa20/ref/salsa20_ref.c"
+                "third_party/libsodium/src/crypto_aead/aegis128l/aead_aegis128l.c"
+                "third_party/libsodium/src/crypto_aead/aegis128l/aegis128l_soft.c"
+                "third_party/libsodium/src/crypto_aead/aegis256/aead_aegis256.c"
+                "third_party/libsodium/src/crypto_aead/aegis256/aegis256_soft.c"
+                "third_party/libsodium/src/crypto_aead/chacha20poly1305/aead_chacha20poly1305.c"
+                "third_party/libsodium/src/crypto_aead/xchacha20poly1305/aead_xchacha20poly1305.c"
             ]
             include_dirs: [
                 "csrc"
                 "third_party/quirc"
+                "third_party/libsodium/include"
+                "third_party/libsodium/include/sodium"
+            ]
+            c_flags: [
+                "-DSODIUM_STATIC=1"
+                "-DCONFIGURED=1"
             ]
         }
         macos: Link {
@@ -46,6 +101,11 @@ Package {
             ]
             c_flags: [
                 "-fobjc-arc"
+                "-DHAVE_PTHREAD=1"
+                "-DHAVE_SAFE_ARC4RANDOM=1"
+                "-DHAVE_SYS_MMAN_H=1"
+                "-DHAVE_MMAP=1"
+                "-DHAVE_MLOCK=1"
             ]
             frameworks: [
                 "AppKit"
@@ -57,18 +117,24 @@ Package {
         }
         linux: Link {
             c_flags: [
+                "-DHAVE_PTHREAD=1"
+                "-DHAVE_SYS_MMAN_H=1"
+                "-DHAVE_MMAP=1"
+                "-DHAVE_MLOCK=1"
                 "-I/usr/include/freetype2"
                 "-I/usr/include/harfbuzz"
                 "-I/usr/local/include"
             ]
             libs: [
                 "m"
+                "pthread"
                 "optional=harfbuzz"
                 "optional=freetype"
             ]
         }
         windows: Link {
             libs: [
+                "advapi32"
                 "ole32"
                 "oleaut32"
                 "shell32"

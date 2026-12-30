@@ -124,6 +124,7 @@ priv fn generate_attachment_bench_project(base_dir: str, label_slug: str, att_co
             path: rel,
             name: fname,
             rule_ids: move linked,
+            protection: .None,
             extra_json: [],
         })
     }
@@ -139,6 +140,7 @@ priv fn generate_attachment_bench_project(base_dir: str, label_slug: str, att_co
             path: lrel,
             name: lfname,
             rule_ids: ["basement", "plan"],
+            protection: .None,
             extra_json: [],
         })
     }
@@ -302,10 +304,258 @@ priv fn run_attachment_comparison_suite(proj_path: str, label: str) needs {
         std.sync.Shared.with_mutex(mailbox) { mut mb =>
             mb.shutdown = true
             mb.pending_preview = .None
-            mb.pending_exports.clear()
+            for ej in move std.mem.take(mut mb.pending_exports) {
+                ej.wipe()
+            }
             mb.pending_disk_check = .None
             mb.pending_att_stat = .None
-            mb.pending_standalone_jobs.clear()
+            for sj in move std.mem.take(mut mb.pending_standalone_jobs) {
+                (move sj).wipe()
+            }
+        }
+        wake_sink.close()
+        std.sync.Sink.release(move wake_sink)
+        let _ = worker_task.join_ok()
+        std.sync.Sink.release(move done_sink)
+        std.sync.Channel.release(move wake_ch)
+        std.sync.Channel.release(move done_ch)
+        std.sync.Shared.release_mutex(move mailbox)
+    }
+}
+
+/// Generates the 3-item mixed protected/unprotected benchmark project (`schemaVersion: 2`, `25` rules):
+/// - `item-01` (`通報記録.wav`, 512 KiB, passphrase-protected)
+/// - `item-02` (`調査報告書.pdf`, 256 KiB, passphrase-protected)
+/// - `item-03` (`案内.txt`, 4 KiB, unprotected `"none"`)
+priv fn generate_protected_attachment_bench_project(base_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let proj_dir = bglyph.model.host_join(base_dir, "att_bench_protected_v2")
+    let proj_path = generate_benchmark_project(proj_dir, 25)
+    let real_dir = bglyph.model.project_dir_of(proj_path.clone())
+    let txt = (try std.sys.Fs.read_text(proj_path.clone())).ok() ?? ""
+    let .Ok(proj) = bglyph.model.parse_project_json(txt, proj_path.clone(), .En) else {
+        return proj_path
+    }
+    proj.schema_version = 2
+    let att_dir = bglyph.model.host_join(real_dir, "assets/attachments")
+    let _ = try std.sys.Fs.make_dir_all(att_dir.clone())
+
+    let wav_buf: Vec<u8> = Vec.filled(524_288, 0x3C)
+    let pdf_buf: Vec<u8> = Vec.filled(262_144, 0x7A)
+    let txt_buf: Vec<u8> = Vec.filled(4_096, 0x41)
+    let _ = try std.sys.Fs.write(bglyph.model.host_join(att_dir.clone(), "call.wav"), wav_buf)
+    let _ = try std.sys.Fs.write(bglyph.model.host_join(att_dir.clone(), "report.pdf"), pdf_buf)
+    let _ = try std.sys.Fs.write(bglyph.model.host_join(att_dir, "readme.txt"), txt_buf)
+
+    proj.attachments = [
+        bglyph.model.ProjectAttachment {
+            id: "item-01",
+            path: "assets/attachments/call.wav",
+            name: "通報記録.wav",
+            rule_ids: ["basement"],
+            protection: .Passphrase,
+            extra_json: [],
+        },
+        bglyph.model.ProjectAttachment {
+            id: "item-02",
+            path: "assets/attachments/report.pdf",
+            name: "調査報告書.pdf",
+            rule_ids: ["basement"],
+            protection: .Passphrase,
+            extra_json: [],
+        },
+        bglyph.model.ProjectAttachment {
+            id: "item-03",
+            path: "assets/attachments/readme.txt",
+            name: "案内.txt",
+            rule_ids: [],
+            protection: .None,
+            extra_json: [],
+        },
+    ]
+
+    let _ = try std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(proj)))
+    proj_path
+}
+
+priv fn run_protected_attachment_bench_suite(proj_path: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bglyph.platform.PlatformSys,
+} {
+    write_out_str("\n=== BGAT v2 PASSPHRASE-PROTECTED UI RESPONSIVENESS & ASYNC KDF BENCHMARK ===\n")
+
+    scope {
+        let mailbox = std.sync.Shared.new_mutex(bglyph.gui.WorkerMailbox.new())
+        let wake_ch = std.sync.Channel.new<u8>(1)
+        let wake_sink = wake_ch.sink()
+        let done_ch = std.sync.Channel.new<u8>(1)
+        let done_sink = done_ch.sink()
+
+        let shaper_cfg = bglyph.verify_font.resolve_shaper_env_config()
+        let worker_task = fork {
+            let mb_w = std.sync.Shared.share(mailbox)
+            defer std.sync.Shared.release_mutex(move mb_w)
+            bglyph.gui.run_worker_loop(shaper_cfg, mb_w, wake_ch, done_sink)
+        }
+
+        let s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        s.async_worker_active = true
+        let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        scene.prefer(.Instant)
+        let fake_shell = ui.FakeShell {}
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+
+        let drain_turns: u64 = 0
+        while s.preview_computing && drain_turns < 32 {
+            let _ = done_ch.recv_timeout(10_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            s.pending_main_bitmap = .None
+            s.pending_base_bitmap = .None
+            drain_turns += 1
+        }
+        if s.proj_att_stats_map.is_empty() {
+            let _ = done_ch.recv_timeout(5_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+
+        let iters: u64 = 32
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        {
+            let edit_ui: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let msg: bglyph.gui.Msg = match i % 4 {
+                    0 => .SetRuleTextValue { text: "保護添付編集中テスト_${i + 1}" },
+                    1 => .SetWorkspaceTab { idx: (i / 4) % 2 },
+                    2 => .SetPreviewWord { text: "最後の通報と記録_${i + 1}" },
+                    _ => .ToggleSelectedProjectAttachmentProtection,
+                }
+                let (u_ns, _) = step_async_turn_and_settle(mut s, move msg, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                edit_ui.push(u_ns)
+            }
+            // Ensure `item-01` & `item-02` are protected (`ToggleSelectedProjectAttachmentProtection` ran 8 even times)
+            let _ = step_async_turn_and_settle(mut s, .SetWorkspaceTab { idx: 0 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+            print_stats_row(summarize_samples("P1. Protected proj UI edits ", edit_ui[0], move edit_ui, s.perf_stats))
+            write_out_str(
+                "  -> Zero-crypto UI check: payload_reads=${s.perf_stats.attachment_payload_reads}, sha256_hashes=${s.perf_stats.attachment_sha256_computations}, crypto_ops=${s.perf_stats.attachment_crypto_ops}, woff2_builds=${s.perf_stats.woff2_builds}\n",
+            )
+        }
+
+        // Measure non-blocking UI frame latency vs background Argon2id13 + XChaCha20-Poly1305 encrypted export
+        let out_dist = bglyph.model.host_join(bglyph.model.project_dir_of(proj_path), "bench_dist_v2")
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        bglyph.gui.gui_update(mut s, .ExportFontsToPath { out_dir: out_dist.clone() }, mut cmds)
+
+        // Fill export modal masked fields & submit
+        let cur_em = move s.export_pass_modal
+        s.export_pass_modal = .None
+        if move cur_em is .Some(em) {
+            if em.rows.len() >= 2 {
+                em.rows[0].new_field.set_text_programmatic("bench-alpha-合言葉-1")
+                em.rows[0].confirm_field.set_text_programmatic("bench-alpha-合言葉-1")
+                em.rows[0].refresh_live_flags(s.lang)
+                em.rows[1].new_field.set_text_programmatic("bench-beta-合言葉-2")
+                em.rows[1].confirm_field.set_text_programmatic("bench-beta-合言葉-2")
+                em.rows[1].refresh_live_flags(s.lang)
+            }
+            s.export_pass_modal = .Some(move em)
+        }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+
+        let t_exp0 = std.perf.now_ns()
+        bglyph.gui.gui_update(mut s, .SubmitExportPassphraseModal, mut cmds)
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        let exp_ui_ns = std.perf.now_ns() - t_exp0
+
+        while s.export_in_flight_count > 0 {
+            let _ = done_ch.recv_timeout(30_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+        let exp_done_ns = std.perf.now_ns() - t_exp0
+        write_out_str(
+            "  P2. Async BGAT v2 Export (2x Argon2id encrypt + TTF/WOFF2 decrypt-verify): UI frame=${fmt_ms(ns_to_ms(exp_ui_ns))} ms | Background completion=${fmt_ms(ns_to_ms(exp_done_ns))} ms\n",
+        )
+
+        // Open standalone v2 WOFF2 (Locked state, 0 KDF) + decrypt-extract `item-01` only (1x Argon2id off UI thread!)
+        let built_w2 = bglyph.model.host_join(out_dist.clone(), "ArchiveSeven.woff2")
+        let ext_out = bglyph.model.host_join(out_dist, "bench_extracted_v2")
+        bglyph.gui.gui_update(mut s, .SetWorkspaceTab { idx: 1 }, mut cmds)
+        bglyph.gui.gui_update(mut s, .SetAttachmentSubmode { idx: 1 }, mut cmds)
+
+        let t_op0 = std.perf.now_ns()
+        bglyph.gui.open_standalone_font_in_state(mut s, built_w2)
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        let open_ui_ns = std.perf.now_ns() - t_op0
+        while s.standalone_busy {
+            let _ = done_ch.recv_timeout(30_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+        let open_done_ns = std.perf.now_ns() - t_op0
+
+        // Select ONLY `item-01` (`index 0`) for extraction
+        bglyph.gui.gui_update(mut s, .SetStandaloneAllExtractChecks { checked: false }, mut cmds)
+        bglyph.gui.gui_update(mut s, .ToggleStandaloneEntryExtractCheck { index: 0 }, mut cmds)
+        bglyph.gui.gui_update(mut s, .SetStandaloneExtractDirInput { text: ext_out }, mut cmds)
+        bglyph.gui.gui_update(mut s, .PlanStandaloneExtract { select_all: false }, mut cmds)
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        while s.standalone_busy {
+            let _ = done_ch.recv_timeout(30_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+
+        bglyph.gui.gui_update(mut s, .ConfirmStandaloneExtract, mut cmds)
+        let cur_sm = move s.standalone_pass_modal
+        s.standalone_pass_modal = .None
+        if move cur_sm is .Some(sm) {
+            if sm.rows.len() == 1 {
+                sm.rows[0].current_field.set_text_programmatic("bench-alpha-合言葉-1")
+                sm.rows[0].refresh_live_flags(s.lang)
+            }
+            s.standalone_pass_modal = .Some(move sm)
+        }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+
+        let t_ex0 = std.perf.now_ns()
+        bglyph.gui.gui_update(mut s, .SubmitStandalonePassphraseModal, mut cmds)
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        let ext_ui_ns = std.perf.now_ns() - t_ex0
+        while s.standalone_busy {
+            let _ = done_ch.recv_timeout(30_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        }
+        let ext_done_ns = std.perf.now_ns() - t_ex0
+
+        write_out_str(
+            "  P3. Standalone v2 WOFF2 Open (Locked, 0 KDF): UI frame=${fmt_ms(ns_to_ms(open_ui_ns))} ms | Background completion=${fmt_ms(ns_to_ms(open_done_ns))} ms\n",
+        )
+        write_out_str(
+            "  P4. Standalone v2 WOFF2 Decrypt item-01 Only: UI frame=${fmt_ms(ns_to_ms(ext_ui_ns))} ms | Background completion=${fmt_ms(ns_to_ms(ext_done_ns))} ms\n",
+        )
+
+        bglyph.gui.wipe_all_gui_secrets(mut s)
+        std.sync.Shared.with_mutex(mailbox) { mut mb =>
+            mb.shutdown = true
+            mb.pending_preview = .None
+            for ej in move std.mem.take(mut mb.pending_exports) {
+                ej.wipe()
+            }
+            mb.pending_disk_check = .None
+            mb.pending_att_stat = .None
+            for sj in move std.mem.take(mut mb.pending_standalone_jobs) {
+                (move sj).wipe()
+            }
         }
         wake_sink.close()
         std.sync.Sink.release(move wake_sink)
@@ -756,7 +1006,9 @@ priv fn run_suite_for_dataset(proj_path: str, label: str) needs {
         std.sync.Shared.with_mutex(mailbox) { mut mb =>
             mb.shutdown = true
             mb.pending_preview = .None
-            mb.pending_exports.clear()
+            for ej in move std.mem.take(mut mb.pending_exports) {
+                ej.wipe()
+            }
             mb.pending_disk_check = .None
         }
         wake_sink.close()
@@ -790,11 +1042,13 @@ pub fn main() -> u8 {
 
         let att_none = generate_attachment_bench_project(bench_root.clone(), "none", 0, 0)
         let att_multi = generate_attachment_bench_project(bench_root.clone(), "multi12", 12, 0)
-        let att_large = generate_attachment_bench_project(bench_root, "large8mb", 3, 8_388_608)
+        let att_large = generate_attachment_bench_project(bench_root.clone(), "large8mb", 3, 8_388_608)
+        let att_prot = generate_protected_attachment_bench_project(bench_root)
 
         run_attachment_comparison_suite(att_none, "25 Rules / No Attachments (0 files)")
         run_attachment_comparison_suite(att_multi, "25 Rules / Multiple Attachments (12 files)")
         run_attachment_comparison_suite(att_large, "25 Rules / Large Attachment (3 files + 8 MiB WAV)")
+        run_protected_attachment_bench_suite(att_prot)
         0
     }
 }

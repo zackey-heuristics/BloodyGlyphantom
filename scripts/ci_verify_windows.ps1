@@ -13,13 +13,18 @@ function Invoke-Native {
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
         [string[]]$ArgList = @(),
-        [int]$ExpectedExitCode = 0
+        [int]$ExpectedExitCode = 0,
+        [string]$StdinText = $null
     )
     $Psi = [System.Diagnostics.ProcessStartInfo]::new()
     $Psi.FileName = $Exe
     $Psi.WorkingDirectory = (Get-Location).ProviderPath
     foreach ($a in $ArgList) {
         $Psi.ArgumentList.Add($a)
+    }
+    if ($null -ne $StdinText) {
+        $Psi.RedirectStandardInput = $true
+        $Psi.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false)
     }
     $Psi.RedirectStandardOutput = $true
     $Psi.RedirectStandardError  = $true
@@ -28,6 +33,10 @@ function Invoke-Native {
     $Psi.UseShellExecute = $false
 
     $Proc = [System.Diagnostics.Process]::Start($Psi)
+    if ($null -ne $StdinText) {
+        $Proc.StandardInput.Write($StdinText)
+        $Proc.StandardInput.Close()
+    }
     $StdOutTask = $Proc.StandardOutput.ReadToEndAsync()
     $StdErrTask = $Proc.StandardError.ReadToEndAsync()
     $Proc.WaitForExit()
@@ -113,6 +122,10 @@ try {
 
     $DocObj = (Invoke-Native -Exe $BglyphExe -ArgList @("doctor", "--json")).StdOut | ConvertFrom-Json
     if (-not $DocObj.ok) { throw "doctor ok != true" }
+    $SodiumChk = $DocObj.data.dependencies | Where-Object { $_.name -eq "libsodium-crypto" } | Select-Object -First 1
+    if (-not $SodiumChk -or -not $SodiumChk.available -or ($SodiumChk.detail -notmatch "1\.0\.20")) {
+        throw "libsodium 1.0.20 check missing or failed in doctor output"
+    }
 
     $InitObj = (Invoke-Native -Exe $BglyphExe -ArgList @("init", $ProjDir, "--json")).StdOut | ConvertFrom-Json
     if (-not $InitObj.ok) { throw "init ok != true" }
@@ -262,7 +275,67 @@ try {
         if (-not $StripVer.ok -or $StripVer.data.attachmentCount -ne 0 -or $StripVer.data.hasBgatTable) {
             throw "Expected BGAT table omission after removing last attachment ($Ext)"
         }
+
+        # BGAT v2 per-attachment optional passphrase lifecycle via --passphrases-stdin on Windows (TTF & WOFF2)
+        $V2Dir = Join-Path $WorkTmp "v2_standalone_$Ext"
+        New-Item -ItemType Directory -Force -Path $V2Dir | Out-Null
+        $V2S1   = Join-Path $V2Dir "s1.$Ext"
+        $V2S2   = Join-Path $V2Dir "s2.$Ext"
+        $V2Mix  = Join-Path $V2Dir "mixed_v2.$Ext"
+        $V2Rek  = Join-Path $V2Dir "rekeyed.$Ext"
+        $V2Unp1 = Join-Path $V2Dir "unp1.$Ext"
+        $V2Bv1  = Join-Path $V2Dir "back_v1.$Ext"
+
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "add", $StripFont, "--id", "item-01", "--file", $CallWavPath, "--name", "通報記録.wav", "--protect", "--out", $V2S1, "--passphrases-stdin", "--json") -StdinText '{"item-01":{"new":"雨の旧市庁舎 第七鍵 #01"}}'
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "add", $V2S1, "--id", "item-02", "--file", $ReportPdfPath, "--name", "調査報告書.pdf", "--protect", "--out", $V2S2, "--passphrases-stdin", "--json") -StdinText '{"item-02":{"new":"Midnight Room 404 — 調査票"}}'
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "add", $V2S2, "--id", "item-03", "--file", $NotesBinPath, "--name", "案内.bin", "--out", $V2Mix, "--json")
+
+        $V2Lst = (Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "list", $V2Mix, "--json")).StdOut | ConvertFrom-Json
+        if (-not $V2Lst.ok -or $V2Lst.data.bgatVersion -ne 2 -or $V2Lst.data.attachmentCount -ne 3) {
+            throw "Expected BGAT v2 with 3 entries ($Ext)"
+        }
+        $V2PubOut = Join-Path $V2Dir "ext_pub"
+        $V2AOut   = Join-Path $V2Dir "ext_01"
+        $V2BadOut = Join-Path $V2Dir "ext_wrong"
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "extract", $V2Mix, "--id", "item-03", "--out-dir", $V2PubOut, "--json")
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $V2PubOut "案内.bin")).Hash.ToLowerInvariant() -ne $ShaNotesOrig) {
+            throw "Unprotected item-03 SHA-256 mismatch ($Ext)"
+        }
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "extract", $V2Mix, "--id", "item-01", "--out-dir", $V2AOut, "--passphrases-stdin", "--json") -StdinText '{"item-01":{"current":"雨の旧市庁舎 第七鍵 #01"}}'
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $V2AOut "通報記録.wav")).Hash.ToLowerInvariant() -ne $ShaCallOrig) {
+            throw "Protected item-01 SHA-256 mismatch ($Ext)"
+        }
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "extract", $V2Mix, "--id", "item-02", "--out-dir", $V2BadOut, "--passphrases-stdin", "--json") -StdinText '{"item-02":{"current":"雨の旧市庁舎 第七鍵 #01"}}' -ExpectedExitCode 2
+        if (Test-Path -LiteralPath $V2BadOut) {
+            throw "Wrong passphrase extraction must not commit output directory ($Ext)"
+        }
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "change-passphrase", $V2Mix, "--id", "item-01", "--out", $V2Rek, "--passphrases-stdin", "--json") -StdinText '{"item-01":{"current":"雨の旧市庁舎 第七鍵 #01","new":"改訂後の合言葉 Alpha-2"}}'
+        $V2RekVer = (Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "verify", $V2Rek, "--id", "item-01", "--passphrases-stdin", "--json") -StdinText '{"item-01":{"current":"改訂後の合言葉 Alpha-2"}}').StdOut | ConvertFrom-Json
+        if (-not $V2RekVer.ok -or -not $V2RekVer.data.verified) { throw "Rekeyed verify failed ($Ext)" }
+        $null = Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "unprotect", $V2Rek, "--id", "item-01", "--out", $V2Unp1, "--passphrases-stdin", "--json") -StdinText '{"item-01":{"current":"改訂後の合言葉 Alpha-2"}}'
+        $V2Back = (Invoke-Native -Exe $BglyphExe -ArgList @("attachments", "unprotect", $V2Unp1, "--id", "item-02", "--out", $V2Bv1, "--passphrases-stdin", "--json") -StdinText '{"item-02":{"current":"Midnight Room 404 — 調査票"}}').StdOut | ConvertFrom-Json
+        if (-not $V2Back.ok -or $V2Back.data.bgatVersion -ne 1) { throw "Expected BGAT v1 after unprotecting last item ($Ext)" }
     }
+
+    # SchemaVersion 2 project build + verify via --passphrases-stdin on Windows
+    $PreV2Ins = (Invoke-Native -Exe $BglyphExe -ArgList @("inspect", $ProjJson, "--json")).StdOut | ConvertFrom-Json
+    $V2ChgPath  = Join-Path $ProjDir "v2_prot_changes.json"
+    $V2PropPath = Join-Path $ProjDir "ci_v2.proposal.json"
+    $V2ChgObj = @{
+        schemaVersion = 2
+        baseRevision  = $PreV2Ins.revision
+        operations    = @(
+            @{ op = "update_attachment"; id = "call"; set = @{ protection = "passphrase" } }
+        )
+    }
+    Set-Content -LiteralPath $V2ChgPath -Value ($V2ChgObj | ConvertTo-Json -Depth 8) -Encoding utf8NoBOM
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("propose", $ProjJson, "--changes", $V2ChgPath, "--out", $V2PropPath, "--json")
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("apply", $ProjJson, "--proposal", $V2PropPath, "--json")
+    $DistV2 = Join-Path $WorkTmp "dist_v2_proj"
+    $V2Build = (Invoke-Native -Exe $BglyphExe -ArgList @("build", $ProjJson, "--format", "ttf,woff2", "--out", $DistV2, "--passphrases-stdin", "--json") -StdinText '{"call":{"new":"プロジェクト配布用パスフレーズ 01"}}').StdOut | ConvertFrom-Json
+    if (-not $V2Build.ok -or $V2Build.data.bgatVersion -ne 2) { throw "Expected bgatVersion=2 on protected project build" }
+    $V2Ver = (Invoke-Native -Exe $BglyphExe -ArgList @("verify", $ProjJson, "--out", $DistV2, "--passphrases-stdin", "--json") -StdinText '{"call":{"current":"プロジェクト配布用パスフレーズ 01"}}').StdOut | ConvertFrom-Json
+    if (-not $V2Ver.ok -or -not $V2Ver.data.attachmentsVerified) { throw "Expected attachmentsVerified=true on protected project verify" }
     if ($Ver.data.rulesVerifiedCount -lt 5) { throw "Vacuous rulesVerifiedCount: $($Ver.data.rulesVerifiedCount)" }
     if (-not $Ver.data.harfbuzzChecked -or $Ver.data.harfbuzzCheckedCount -lt 5) {
         throw "Expected non-vacuous HarfBuzz verification on Windows, got checked=$($Ver.data.harfbuzzChecked) count=$($Ver.data.harfbuzzCheckedCount)"
@@ -299,7 +372,27 @@ try {
     $GuiOut = $GuiOutTask.GetAwaiter().GetResult() + "`n" + $GuiErrTask.GetAwaiter().GetResult()
     Write-Host $GuiOut
     $GuiSmokeStatus = if ($Proc.ExitCode -eq 0 -and $GuiOut -match "GUI_SMOKE_OK") {
-        "pass (Win32/D3D12 window opened + first preview texture uploaded, 0 WOFF2)"
+        $PsiV2 = [System.Diagnostics.ProcessStartInfo]::new()
+        $PsiV2.FileName = $BglyphExe
+        $PsiV2.ArgumentList.Add("gui")
+        $PsiV2.ArgumentList.Add((Join-Path $WorkTmp "v2_standalone_woff2\mixed_v2.woff2"))
+        $PsiV2.ArgumentList.Add("--smoke-first-frame")
+        $PsiV2.RedirectStandardOutput = $true
+        $PsiV2.RedirectStandardError  = $true
+        $PsiV2.UseShellExecute = $false
+        $ProcV2 = [System.Diagnostics.Process]::Start($PsiV2)
+        $V2OutTask = $ProcV2.StandardOutput.ReadToEndAsync()
+        $V2ErrTask = $ProcV2.StandardError.ReadToEndAsync()
+        if (-not $ProcV2.WaitForExit(25000)) {
+            $ProcV2.Kill($true)
+            throw "Standalone BGAT v2 GUI smoke timed out after 25s"
+        }
+        $GuiV2Out = $V2OutTask.GetAwaiter().GetResult() + "`n" + $V2ErrTask.GetAwaiter().GetResult()
+        Write-Host $GuiV2Out
+        if ($ProcV2.ExitCode -ne 0 -or $GuiV2Out -notmatch "standalone_entries=3") {
+            throw "Standalone BGAT v2 GUI smoke failed ($($ProcV2.ExitCode)): $GuiV2Out"
+        }
+        "pass (Win32/D3D12 project + standalone BGAT v2 locked window opened, 0 WOFF2)"
     } elseif ($Proc.ExitCode -eq 3) {
         "skipped cleanly (exit 3: headless Windows service session without D3D12 swapchain)"
     } else {
@@ -328,8 +421,18 @@ try {
     Copy-Item -LiteralPath (Join-Path $RootDir "LICENSE") -Destination (Join-Path $PkgRoot "LICENSE")
     Copy-Item -LiteralPath (Join-Path $RootDir "assets\sample\OFL.txt") -Destination (Join-Path $PkgRoot "licenses\BIZUDGothic-OFL.txt")
     Copy-Item -LiteralPath (Join-Path $RootDir "third_party\quirc\LICENSE") -Destination (Join-Path $PkgRoot "licenses\quirc-ISC-LICENSE.txt")
+    Copy-Item -LiteralPath (Join-Path $RootDir "third_party\libsodium\LICENSE") -Destination (Join-Path $PkgRoot "licenses\libsodium-ISC-LICENSE.txt")
     Copy-Item -LiteralPath (Join-Path $RootDir "README.md") -Destination (Join-Path $PkgRoot "README.md")
     Copy-Item -LiteralPath (Join-Path $RootDir "README.ja.md") -Destination (Join-Path $PkgRoot "README.ja.md")
+    $PkgDocsDir = Join-Path $PkgRoot "docs"
+    New-Item -ItemType Directory -Force -Path $PkgDocsDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.md")
+    Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.ja.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.ja.md")
+    $PkgBrowserDir = Join-Path $PkgRoot "examples\browser-unlocker"
+    New-Item -ItemType Directory -Force -Path $PkgBrowserDir | Out-Null
+    foreach ($Bf in @("bgat-unlocker.js", "tokens.css", "styles.css", "index.html", "README.md")) {
+        Copy-Item -LiteralPath (Join-Path $RootDir "examples\browser-unlocker\$Bf") -Destination (Join-Path $PkgBrowserDir $Bf)
+    }
 
     $ZipPath = Join-Path $ArtifactOutDir "$ArtifactId.zip"
     if (Test-Path -LiteralPath $ZipPath) { Remove-Item -Force -LiteralPath $ZipPath }
@@ -373,7 +476,7 @@ try {
 | Blood Toolchain | ``$BloodVer`` |
 | Static Check / Lint / Unit & Fuzz Tests | Pass (``blood check``, ``blood lint``, ``blood test``) |
 | CLI E2E + Proposal Conflict + Bilingual Parity | Pass (including spaces & Japanese path ``検証 空白 Windows\archive``) |
-| BGAT v1 Embedded Attachments (TTF & WOFF2) | Pass (collab propose/conflict/apply, font-only list/verify/extract, Japanese+space names, last-remove BGAT omission) |
+| BGAT v1 / v2 Embedded Attachments (TTF & WOFF2) | Pass (unprotected BGAT v1 + Argon2id13/XChaCha20-Poly1305 BGAT v2, independent triggers vs passphrases, font-only list/verify/extract/rekey/unprotect) |
 | GUI State / Async Coalescing / Zero-WOFF2 Counter Tests | Pass (``0`` TTF rebuilds on preview-only edits, ``0`` WOFF2 in live preview) |
 | Font Shaping & Raster Backend | ``$RenderBackend`` (in-process native preview: ``$InProcPreview``, external ``hb-shape.exe`` + pure-Blood ``glyf`` rasterizer, rules verified: ``$RulesVerified``, ``hb-shape`` count: ``$HbCheckedCount``) |
 | Native Window First-Frame Smoke | $GuiSmokeStatus |

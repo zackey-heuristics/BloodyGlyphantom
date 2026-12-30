@@ -160,6 +160,498 @@ priv fn single_error(code: str, field: str, msg: str) -> Vec<bglyph.model.Diagno
     }]
 }
 
+priv enum PassphrasePromptNeed {
+    NeedNew { id: str }
+    NeedCurrent { id: str }
+    NeedCurrentAndNew { id: str }
+}
+
+priv fn is_forbidden_cli_secret_flag(tok: str) -> bool {
+    let flag_part = if (try tok.find("=")).ok() is .Some(eq_ix) {
+        let v: view str = tok[0..eq_ix]
+        v.to_owned()
+    } else {
+        tok.clone()
+    }
+    let lower = std.text.ascii_lower_str(flag_part)
+    lower == "--passphrase"
+        || lower == "--password"
+        || lower == "--secret"
+        || lower == "--key"
+        || lower == "--current-passphrase"
+        || lower == "--new-passphrase"
+}
+
+/// Parses a `--passphrases-stdin` UTF-8 JSON payload (`{"<id>": {"current"?: "...", "new"?: "..."}}`),
+/// rejecting duplicate IDs/keys, unknown role keys, empty objects, or non-string values WITHOUT quoting secret values.
+pub fn parse_passphrases_stdin_json(
+    raw_utf8: [u8],
+    lang: bglyph.i18n.Lang,
+) -> Result<bglyph.attachments.PassphraseMap, bglyph.model.Diagnostic> needs { bglyph.platform.PlatformSys } {
+    let .Some(json_str) = (try std.text.from_utf8_slice(raw_utf8)).ok() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_PASSPHRASE_STDIN",
+            rule_id: "",
+            field: "--passphrases-stdin",
+            message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["stdin is not valid UTF-8"]),
+            suggestion: "",
+        })
+    }
+    let parsed_res = try std.json.Value.parse(json_str.clone())
+    bglyph.crypto_ffi.memzero_str(mut json_str)
+    let .Ok(root) = parsed_res else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_PASSPHRASE_STDIN",
+            rule_id: "",
+            field: "--passphrases-stdin",
+            message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["malformed JSON syntax on stdin"]),
+            suggestion: "",
+        })
+    }
+
+    let pm = bglyph.attachments.PassphraseMap.empty()
+    match root {
+        .Object { keys, values } => {
+            let seen_ids: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                let id = keys.get(i).clone()
+                if id.is_empty() {
+                    pm.wipe()
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "INVALID_PASSPHRASE_STDIN",
+                        rule_id: "",
+                        field: "--passphrases-stdin",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["attachment ID key cannot be empty"]),
+                        suggestion: "",
+                    })
+                }
+                if !seen_ids.insert(id.clone()) {
+                    pm.wipe()
+                    return .Err(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "DUPLICATE_PASSPHRASE_ID",
+                        rule_id: id.clone(),
+                        field: "--passphrases-stdin",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["duplicate attachment ID '$id'"]),
+                        suggestion: "",
+                    })
+                }
+                let role_obj = values.get(i)
+                match role_obj {
+                    .Object { keys: rkeys, values: rvals } => {
+                        if rkeys.len() == 0 {
+                            pm.wipe()
+                            return .Err(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "INVALID_PASSPHRASE_ROLE",
+                                rule_id: id.clone(),
+                                field: "--passphrases-stdin",
+                                message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["empty role object for '$id' (expected 'current' and/or 'new')"]),
+                                suggestion: "",
+                            })
+                        }
+                        let seen_roles: Set<str> = Set.new()
+                        let has_cur = false
+                        let cur_sb = bglyph.crypto_ffi.SecretBuf.empty()
+                        let has_new = false
+                        let new_sb = bglyph.crypto_ffi.SecretBuf.empty()
+
+                        for ri in 0..rkeys.len() {
+                            let rk = rkeys.get(ri).clone()
+                            if !seen_roles.insert(rk.clone()) {
+                                cur_sb.wipe()
+                                new_sb.wipe()
+                                pm.wipe()
+                                return .Err(bglyph.model.Diagnostic {
+                                    severity: .Error,
+                                    code: "INVALID_PASSPHRASE_STDIN",
+                                    rule_id: id.clone(),
+                                    field: "--passphrases-stdin",
+                                    message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["duplicate role key '$rk' for '$id'"]),
+                                    suggestion: "",
+                                })
+                            }
+                            if rk != "current" && rk != "new" {
+                                cur_sb.wipe()
+                                new_sb.wipe()
+                                pm.wipe()
+                                return .Err(bglyph.model.Diagnostic {
+                                    severity: .Error,
+                                    code: "INVALID_PASSPHRASE_ROLE",
+                                    rule_id: id.clone(),
+                                    field: "--passphrases-stdin",
+                                    message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["unknown role '$rk' for '$id' (expected 'current' or 'new')"]),
+                                    suggestion: "",
+                                })
+                            }
+                            let .Some(raw_pass_s) = rvals.get(ri).as_str() else {
+                                cur_sb.wipe()
+                                new_sb.wipe()
+                                pm.wipe()
+                                return .Err(bglyph.model.Diagnostic {
+                                    severity: .Error,
+                                    code: "INVALID_PASSPHRASE_STDIN",
+                                    rule_id: id.clone(),
+                                    field: "--passphrases-stdin",
+                                    message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["role '$rk' for '$id' must be a UTF-8 string"]),
+                                    suggestion: "",
+                                })
+                            }
+                            let norm_res = bglyph.crypto_ffi.normalize_passphrase_utf8(
+                                std.bytes.of_str(raw_pass_s),
+                                id,
+                                "passphrases.$id.$rk",
+                                lang,
+                            )
+                            bglyph.crypto_ffi.memzero_str(mut raw_pass_s)
+                            let norm_sb = match move norm_res {
+                                .Ok(sb) => sb,
+                                .Err(d) => {
+                                    cur_sb.wipe()
+                                    new_sb.wipe()
+                                    pm.wipe()
+                                    return .Err(d)
+                                },
+                            }
+                            if rk == "current" {
+                                has_cur = true
+                                cur_sb = move norm_sb
+                            } else {
+                                has_new = true
+                                new_sb = move norm_sb
+                            }
+                        }
+
+                        let _ = pm.insert_entry(
+                            id,
+                            bglyph.attachments.PassphraseEntry {
+                                has_current: has_cur,
+                                current: move cur_sb,
+                                has_new,
+                                new_pass: move new_sb,
+                            },
+                        )
+                    },
+                    _ => {
+                        pm.wipe()
+                        return .Err(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "INVALID_PASSPHRASE_STDIN",
+                            rule_id: id.clone(),
+                            field: "--passphrases-stdin",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["entry for '$id' must be an object with 'current' and/or 'new'"]),
+                            suggestion: "",
+                        })
+                    },
+                }
+            }
+        },
+        _ => {
+            return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "INVALID_PASSPHRASE_STDIN",
+                rule_id: "",
+                field: "--passphrases-stdin",
+                message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["top-level value must be a JSON object mapping attachment IDs to role objects"]),
+                suggestion: "",
+            })
+        },
+    }
+    .Ok(move pm)
+}
+
+priv fn strip_tty_line_ending(raw: [u8]) -> [u8] {
+    let end = raw.len()
+    if end > 0 && raw[end - 1] == '\n' {
+        end -= 1
+    }
+    if end > 0 && raw[end - 1] == '\r' {
+        end -= 1
+    }
+    raw[0..end]
+}
+
+priv fn prompt_single_secret_tty(
+    prompt: str,
+    att_id: str,
+    field: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<bglyph.crypto_ffi.SecretBuf, bglyph.model.Diagnostic> needs {
+    std.sys.Stdio,
+    std.sys.Tty,
+    bglyph.platform.PlatformSys,
+} {
+    let raw_bytes = std.sys.Tty.prompt_no_echo(prompt, 2048) catch {
+        _ => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "PASSPHRASE_REQUIRED",
+            rule_id: att_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.pass_required", [att_id.clone(), "tty"]),
+            suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+        }),
+    }
+    let trimmed_line = strip_tty_line_ending(raw_bytes.view_of())
+    let res = bglyph.crypto_ffi.normalize_passphrase_utf8(trimmed_line, att_id, field, lang)
+    raw_bytes.zeroize()
+    res
+}
+
+priv fn resolve_command_passphrases(
+    needs_list: [PassphrasePromptNeed],
+    use_stdin: bool,
+    json_mode: bool,
+    lang: bglyph.i18n.Lang,
+) -> Result<bglyph.attachments.PassphraseMap, Vec<bglyph.model.Diagnostic>> needs {
+    std.sys.Stdio,
+    std.sys.Tty,
+    bglyph.platform.PlatformSys,
+} {
+    if use_stdin {
+        let raw_buf = std.sys.Stdio.read_all_bytes(262144) catch {
+            _ => return .Err([bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "INVALID_PASSPHRASE_STDIN",
+                rule_id: "",
+                field: "--passphrases-stdin",
+                message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["failed to read stdin"]),
+                suggestion: "",
+            }]),
+        }
+        let pm_res = parse_passphrases_stdin_json(raw_buf.view_of(), lang)
+        raw_buf.zeroize()
+        let pm = match move pm_res {
+            .Ok(m) => m,
+            .Err(d) => return .Err([d]),
+        }
+
+        let diags: Vec<bglyph.model.Diagnostic> = []
+        for i in 0..pm.entries.len() {
+            let pid = pm.entries[i].0.clone()
+            let expected = false
+            for n in needs_list {
+                let nid = match n {
+                    .NeedNew { id } => id.clone(),
+                    .NeedCurrent { id } => id.clone(),
+                    .NeedCurrentAndNew { id } => id.clone(),
+                }
+                if nid == pid {
+                    expected = true
+                    break
+                }
+            }
+            if !expected {
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNEXPECTED_PASSPHRASE_ID",
+                    rule_id: pid.clone(),
+                    field: "--passphrases-stdin",
+                    message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["unexpected or unprotected attachment ID '$pid'"]),
+                    suggestion: "",
+                })
+            }
+        }
+
+        for n in needs_list {
+            match n {
+                .NeedNew { id } => {
+                    if !pm.contains_id(id.clone()) {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "PASSPHRASE_REQUIRED",
+                            rule_id: id.clone(),
+                            field: "passphrase",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_required", [id.clone(), "new"]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                        })
+                    } else if pm.get_current_view(id.clone()).is_some() || pm.get_new_view(id.clone()).is_none() {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "INVALID_PASSPHRASE_ROLE",
+                            rule_id: id.clone(),
+                            field: "--passphrases-stdin",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["operation expects strictly {\"new\": \"...\"} for '$id'"]),
+                            suggestion: "",
+                        })
+                    }
+                },
+                .NeedCurrent { id } => {
+                    if !pm.contains_id(id.clone()) {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "PASSPHRASE_REQUIRED",
+                            rule_id: id.clone(),
+                            field: "passphrase",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_required", [id.clone(), "current"]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                        })
+                    } else if pm.get_new_view(id.clone()).is_some() || pm.get_current_view(id.clone()).is_none() {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "INVALID_PASSPHRASE_ROLE",
+                            rule_id: id.clone(),
+                            field: "--passphrases-stdin",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["operation expects strictly {\"current\": \"...\"} for '$id'"]),
+                            suggestion: "",
+                        })
+                    }
+                },
+                .NeedCurrentAndNew { id } => {
+                    if !pm.contains_id(id.clone()) {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "PASSPHRASE_REQUIRED",
+                            rule_id: id.clone(),
+                            field: "passphrase",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_required", [id.clone(), "current+new"]),
+                            suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+                        })
+                    } else if pm.get_current_view(id.clone()).is_none() || pm.get_new_view(id.clone()).is_none() {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "INVALID_PASSPHRASE_ROLE",
+                            rule_id: id.clone(),
+                            field: "--passphrases-stdin",
+                            message: bglyph.i18n.fmt(lang, "diag.pass_stdin_bad", ["change-passphrase expects both 'current' and 'new' for '$id'"]),
+                            suggestion: "",
+                        })
+                    }
+                },
+            }
+        }
+
+        if !diags.is_empty() {
+            pm.wipe()
+            return .Err(diags)
+        }
+        return .Ok(move pm)
+    }
+
+    if needs_list.is_empty() {
+        return .Ok(bglyph.attachments.PassphraseMap.empty())
+    }
+
+    if json_mode || !std.sys.Stdio.is_tty(0) {
+        let diags: Vec<bglyph.model.Diagnostic> = Vec.with_capacity(needs_list.len())
+        for n in needs_list {
+            let (id, role) = match n {
+                .NeedNew { id } => (id.clone(), "new"),
+                .NeedCurrent { id } => (id.clone(), "current"),
+                .NeedCurrentAndNew { id } => (id.clone(), "current+new"),
+            }
+            diags.push(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "PASSPHRASE_REQUIRED",
+                rule_id: id.clone(),
+                field: "passphrase",
+                message: bglyph.i18n.fmt(lang, "diag.pass_required", [id, role]),
+                suggestion: bglyph.i18n.tr(lang, "diag.pass_required.fix"),
+            })
+        }
+        return .Err(diags)
+    }
+
+    let pm = bglyph.attachments.PassphraseMap.empty()
+    for n in needs_list {
+        match n {
+            .NeedCurrent { id } => {
+                let prompt_lbl = bglyph.i18n.fmt(lang, "cli.prompt.current", [id.clone()])
+                let cur_sb = match prompt_single_secret_tty(prompt_lbl, id.clone(), "passphrase.current", lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        pm.wipe()
+                        return .Err([d])
+                    },
+                }
+                let _ = pm.insert_entry(id.clone(), bglyph.attachments.PassphraseEntry.only_current(move cur_sb))
+            },
+            .NeedNew { id } => {
+                let p1_lbl = bglyph.i18n.fmt(lang, "cli.prompt.new", [id.clone()])
+                let sb1 = match prompt_single_secret_tty(p1_lbl, id.clone(), "passphrase.new", lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        pm.wipe()
+                        return .Err([d])
+                    },
+                }
+                let p2_lbl = bglyph.i18n.fmt(lang, "cli.prompt.confirm", [id.clone()])
+                let sb2 = match prompt_single_secret_tty(p2_lbl, id.clone(), "passphrase.confirm", lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        sb1.wipe()
+                        pm.wipe()
+                        return .Err([d])
+                    },
+                }
+                let matched = sb1.ct_equals(sb2)
+                sb2.wipe()
+                if !matched {
+                    sb1.wipe()
+                    pm.wipe()
+                    return .Err([bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "PASSPHRASE_CONFIRM_MISMATCH",
+                        rule_id: id.clone(),
+                        field: "passphrase.confirm",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_mismatch", [id.clone()]),
+                        suggestion: "",
+                    }])
+                }
+                let _ = pm.insert_entry(id.clone(), bglyph.attachments.PassphraseEntry.only_new(move sb1))
+            },
+            .NeedCurrentAndNew { id } => {
+                let pc_lbl = bglyph.i18n.fmt(lang, "cli.prompt.current", [id.clone()])
+                let cur_sb = match prompt_single_secret_tty(pc_lbl, id.clone(), "passphrase.current", lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        pm.wipe()
+                        return .Err([d])
+                    },
+                }
+                let p1_lbl = bglyph.i18n.fmt(lang, "cli.prompt.new", [id.clone()])
+                let sb1 = match prompt_single_secret_tty(p1_lbl, id.clone(), "passphrase.new", lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        cur_sb.wipe()
+                        pm.wipe()
+                        return .Err([d])
+                    },
+                }
+                let p2_lbl = bglyph.i18n.fmt(lang, "cli.prompt.confirm", [id.clone()])
+                let sb2 = match prompt_single_secret_tty(p2_lbl, id.clone(), "passphrase.confirm", lang) {
+                    .Ok(sb) => sb,
+                    .Err(d) => {
+                        cur_sb.wipe()
+                        sb1.wipe()
+                        pm.wipe()
+                        return .Err([d])
+                    },
+                }
+                let matched = sb1.ct_equals(sb2)
+                sb2.wipe()
+                if !matched {
+                    cur_sb.wipe()
+                    sb1.wipe()
+                    pm.wipe()
+                    return .Err([bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "PASSPHRASE_CONFIRM_MISMATCH",
+                        rule_id: id.clone(),
+                        field: "passphrase.confirm",
+                        message: bglyph.i18n.fmt(lang, "diag.pass_mismatch", [id.clone()]),
+                        suggestion: "",
+                    }])
+                }
+                let _ = pm.insert_entry(id.clone(), bglyph.attachments.PassphraseEntry.both(move cur_sb, move sb1))
+            },
+        }
+    }
+    .Ok(move pm)
+}
+
 priv fn parse_csv_list(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in raw.split(",") {
@@ -449,7 +941,7 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         write_stdout("Attachments (${proj.attachments.len()}):\n")
         for a in proj.attachments {
             let rlink = if a.rule_ids.is_empty() { "" } else { " (rules: ${std.text.join(a.rule_ids.clone(), ",")})" }
-            write_stdout("  - [${a.id}] '${a.name}' <- ${a.path}$rlink\n")
+            write_stdout("  - [${a.id}] '${a.name}' <- ${a.path} [protection=${a.protection.as_str()}]$rlink\n")
         }
         print_human_diagnostics(vrep.diagnostics, false)
     }
@@ -706,11 +1198,14 @@ priv fn cmd_diff(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
         for ch in summary.changes {
             if ch.target_kind == "attachment" {
                 write_stdout("  [${ch.op}] attachment '${ch.rule_id}'\n")
+                if ch.protection_removed {
+                    write_stdout("    ! WARNING: ${bglyph.i18n.fmt(lang, "collab.diff_prot_removed", [ch.rule_id.clone()])}\n")
+                }
                 if ch.att_before is .Some(ab) {
-                    write_stdout("    - before: name='${ab.name}', path='${ab.path}', ruleIds=[${std.text.join(ab.rule_ids.clone(), ",")}]\n")
+                    write_stdout("    - before: name='${ab.name}', path='${ab.path}', protection=${ab.protection.as_str()}, ruleIds=[${std.text.join(ab.rule_ids.clone(), ",")}]\n")
                 }
                 if ch.att_after is .Some(aa) {
-                    write_stdout("    + after:  name='${aa.name}', path='${aa.path}', ruleIds=[${std.text.join(aa.rule_ids.clone(), ",")}]\n")
+                    write_stdout("    + after:  name='${aa.name}', path='${aa.path}', protection=${aa.protection.as_str()}, ruleIds=[${std.text.join(aa.rule_ids.clone(), ",")}]\n")
                 }
             } else {
                 write_stdout("  [${ch.op}] rule '${ch.rule_id}'\n")
@@ -999,14 +1494,25 @@ priv fn cmd_undo(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
     }
 }
 
-priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Tty,
+    bglyph.platform.PlatformSys,
+} {
     let proj_path = ""
     let out_dir = "dist"
     let formats_raw = "ttf,woff2"
+    let passphrases_stdin = false
 
     let i: u64 = 0
     while i < sub.len() {
-        if sub[i] == "--out" || sub[i].starts_with("--out=") {
+        if sub[i] == "--passphrases-stdin" {
+            passphrases_stdin = true
+        } else if is_forbidden_cli_secret_flag(sub[i].clone()) {
+            return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", single_error("FORBIDDEN_CLI_SECRET_ARG", "cli", "Command-line passphrase flags are forbidden; use interactive no-echo TTY prompt or --passphrases-stdin."))
+        } else if sub[i] == "--out" || sub[i].starts_with("--out=") {
             match parse_flag_value(sub, mut i, "--out", lang) {
                 .Ok(v) => out_dir = v,
                 .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
@@ -1043,16 +1549,30 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         .Err(d) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, "", [d]),
     }
 
+    let needs_list: Vec<PassphrasePromptNeed> = []
+    for a in proj.attachments {
+        if a.protection == .Passphrase {
+            needs_list.push(.NeedNew { id: a.id.clone() })
+        }
+    }
+    let pm = match resolve_command_passphrases(needs_list, passphrases_stdin, json_mode, lang) {
+        .Ok(m) => m,
+        .Err(diags) => return fail_cli(json_mode, "build", EXIT_INPUT_ERROR, rev, diags),
+    }
+
     let limits = bglyph.attachments.resolve_attachment_limits()
-    let exp = match bglyph.compiler.export_project_distribution(
+    let exp_res = bglyph.compiler.export_project_distribution_with_passphrases(
         dir,
         proj,
+        pm,
         out_dir.clone(),
         want_ttf,
         want_woff2,
         limits,
         lang,
-    ) {
+    )
+    pm.wipe()
+    let exp = match move exp_res {
         .Ok(o) => o,
         .Err(diags) => {
             let is_io_or_post = false
@@ -1078,6 +1598,7 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         exp.base_metadata.license_description.clone()
     }
     let lic_banner = bglyph.i18n.fmt(lang, "cli.license.notice", [base_lic_summary.clone()])
+    let has_prot = bglyph.model.project_has_protected_attachments(proj)
 
     if json_mode {
         let dw = std.json.Writer.new()
@@ -1087,6 +1608,7 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
             dw.field_u64("appendedGlyphs", exp.appended_glyph_count)
             dw.field_u64("attachmentCount", exp.attachment_count)
             dw.field_u64("attachmentTotalBytes", exp.attachment_total_bytes)
+            dw.field_u64("bgatVersion", if exp.attachment_count == 0 { 0u64 } else if has_prot { 2u64 } else { 1u64 })
             dw.field_u64("ttfBytes", exp.ttf_bytes_len)
             dw.field_u64("woff2Bytes", exp.woff2_bytes_len)
             dw.field_str("baseFontCopyright", exp.base_metadata.copyright)
@@ -1103,6 +1625,10 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         if exp.attachment_count > 0 {
             write_stdout("${bglyph.i18n.tr(lang, "cli.att.rights_notice")}\n")
         }
+        if has_prot {
+            write_stdout("${bglyph.i18n.tr(lang, "cli.att.plaintext_proj_notice")}\n")
+            write_stdout("${bglyph.i18n.tr(lang, "cli.att.irrecoverable_notice")}\n")
+        }
         print_human_diagnostics(exp.diagnostics, false)
     }
     EXIT_OK
@@ -1113,13 +1639,19 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
     std.sys.Fs,
     std.sys.Process,
     std.sys.Stdio,
+    std.sys.Tty,
     bglyph.platform.PlatformSys,
 } {
     let proj_path = ""
     let out_dir = "dist"
+    let passphrases_stdin = false
     let i: u64 = 0
     while i < sub.len() {
-        if sub[i] == "--out" || sub[i].starts_with("--out=") {
+        if sub[i] == "--passphrases-stdin" {
+            passphrases_stdin = true
+        } else if is_forbidden_cli_secret_flag(sub[i].clone()) {
+            return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, "", single_error("FORBIDDEN_CLI_SECRET_ARG", "cli", "Command-line passphrase flags are forbidden; use interactive no-echo TTY prompt or --passphrases-stdin."))
+        } else if sub[i] == "--out" || sub[i].starts_with("--out=") {
             match parse_flag_value(sub, mut i, "--out", lang) {
                 .Ok(v) => out_dir = v,
                 .Err(d) => return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, "", [d]),
@@ -1138,8 +1670,39 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
         .Err(d) => return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, "", [d]),
     }
 
-    let rep = bglyph.verify_font.verify_built_fonts(dir, proj, out_dir, lang)
-    let code = if rep.ok { EXIT_OK } else { EXIT_BUILD_FAILED }
+    let needs_list: Vec<PassphrasePromptNeed> = []
+    for a in proj.attachments {
+        if a.protection == .Passphrase {
+            needs_list.push(.NeedCurrent { id: a.id.clone() })
+        }
+    }
+
+    let pm: bglyph.attachments.PassphraseMap = if passphrases_stdin || (!json_mode && std.sys.Stdio.is_tty(0) && !needs_list.is_empty()) {
+        match resolve_command_passphrases(needs_list, passphrases_stdin, json_mode, lang) {
+            .Ok(m) => m,
+            .Err(diags) => return fail_cli(json_mode, "verify", EXIT_INPUT_ERROR, rev, diags),
+        }
+    } else {
+        bglyph.attachments.PassphraseMap.empty()
+    }
+
+    let rep = bglyph.verify_font.verify_built_fonts_with_passphrases(dir, proj, out_dir, pm, lang)
+    pm.wipe()
+    let only_pass_req = !rep.ok && !rep.diagnostics.is_empty()
+    let all_pass_req = true
+    for d in rep.diagnostics {
+        if d.severity == .Error && d.code != "PASSPHRASE_REQUIRED" {
+            all_pass_req = false
+            break
+        }
+    }
+    let code = if rep.ok {
+        EXIT_OK
+    } else if only_pass_req && all_pass_req {
+        EXIT_INPUT_ERROR
+    } else {
+        EXIT_BUILD_FAILED
+    }
 
     if json_mode {
         let dw = std.json.Writer.new()
@@ -1272,6 +1835,44 @@ priv fn read_regular_file_for_attachment(
     .Ok(move bytes)
 }
 
+priv fn write_public_attachment_entry_json(
+    mut dw: std.json.Writer,
+    e: view bglyph.attachments.AttachmentIndexEntry,
+) {
+    dw.object { mut dw =>
+        dw.field_str("id", e.id)
+        dw.field_str("protection", e.protection.as_str())
+        dw.field_bool("locked", e.protection == .Passphrase)
+        dw.field_u64("length", e.length)
+        match e.protection {
+            .None => {
+                dw.field_str("name", e.name)
+                dw.field_str("sha256", e.sha256)
+                dw.field_bool("verified", false)
+            },
+            .Passphrase => {
+                dw.field_u64("ciphertextBytes", e.length)
+                if e.kdf is .Some(kp) {
+                    dw.key("kdf")
+                    dw.object { mut dw =>
+                        dw.field_str("alg", kp.alg)
+                        dw.field_u64("ops", kp.ops.to_u64())
+                        dw.field_u64("memKib", kp.mem_kib.to_u64())
+                        dw.field_u64("parallelism", kp.parallelism.to_u64())
+                    }
+                }
+                if e.aead is .Some(ap) {
+                    dw.key("aead")
+                    dw.object { mut dw =>
+                        dw.field_str("alg", ap.alg)
+                    }
+                }
+                dw.field_bool("verified", false)
+            },
+        }
+    }
+}
+
 priv fn cmd_attachments(
     sub: [str],
     lang: bglyph.i18n.Lang,
@@ -1280,6 +1881,7 @@ priv fn cmd_attachments(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
+    std.sys.Tty,
     bglyph.platform.PlatformSys,
 } {
     if sub.is_empty() {
@@ -1289,7 +1891,7 @@ priv fn cmd_attachments(
                 true,
                 "attachments",
                 EXIT_INPUT_ERROR,
-                single_error("MISSING_SUBCOMMAND", "attachments", bglyph.i18n.fmt(lang, "err.missing_arg", ["<add|replace|remove|list|verify|extract>"])),
+                single_error("MISSING_SUBCOMMAND", "attachments", bglyph.i18n.fmt(lang, "err.missing_arg", ["<add|protect|change-passphrase|unprotect|replace|remove|list|verify|extract>"])),
                 .None,
             )
         } else {
@@ -1323,7 +1925,9 @@ priv fn cmd_attachments(
     if action == "list" {
         let font_path = ""
         for tok in rest {
-            if tok.starts_with("-") {
+            if is_forbidden_cli_secret_flag(tok.clone()) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("FORBIDDEN_CLI_SECRET_ARG", "cli", "Command-line passphrase flags are forbidden."), .None)
+            } else if tok.starts_with("-") {
                 return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", tok.clone(), "Unknown option '$tok'"), .None)
             } else if font_path.is_empty() {
                 font_path = tok.clone()
@@ -1350,18 +1954,15 @@ priv fn cmd_attachments(
                 dw.field_str("fontPath", font_path)
                 dw.field_str("format", rep.format.as_str())
                 dw.field_bool("hasBgatTable", rep.has_bgat_table)
+                dw.field_u64("bgatVersion", rep.bgat_version.to_u64())
                 dw.field_bool("verified", false)
                 dw.field_u64("attachmentCount", rep.entries.len())
                 dw.field_u64("totalBytes", rep.total_bytes)
                 dw.key("attachments")
                 dw.array { mut dw =>
-                    for e in rep.entries {
-                        dw.object { mut dw =>
-                            dw.field_str("id", e.id)
-                            dw.field_str("name", e.name)
-                            dw.field_u64("length", e.length)
-                            dw.field_str("sha256", e.sha256)
-                            dw.field_bool("verified", false)
+                    for i in 0..rep.entries.len() {
+                        if rep.entries.get_view(i) is .Some(ev) {
+                            write_public_attachment_entry_json(mut dw, ev)
                         }
                     }
                 }
@@ -1371,9 +1972,16 @@ priv fn cmd_attachments(
             if !rep.has_bgat_table {
                 write_stdout("No attachments in '$font_path' (0 items, 0 bytes, format: ${rep.format.as_str()}).\n")
             } else {
-                write_stdout("Attachments in '$font_path' (${rep.entries.len()} item(s), ${rep.total_bytes} bytes total, format: ${rep.format.as_str()}, status: unverified index metadata):\n")
+                write_stdout("Attachments in '$font_path' (${rep.entries.len()} item(s), ${rep.total_bytes} stored bytes, BGAT v${rep.bgat_version}, format: ${rep.format.as_str()}, status: unverified index metadata):\n")
                 for e in rep.entries {
-                    write_stdout("  - id=${e.id}  name=\"${e.name}\"  bytes=${e.length}  sha256=${e.sha256} (unverified)\n")
+                    match e.protection {
+                        .None => {
+                            write_stdout("  - [none] id=${e.id}  name=\"${e.name}\"  bytes=${e.length}  sha256=${e.sha256} (unverified)\n")
+                        },
+                        .Passphrase => {
+                            write_stdout("  - [passphrase / LOCKED] id=${e.id}  ciphertextBytes=${e.length} (name & SHA-256 encrypted)\n")
+                        },
+                    }
                 }
             }
         }
@@ -1382,14 +1990,34 @@ priv fn cmd_attachments(
 
     if action == "verify" {
         let font_path = ""
-        for tok in rest {
-            if tok.starts_with("-") {
-                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", tok.clone(), "Unknown option '$tok'"), .None)
+        let filter_ids: Vec<str> = []
+        let passphrases_stdin = false
+
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--passphrases-stdin" {
+                passphrases_stdin = true
+            } else if is_forbidden_cli_secret_flag(rest[i].clone()) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("FORBIDDEN_CLI_SECRET_ARG", "cli", "Command-line passphrase flags are forbidden; use interactive no-echo TTY prompt or --passphrases-stdin."), .None)
+            } else if rest[i] == "--id" || rest[i].starts_with("--id=") {
+                match parse_flag_value(rest, mut i, "--id", lang) {
+                    .Ok(v) => {
+                        let dup = false
+                        for ex in filter_ids {
+                            if ex == v { dup = true; break }
+                        }
+                        if !dup { filter_ids.push(v) }
+                    },
+                    .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+                }
+            } else if rest[i].starts_with("-") {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("UNKNOWN_OPTION", rest[i].clone(), "Unknown option '${rest[i]}'"), .None)
             } else if font_path.is_empty() {
-                font_path = tok.clone()
+                font_path = rest[i].clone()
             } else {
-                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("EXTRA_OPERAND", tok.clone(), "Unexpected extra argument '$tok'"), .None)
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("EXTRA_OPERAND", rest[i].clone(), "Unexpected extra argument '${rest[i]}'"), .None)
             }
+            i += 1
         }
         if font_path.is_empty() {
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPERAND", "font", bglyph.i18n.fmt(lang, "err.missing_arg", ["<font.ttf|font.woff2>"])), .None)
@@ -1399,7 +2027,61 @@ priv fn cmd_attachments(
             .Ok(b) => b,
             .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
         }
-        let rep = bglyph.attachments.verify_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang)
+
+        let list_rep = match bglyph.attachments.list_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang) {
+            .Ok(r) => r,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+        for fid in filter_ids {
+            let found = false
+            for e in list_rep.entries {
+                if e.id == fid { found = true; break }
+            }
+            if !found {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_ATTACHMENT_ID",
+                    rule_id: fid.clone(),
+                    field: "--id",
+                    message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [fid.clone()]),
+                    suggestion: "",
+                }], .None)
+            }
+        }
+
+        let needs_list: Vec<PassphrasePromptNeed> = []
+        for e in list_rep.entries {
+            if e.protection == .Passphrase {
+                let targeted = if filter_ids.is_empty() {
+                    true
+                } else {
+                    let hit = false
+                    for fid in filter_ids {
+                        if fid == e.id { hit = true; break }
+                    }
+                    hit
+                }
+                if targeted {
+                    needs_list.push(.NeedCurrent { id: e.id.clone() })
+                }
+            }
+        }
+
+        let pm = match resolve_command_passphrases(needs_list, passphrases_stdin, json_mode, lang) {
+            .Ok(m) => m,
+            .Err(diags) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, diags, .None),
+        }
+
+        let rep = bglyph.attachments.verify_font_attachments_filtered_bytes(
+            font_bytes,
+            font_path.clone(),
+            filter_ids,
+            pm,
+            true,
+            limits,
+            lang,
+        )
+        pm.wipe()
         let code = if rep.ok { EXIT_OK } else { EXIT_INPUT_ERROR }
 
         let dw = std.json.Writer.new()
@@ -1407,6 +2089,7 @@ priv fn cmd_attachments(
             dw.field_str("fontPath", font_path.clone())
             dw.field_str("format", rep.format.as_str())
             dw.field_bool("hasBgatTable", rep.has_bgat_table)
+            dw.field_u64("bgatVersion", rep.bgat_version.to_u64())
             dw.field_bool("verified", rep.ok)
             dw.field_u64("attachmentCount", rep.items.len())
             dw.field_u64("totalBytes", rep.total_bytes)
@@ -1415,10 +2098,15 @@ priv fn cmd_attachments(
                 for it in rep.items {
                     dw.object { mut dw =>
                         dw.field_str("id", it.id)
-                        dw.field_str("name", it.name)
+                        dw.field_str("protection", it.protection.as_str())
+                        dw.field_bool("locked", it.locked)
                         dw.field_u64("length", it.length)
-                        dw.field_str("sha256", it.expected_sha256)
-                        dw.field_str("actualSha256", it.actual_sha256)
+                        if !it.locked {
+                            dw.field_str("name", it.name)
+                            dw.field_u64("plainLength", it.plain_length)
+                            dw.field_str("sha256", it.expected_sha256)
+                            dw.field_str("actualSha256", it.actual_sha256)
+                        }
                         dw.field_bool("verified", it.verified)
                     }
                 }
@@ -1433,10 +2121,14 @@ priv fn cmd_attachments(
                 write_stdout("Verified '$font_path': no attachments (0 items, 0 bytes, format: ${rep.format.as_str()}).\n")
             } else {
                 let st = if rep.ok { "VERIFIED OK" } else { "VERIFICATION FAILED" }
-                write_stdout("Verify '$font_path' (${rep.items.len()} item(s), ${rep.total_bytes} bytes total, format: ${rep.format.as_str()}): $st\n")
+                write_stdout("Verify '$font_path' (${rep.items.len()} item(s), ${rep.total_bytes} stored bytes, BGAT v${rep.bgat_version}, format: ${rep.format.as_str()}): $st\n")
                 for it in rep.items {
-                    let badge = if it.verified { "OK" } else { "MISMATCH" }
-                    write_stdout("  - [$badge] id=${it.id}  name=\"${it.name}\"  bytes=${it.length}  sha256=${it.actual_sha256}\n")
+                    let badge = if it.verified { "OK" } else if it.locked { "LOCKED/FAILED" } else { "MISMATCH" }
+                    if it.locked {
+                        write_stdout("  - [$badge] id=${it.id}  protection=${it.protection.as_str()}  ciphertextBytes=${it.length}\n")
+                    } else {
+                        write_stdout("  - [$badge] id=${it.id}  protection=${it.protection.as_str()}  name=\"${it.name}\"  bytes=${it.plain_length}  sha256=${it.actual_sha256}\n")
+                    }
                 }
             }
             print_human_diagnostics(rep.diagnostics, !rep.ok)
@@ -1449,14 +2141,25 @@ priv fn cmd_attachments(
         let out_dir = ""
         let select_all = false
         let req_ids: Vec<str> = []
+        let passphrases_stdin = false
 
         let i: u64 = 0
         while i < rest.len() {
             if rest[i] == "--all" {
                 select_all = true
+            } else if rest[i] == "--passphrases-stdin" {
+                passphrases_stdin = true
+            } else if is_forbidden_cli_secret_flag(rest[i].clone()) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("FORBIDDEN_CLI_SECRET_ARG", "cli", "Command-line passphrase flags are forbidden; use interactive no-echo TTY prompt or --passphrases-stdin."), .None)
             } else if rest[i] == "--id" || rest[i].starts_with("--id=") {
                 match parse_flag_value(rest, mut i, "--id", lang) {
-                    .Ok(v) => req_ids.push(v),
+                    .Ok(v) => {
+                        let dup = false
+                        for ex in req_ids {
+                            if ex == v { dup = true; break }
+                        }
+                        if !dup { req_ids.push(v) }
+                    },
                     .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
                 }
             } else if rest[i] == "--out-dir" || rest[i].starts_with("--out-dir=") {
@@ -1480,22 +2183,75 @@ priv fn cmd_attachments(
         if out_dir.is_empty() {
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--out-dir", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out-dir"])), .None)
         }
+        if select_all && !req_ids.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("INVALID_EXTRACT_SELECTION", "--all/--id", bglyph.i18n.tr(lang, "diag.att_extract_excl")), .None)
+        }
+        if !select_all && req_ids.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("INVALID_EXTRACT_SELECTION", "--all/--id", bglyph.i18n.tr(lang, "diag.att_extract_req")), .None)
+        }
 
         let font_bytes = match read_regular_file_for_attachment(font_path.clone(), font_path.clone(), "", limits.max_font_bytes, "font file bytes", lang) {
             .Ok(b) => b,
             .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
         }
 
-        let rep = bglyph.attachments.extract_font_attachments_to_dir(
+        let list_rep = match bglyph.attachments.list_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang) {
+            .Ok(r) => r,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
+        }
+        if !list_rep.has_bgat_table || list_rep.entries.is_empty() {
+            return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("NO_ATTACHMENTS_PRESENT", "BGAT", bglyph.i18n.tr(lang, "diag.att_none_to_extract")), .None)
+        }
+
+        let needs_list: Vec<PassphrasePromptNeed> = []
+        if select_all {
+            for e in list_rep.entries {
+                if e.protection == .Passphrase {
+                    needs_list.push(.NeedCurrent { id: e.id.clone() })
+                }
+            }
+        } else {
+            for rid in req_ids {
+                let found_opt: Option<bglyph.attachments.AttachmentProtectionMode> = .None
+                for e in list_rep.entries {
+                    if e.id == rid {
+                        found_opt = .Some(e.protection)
+                        break
+                    }
+                }
+                let .Some(pm_mode) = found_opt else {
+                    return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "UNKNOWN_ATTACHMENT_ID",
+                        rule_id: rid.clone(),
+                        field: "--id",
+                        message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [rid.clone()]),
+                        suggestion: "",
+                    }], .None)
+                }
+                if pm_mode == .Passphrase {
+                    needs_list.push(.NeedCurrent { id: rid.clone() })
+                }
+            }
+        }
+
+        let pm = match resolve_command_passphrases(needs_list, passphrases_stdin, json_mode, lang) {
+            .Ok(m) => m,
+            .Err(diags) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, diags, .None),
+        }
+
+        let rep = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
             font_bytes,
             font_path.clone(),
             out_dir.clone(),
             select_all,
             req_ids,
+            pm,
             limits,
             lang,
-            .None,
+            { => false },
         )
+        pm.wipe()
         let code = if rep.ok { EXIT_OK } else { EXIT_INPUT_ERROR }
 
         let arts: Vec<str> = Vec.with_capacity(rep.extracted.len())
@@ -1545,27 +2301,42 @@ priv fn cmd_attachments(
         return code
     }
 
-    if action == "add" || action == "replace" || action == "remove" {
-        let is_remove = action == "remove"
+    if action == "add"
+        || action == "replace"
+        || action == "remove"
+        || action == "protect"
+        || action == "change-passphrase"
+        || action == "unprotect"
+    {
+        let takes_file = action == "add" || action == "replace"
+        let allows_protect_flag = action == "add"
         let font_path = ""
         let att_id = ""
         let file_path = ""
         let name_opt: Option<str> = .None
         let out_path = ""
+        let protect_flag = false
+        let passphrases_stdin = false
 
         let i: u64 = 0
         while i < rest.len() {
-            if rest[i] == "--id" || rest[i].starts_with("--id=") {
+            if allows_protect_flag && rest[i] == "--protect" {
+                protect_flag = true
+            } else if rest[i] == "--passphrases-stdin" {
+                passphrases_stdin = true
+            } else if is_forbidden_cli_secret_flag(rest[i].clone()) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("FORBIDDEN_CLI_SECRET_ARG", "cli", "Command-line passphrase flags are forbidden; use interactive no-echo TTY prompt or --passphrases-stdin."), .None)
+            } else if rest[i] == "--id" || rest[i].starts_with("--id=") {
                 match parse_flag_value(rest, mut i, "--id", lang) {
                     .Ok(v) => att_id = v,
                     .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
                 }
-            } else if !is_remove && (rest[i] == "--file" || rest[i].starts_with("--file=")) {
+            } else if takes_file && (rest[i] == "--file" || rest[i].starts_with("--file=")) {
                 match parse_flag_value(rest, mut i, "--file", lang) {
                     .Ok(v) => file_path = v,
                     .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
                 }
-            } else if !is_remove && (rest[i] == "--name" || rest[i].starts_with("--name=")) {
+            } else if takes_file && (rest[i] == "--name" || rest[i].starts_with("--name=")) {
                 match parse_flag_value(rest, mut i, "--name", lang) {
                     .Ok(v) => name_opt = .Some(v),
                     .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
@@ -1591,18 +2362,16 @@ priv fn cmd_attachments(
         if att_id.is_empty() {
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--id", bglyph.i18n.fmt(lang, "err.missing_arg", ["--id"])), .None)
         }
-        if !is_remove && file_path.is_empty() {
+        if takes_file && file_path.is_empty() {
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--file", bglyph.i18n.fmt(lang, "err.missing_arg", ["--file"])), .None)
         }
         if out_path.is_empty() {
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, single_error("MISSING_OPTION", "--out", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out"])), .None)
         }
-
         if bglyph.attachments.validate_attachment_id(att_id.clone(), "--id", lang) is .Err(d) {
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
         }
 
-        // Pre-check output path does not collide with input or an existing file
         let flavor = std.path.host_flavor()
         let norm_in = std.path.normalize_in(flavor, font_path.clone())
         let norm_out = std.path.normalize_in(flavor, out_path.clone())
@@ -1646,129 +2415,191 @@ priv fn cmd_attachments(
             .Ok(b) => b,
             .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
         }
-        let container = match bglyph.attachments.parse_font_container_untrusted(font_bytes, font_path.clone(), limits, lang) {
-            .Ok(c) => c,
+
+        let list_rep = match bglyph.attachments.list_font_attachments_bytes(font_bytes, font_path.clone(), limits, lang) {
+            .Ok(r) => r,
             .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
         }
-        let current_atts = match bglyph.attachments.read_verified_attachment_inputs_from_container(container, limits, lang) {
-            .Ok(list) => list,
-            .Err(diags) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, diags, .None),
+
+        let existing_prot: Option<bglyph.attachments.AttachmentProtectionMode> = .None
+        for e in list_rep.entries {
+            if e.id == att_id {
+                existing_prot = .Some(e.protection)
+                break
+            }
         }
 
-        let next_atts: Vec<bglyph.attachments.AttachmentInput> = []
+        let needs_list: Vec<PassphrasePromptNeed> = []
         if action == "add" {
-            for existing in current_atts {
-                if existing.id == att_id {
-                    return fail_att_cli(
-                        json_mode,
-                        cmd_label,
-                        EXIT_INPUT_ERROR,
-                        [bglyph.model.Diagnostic {
-                            severity: .Error,
-                            code: "DUPLICATE_ATTACHMENT_ID",
-                            rule_id: att_id.clone(),
-                            field: "--id",
-                            message: bglyph.i18n.fmt(lang, "diag.att_dup_id", [att_id]),
-                            suggestion: "",
-                        }],
-                        .None,
-                    )
-                }
+            if existing_prot.is_some() {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "DUPLICATE_ATTACHMENT_ID",
+                    rule_id: att_id.clone(),
+                    field: "--id",
+                    message: bglyph.i18n.fmt(lang, "diag.att_dup_id", [att_id]),
+                    suggestion: "",
+                }], .None)
             }
-            let payload = match read_regular_file_for_attachment(file_path.clone(), "--file", att_id.clone(), limits.max_single_bytes, "single attachment bytes ($att_id)", lang) {
+            if protect_flag {
+                needs_list.push(.NeedNew { id: att_id.clone() })
+            }
+        } else {
+            let .Some(cur_pm) = existing_prot else {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "UNKNOWN_ATTACHMENT_ID",
+                    rule_id: att_id.clone(),
+                    field: "--id",
+                    message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [att_id]),
+                    suggestion: "",
+                }], .None)
+            }
+            if action == "replace" {
+                if cur_pm == .Passphrase {
+                    needs_list.push(.NeedCurrent { id: att_id.clone() })
+                }
+            } else if action == "protect" {
+                if cur_pm == .Passphrase {
+                    return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "ATTACHMENT_ALREADY_PROTECTED",
+                        rule_id: att_id,
+                        field: "--id",
+                        message: "Attachment is already passphrase-protected; use 'change-passphrase' instead.",
+                        suggestion: "",
+                    }], .None)
+                }
+                needs_list.push(.NeedNew { id: att_id.clone() })
+            } else if action == "change-passphrase" {
+                if cur_pm != .Passphrase {
+                    return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "ATTACHMENT_NOT_PROTECTED",
+                        rule_id: att_id,
+                        field: "--id",
+                        message: "Attachment is not passphrase-protected; use 'protect' instead.",
+                        suggestion: "",
+                    }], .None)
+                }
+                needs_list.push(.NeedCurrentAndNew { id: att_id.clone() })
+            } else if action == "unprotect" {
+                if cur_pm != .Passphrase {
+                    return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "ATTACHMENT_NOT_PROTECTED",
+                        rule_id: att_id,
+                        field: "--id",
+                        message: "Attachment is already unprotected.",
+                        suggestion: "",
+                    }], .None)
+                }
+                needs_list.push(.NeedCurrent { id: att_id.clone() })
+            }
+        }
+
+        let payload: Vec<u8> = if takes_file {
+            match read_regular_file_for_attachment(file_path.clone(), "--file", att_id.clone(), limits.max_single_bytes, "single attachment bytes ($att_id)", lang) {
                 .Ok(b) => b,
                 .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
             }
+        } else {
+            []
+        }
+
+        if name_opt is .Some(explicit_n) {
+            if bglyph.attachments.validate_stored_filename(explicit_n, att_id.clone(), "--name", lang) is .Err(d) {
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
+            }
+        }
+
+        let pm = match resolve_command_passphrases(needs_list, passphrases_stdin, json_mode, lang) {
+            .Ok(m) => m,
+            .Err(diags) => {
+                bglyph.crypto_ffi.memzero_vec(mut payload)
+                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, diags, .None)
+            },
+        }
+
+        let mut_op: bglyph.attachments.StandaloneMutationOp = if action == "add" {
             let stored_name = match name_opt {
                 .Some(n) => n,
                 .None => bglyph.attachments.default_stored_name_from_path(file_path),
             }
             if bglyph.attachments.validate_stored_filename(stored_name.clone(), att_id.clone(), "--name", lang) is .Err(d) {
+                pm.wipe()
+                bglyph.crypto_ffi.memzero_vec(mut payload)
                 return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
             }
-            next_atts = move current_atts
-            next_atts.push(bglyph.attachments.AttachmentInput {
+            let prot_sb: Option<bglyph.crypto_ffi.SecretBuf> = if protect_flag {
+                if pm.get_new_view(att_id.clone()) is .Some(np) { .Some(np.clone_secret()) } else { .None }
+            } else {
+                .None
+            }
+            .Add {
                 id: att_id.clone(),
                 name: stored_name,
                 data: move payload,
-            })
+                protect_passphrase: move prot_sb,
+            }
         } else if action == "replace" {
-            let found_ix: Option<u64> = .None
-            for ix in 0..current_atts.len() {
-                if current_atts[ix].id == att_id {
-                    found_ix = .Some(ix)
-                    break
-                }
+            let cur_sb: Option<bglyph.crypto_ffi.SecretBuf> = if pm.get_current_view(att_id.clone()) is .Some(cp) {
+                .Some(cp.clone_secret())
+            } else {
+                .None
             }
-            let .Some(target_ix) = found_ix else {
-                return fail_att_cli(
-                    json_mode,
-                    cmd_label,
-                    EXIT_INPUT_ERROR,
-                    [bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "UNKNOWN_ATTACHMENT_ID",
-                        rule_id: att_id.clone(),
-                        field: "--id",
-                        message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [att_id]),
-                        suggestion: "",
-                    }],
-                    .None,
-                )
-            }
-            let payload = match read_regular_file_for_attachment(file_path, "--file", att_id.clone(), limits.max_single_bytes, "single attachment bytes ($att_id)", lang) {
-                .Ok(b) => b,
-                .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None),
-            }
-            let stored_name = match name_opt {
-                .Some(n) => n,
-                .None => current_atts[target_ix].name.clone(),
-            }
-            if bglyph.attachments.validate_stored_filename(stored_name.clone(), att_id.clone(), "--name", lang) is .Err(d) {
-                return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
-            }
-            next_atts = move current_atts
-            next_atts[target_ix] = bglyph.attachments.AttachmentInput {
+            .Replace {
                 id: att_id.clone(),
-                name: stored_name,
+                name_override: name_opt,
                 data: move payload,
+                current_passphrase: move cur_sb,
+            }
+        } else if action == "remove" {
+            .Remove { id: att_id.clone() }
+        } else if action == "protect" {
+            let new_sb = if pm.get_new_view(att_id.clone()) is .Some(np) {
+                np.clone_secret()
+            } else {
+                bglyph.crypto_ffi.SecretBuf.empty()
+            }
+            .Protect { id: att_id.clone(), new_passphrase: move new_sb }
+        } else if action == "change-passphrase" {
+            let cur_sb = if pm.get_current_view(att_id.clone()) is .Some(cp) {
+                cp.clone_secret()
+            } else {
+                bglyph.crypto_ffi.SecretBuf.empty()
+            }
+            let new_sb = if pm.get_new_view(att_id.clone()) is .Some(np) {
+                np.clone_secret()
+            } else {
+                bglyph.crypto_ffi.SecretBuf.empty()
+            }
+            .ChangePassphrase {
+                id: att_id.clone(),
+                current_passphrase: move cur_sb,
+                new_passphrase: move new_sb,
             }
         } else {
-            // remove
-            let found = false
-            for item in move current_atts {
-                if item.id == att_id {
-                    found = true
-                } else {
-                    next_atts.push(move item)
-                }
+            let cur_sb = if pm.get_current_view(att_id.clone()) is .Some(cp) {
+                cp.clone_secret()
+            } else {
+                bglyph.crypto_ffi.SecretBuf.empty()
             }
-            if !found {
-                return fail_att_cli(
-                    json_mode,
-                    cmd_label,
-                    EXIT_INPUT_ERROR,
-                    [bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "UNKNOWN_ATTACHMENT_ID",
-                        rule_id: att_id.clone(),
-                        field: "--id",
-                        message: bglyph.i18n.fmt(lang, "diag.att_unknown_id", [att_id]),
-                        suggestion: "",
-                    }],
-                    .None,
-                )
+            .Unprotect {
+                id: att_id.clone(),
+                current_passphrase: move cur_sb,
             }
         }
+        pm.wipe()
 
-        let (out_bytes, mut_diags) = match bglyph.attachments.rebuild_container_with_attachments(
-            container,
-            next_atts,
-            container.format,
+        let (out_fmt, out_bytes, expected_checks, mut_diags) = match bglyph.attachments.mutate_font_attachments_v2_bytes(
+            font_bytes,
+            font_path.clone(),
+            move mut_op,
             limits,
             lang,
         ) {
-            .Ok(pair) => pair,
+            .Ok(quad) => quad,
             .Err(errs) => return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, errs, .None),
         }
 
@@ -1779,19 +2610,25 @@ priv fn cmd_attachments(
             "--out",
             lang,
         ) is .Err(d) {
+            bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
             return fail_att_cli(json_mode, cmd_label, EXIT_INPUT_ERROR, [d], .None)
         }
 
-        if bglyph.attachments.verify_written_font_attachments_on_disk(out_path.clone(), next_atts, limits, lang) is .Err(vdiags) {
+        let disk_ver = bglyph.attachments.verify_written_font_attachments_v2_on_disk(
+            out_path.clone(),
+            expected_checks,
+            limits,
+            lang,
+        )
+        bglyph.attachments.wipe_expected_written_checks(mut expected_checks)
+        if disk_ver is .Err(vdiags) {
             let _ = try std.sys.Fs.remove(out_path)
             return fail_att_cli(json_mode, cmd_label, EXIT_BUILD_FAILED, vdiags, .None)
         }
 
-        // Sort attachment metadata deterministically by ID for consistent JSON/human output
-        next_atts.sort_by { a, b => a.id.cmp(b.id) }
-        let total_att_bytes: u64 = 0
-        for a in next_atts {
-            total_att_bytes += a.data.len()
+        let out_list = match bglyph.attachments.list_font_attachments_bytes(out_bytes, out_path.clone(), limits, lang) {
+            .Ok(r) => r,
+            .Err(d) => return fail_att_cli(json_mode, cmd_label, EXIT_BUILD_FAILED, [d], .None),
         }
 
         if json_mode {
@@ -1799,30 +2636,33 @@ priv fn cmd_attachments(
             dw.object { mut dw =>
                 dw.field_str("inputFont", font_path)
                 dw.field_str("outputFont", out_path.clone())
-                dw.field_str("format", container.format.as_str())
+                dw.field_str("format", out_fmt.as_str())
                 dw.field_u64("outputFontBytes", out_bytes.len())
-                dw.field_bool("hasBgatTable", !next_atts.is_empty())
+                dw.field_bool("hasBgatTable", out_list.has_bgat_table)
+                dw.field_u64("bgatVersion", out_list.bgat_version.to_u64())
                 dw.field_bool("verified", true)
-                dw.field_u64("attachmentCount", next_atts.len())
-                dw.field_u64("totalBytes", total_att_bytes)
+                dw.field_u64("attachmentCount", out_list.entries.len())
+                dw.field_u64("totalBytes", out_list.total_bytes)
                 dw.key("attachments")
                 dw.array { mut dw =>
-                    for a in next_atts {
-                        dw.object { mut dw =>
-                            dw.field_str("id", a.id)
-                            dw.field_str("name", a.name)
-                            dw.field_u64("length", a.data.len())
-                            dw.field_str("sha256", bglyph.attachments.sha256_hex(a.data))
-                            dw.field_bool("verified", true)
+                    for ei in 0..out_list.entries.len() {
+                        if out_list.entries.get_view(ei) is .Some(ev) {
+                            write_public_attachment_entry_json(mut dw, ev)
                         }
                     }
                 }
             }
             emit_json_envelope(true, cmd_label, EXIT_OK, "", mut_diags, [out_path], .Some(dw.finish()))
         } else {
-            write_stdout("Wrote '$out_path' (format: ${container.format.as_str()}, ${out_bytes.len()} bytes, ${next_atts.len()} verified attachment(s), $total_att_bytes payload bytes).\n")
-            if !next_atts.is_empty() {
+            if action == "unprotect" {
+                write_stdout("WARNING: ${bglyph.i18n.fmt(lang, "gui.att.unprotect_warn", [att_id.clone(), out_path.clone()])}\n")
+            }
+            write_stdout("Wrote '$out_path' (format: ${out_fmt.as_str()}, ${out_bytes.len()} bytes, BGAT v${out_list.bgat_version}, ${out_list.entries.len()} verified attachment(s), ${out_list.total_bytes} stored bytes).\n")
+            if !out_list.entries.is_empty() {
                 write_stdout("${bglyph.i18n.tr(lang, "cli.att.rights_notice")}\n")
+            }
+            if out_list.bgat_version >= 2 {
+                write_stdout("${bglyph.i18n.tr(lang, "cli.att.irrecoverable_notice")}\n")
             }
             print_human_diagnostics(mut_diags, false)
         }
@@ -1833,7 +2673,7 @@ priv fn cmd_attachments(
         json_mode,
         "attachments",
         EXIT_INPUT_ERROR,
-        single_error("UNKNOWN_SUBCOMMAND", action.clone(), "Unknown attachments subcommand '$action' (expected add, replace, remove, list, verify, or extract)."),
+        single_error("UNKNOWN_SUBCOMMAND", action.clone(), "Unknown attachments subcommand '$action' (expected add, protect, change-passphrase, unprotect, replace, remove, list, verify, or extract)."),
         .None,
     )
 }

@@ -1,6 +1,6 @@
 # BloodyGlyphantom（ブラッディグリファントム / `bglyph`）
 
-[English README (README.md)](./README.md) | [AI エージェント向け提案ガイド (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [設計・プロファイリング記録 (docs/DESIGN.md)](./docs/DESIGN.md)
+[English README (README.md)](./README.md) | [物語・ARG サイト組み込みマニュアル (docs/STORY_EMBEDDING_GUIDE.ja.md)](./docs/STORY_EMBEDDING_GUIDE.ja.md) | [AI エージェント向け提案ガイド (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [設計・プロファイリング記録 (docs/DESIGN.md)](./docs/DESIGN.md)
 
 **BloodyGlyphantom**（コマンド名 `bglyph`）は、特定の言葉に反応する静的 OpenType フォント（`.ttf` および `.woff2`）を人間と AI が共同制作できるネイティブデスクトップアプリおよび CLI ツールです。実装言語には **[Blood](https://blood-lang.org/)** を採用し、日本語と英語の両方の表示言語で同一の機能を提供します。
 
@@ -12,7 +12,7 @@
 
 ## ライセンス方針（本体と生成フォントの区別）
 
-- **BloodyGlyphantom 本体（ソースコードおよび実行バイナリ）：** **[MIT License](./LICENSE)**（SPDX 識別子 `MIT`）で提供されます。同梱の第三者素材（`third_party/quirc/LICENSE` の ISC License、サンプル用ベース書体 `assets/sample/BIZUDGothic-Regular.ttf` の SIL Open Font License 1.1 `assets/sample/OFL.txt`）は各素材のライセンス条件と表示を維持しています。
+- **BloodyGlyphantom 本体（ソースコードおよび実行バイナリ）：** **[MIT License](./LICENSE)**（SPDX 識別子 `MIT`）で提供されます。同梱の第三者素材（`third_party/libsodium/LICENSE` の `libsodium 1.0.20`〔ISC License〕、`third_party/quirc/LICENSE` の ISC License、サンプル用ベース書体 `assets/sample/BIZUDGothic-Regular.ttf` の SIL Open Font License 1.1 `assets/sample/OFL.txt`）は各素材のライセンス条件と表示を維持しています。
 - **生成されたフォント（`.ttf`・`.woff2`）：** **ベースフォントのライセンス条件が適用されます（ツール本体の MIT License は自動適用されません）。**
   - `bglyph` はベースフォントの著作権表示（`name` ID 0）、ライセンス文（`name` ID 13）、ライセンス URL（`name` ID 14）を TTF・WOFF2 の双方でそのまま保持し、書き出し先ディレクトリに必要なライセンス文書（`OFL.txt` および `FONT_LICENSE_NOTICE.txt`）を添付します。
   - 生成フォントの改変・利用・Web 埋め込み・再配布を行う前に、ベースフォントが改変や派生フォントの配布を許可しているか（SIL OFL の予約フォント名規定などの命名条件を含む）を必ず確認してください。ベースフォントの条件が不明な場合は改変・配布が可能と断定せず、配布元の利用規約や同梱のライセンス文書を確認してください。また、追加する画像や文章の権利も個別に尊重してください。
@@ -26,7 +26,11 @@
 - **組版区間（run）内の部分列一致：** 判定単位は同一フォント・同一方向・同一用字系・同一書式でまとめて組版される単一区間（run）内のリテラル部分列一致です。入力欄全体の完全一致や自然言語の意味判定は行いません。また、改行をまたぐ単一トリガーは対象外です。
 - **原文の Unicode 文字列は不変：** 表示上の字形（GID）のみが置換されるため、コピー＆ペースト、文字列検索、スクリーンリーダーの読み上げ、DOM 検査では元の Unicode 文字列が使われます。
 - **URL は字形表示のみ：** `url` ルールは URL の文字列を字形列として表示するだけであり、外部通信やクリック可能な自動リンク・自動遷移は生成しません。
-- **秘密情報の保管・アクセス制御には使用不可（添付ファイルも誰でも閲覧可能）：** 配布された `.ttf` / `.woff2` の内部テーブル（`cmap`・`GSUB`・`glyf`・`BGAT`）は誰でも解析・抽出可能です。反応語句（キーワード）は作品内の手がかりであり、**抽出のパスワードではありません**。添付データに暗号化や真正性保証はなく、通常のテキストエディタでの自動再生・自動実行・任意プレビュー・アーカイブ自動展開・外部通信も行いません。パスワードや秘密鍵、個人情報、アクセス制御用の秘匿情報は絶対に埋め込まないでください。
+- **表示用トリガーと添付復号用パスフレーズの完全分離：**
+  - OpenType ルールの反応語句（`rules[].input`）は表示専用（標準テキストエディタが復号・抽出・自動再生なしに合字を表示できるよう `cmap`・`GSUB`・`glyf` は公開）、`attachments[].ruleIds` は制作時の関連付け専用であり、パスフレーズの自動入力・推定・同期・代替には一切使用されません。
+  - `"protection": "none"`（保護なし、全件保護なし時は `BGAT` v1）の添付はパスフレーズ不要で取り出せます。
+  - `"protection": "passphrase"`（`BGAT` v2）の添付は、`libsodium 1.0.20`（`Argon2id13` 鍵導出＋`XChaCha20-Poly1305` 認証付き暗号）により、**格納ファイル名・平文長・元 SHA-256・ファイル本体**を添付ごとに独立して暗号化・認証します。
+  - **保護範囲と運用上の注意：** 保護されるのは**配布フォント（`.ttf` / `.woff2`）内に格納された添付データ**であり、制作中のプロジェクトフォルダ内の原本ファイルや `project.json` は従来どおり平文です。また、添付 ID・件数・暗号文サイズ・公開 KDF/AEAD パラメータ・表示ルールのトリガー語句は公開されるため、保護項目には `item-01` のような中立的な ID を使い、ID や表示ルールに秘密の答えを書かないでください。本機能は保護項目単位の秘匿・改ざん検出を行うものであり、添付の削除防止やフォント全体の作成者証明は保証しません。短い語や作品から容易に推測できる答えには総当たり耐性の限界があり、**忘れたパスフレーズは配布フォントから復旧できません**。
 
 ---
 
@@ -191,21 +195,26 @@ cd archive
 
 ---
 
-## フォントへのファイル添付と抽出（`BGAT` v1）
+## フォントへのファイル添付と添付ごとのパスフレーズ保護（`BGAT` v1 / v2）
 
-BloodyGlyphantom は、文字の見え方や合字ルールの組版結果を変えずに、**任意形式の複数ファイル（`.wav`・`.pdf`・`.bin`・`.png`・拡張子なし・0 バイト・NUL を含む任意バイナリ等）を単一の `.ttf` または `.woff2` 本体（独自 OpenType テーブル `BGAT` v1）へ埋め込む**ことができます。
+BloodyGlyphantom は、文字の見え方や合字ルールの組版結果を変えずに、任意形式の複数ファイル（`.wav`・`.pdf`・`.txt`・`.bin`・`.png`・拡張子なし・0 バイト・任意バイナリ等）を単一の `.ttf` または `.woff2` 本体（独自 OpenType テーブル `BGAT`）へ埋め込み、**添付ファイルごとに任意でパスフレーズ保護（`BGAT` v2）を設定**できます。
 
-**フォントファイル 1 つだけを受け取った人**は、元の `project.json`・元素材フォルダ・外部索引ファイル・OS へのフォント登録・ネット接続を一切必要とせず、CLI またはネイティブ GUI から添付一覧の確認・SHA-256 整合性検証・選択抽出／全件抽出を行えます。
+- **表示用トリガーと復号用パスフレーズの独立性：** たとえば 1 つのフォントに以下の 3 件を格納できます。
+  - `item-01`：`通報記録.wav`（表示トリガー「最後の通報 → カセットの絵」に関連付け、パスフレーズ **A**）
+  - `item-02`：`調査報告書.pdf`（同じ「最後の通報 → カセットの絵」に関連付け、パスフレーズ **B**）
+  - `item-03`：`案内.txt`（関連ルールなし、保護なし `"none"`）
+  通常のテキストエディタで「最後の通報」と入力すると従来どおりカセットの合字が表示され、復号・抽出・再生は起きません。フォント 1 つだけを受け取った人は、`item-03` をパスフレーズなしで即座に取り出せ、`item-01` を選んで **A** を入力すると録音だけを取り出せます（**B** の入力や他項目の検証は不要、**A** を `item-02` に使っても認証失敗します）。ルール未設定の添付にも保護を設定でき、複数添付に同じパスフレーズを明示設定することも可能です（ある添付への入力を別の添付へ自動試行することはしません）。
+- **後方互換の自動テーブル選択：** 添付 0 件なら `BGAT` テーブルなし、全件 `"none"` なら従来の決定論的 **`BGAT` v1**（`version = 1`）、保護付きが 1 件以上あれば **`BGAT` v2**（`version = 2`）で書き出し、保護項目の格納名・平文長・元 SHA-256・本体を一括暗号化します。
 
 ### 1. 作成者向けの最短手順
 
-#### 方法 A：プロジェクト（`project.json`）から添付して書き出す（CLI / GUI）
+#### 方法 A：プロジェクト（`project.json`）から添付・保護して書き出す（CLI / GUI）
 
-`project.json` に省略可能なトップレベル `"attachments"` を追加します（GUI では上部バーまたはルール編集画面の **「添付ファイル (N)」** を開き、素材追加〔プロジェクト外ファイルは `assets/attachments/` へ衝突なく自動コピー〕、ID・格納名・関連ルールの設定、書き出し前の受け渡し一覧確認、**「TTF + WOFF2 書き出し」** で完結します）：
+既存の `schemaVersion: 1` プロジェクトは従来どおりそのまま読み書きできます。いずれかの添付で初めて保護を有効にすると `schemaVersion: 2` へ移行し、各添付で `"protection": "none" | "passphrase"` を明示します（**保存されるのは保護方針のみで、パスフレーズ自体は `project.json`・提案・履歴・ログに一切保存されません。また、制作フォルダ内の素材原本は平文のまま保持されます**）：
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "font": { "family": "Archive Seven", "base": "assets/base.ttf" },
   "rules": [
     {
@@ -216,71 +225,117 @@ BloodyGlyphantom は、文字の見え方や合字ルールの組版結果を変
     }
   ],
   "attachments": [
-    { "id": "call", "path": "assets/attachments/call.wav", "name": "通報記録.wav", "ruleIds": ["call-sign"] },
-    { "id": "report", "path": "assets/attachments/report.pdf", "name": "report.pdf", "ruleIds": ["call-sign"] },
-    { "id": "notes", "path": "assets/attachments/notes.bin", "name": "notes.bin" }
+    {
+      "id": "item-01",
+      "path": "assets/attachments/call.wav",
+      "name": "通報記録.wav",
+      "ruleIds": ["call-sign"],
+      "protection": "passphrase"
+    },
+    {
+      "id": "item-02",
+      "path": "assets/attachments/report.pdf",
+      "name": "調査報告書.pdf",
+      "ruleIds": ["call-sign"],
+      "protection": "passphrase"
+    },
+    {
+      "id": "item-03",
+      "path": "assets/attachments/readme.txt",
+      "name": "案内.txt",
+      "protection": "none"
+    }
   ]
 }
 ```
 
 ```sh
-./build/bglyph build project.json --format ttf,woff2 --out dist --json
-./build/bglyph verify project.json --out dist --json
+# 対話実行（端末エコーを抑止し、保護対象 ID ごとに新規＋確認の 2 回入力）：
+./build/bglyph build project.json --format ttf,woff2 --out dist
+./build/bglyph verify project.json --out dist
+
+# 非対話・自動化（--passphrases-stdin で標準入力パイプから UTF-8 JSON を 1 回渡す。build は "new"、verify は "current"）：
+cat << 'EOF' | ./build/bglyph build project.json --format ttf,woff2 --out dist --passphrases-stdin --json
+{"item-01":{"new":"午前零時のカセット"},"item-02":{"new":"第七調査室の封蝋"}}
+EOF
+
+cat << 'EOF' | ./build/bglyph verify project.json --out dist --passphrases-stdin --json
+{"item-01":{"current":"午前零時のカセット"},"item-02":{"current":"第七調査室の封蝋"}}
+EOF
 ```
 
-書き出し先の `dist/` には元素材ファイルや `project.json` は別途コピーされず、`ArchiveSeven.ttf` と `ArchiveSeven.woff2` の各フォント内部に格納されます。書き出し時には実ファイルをディスクから再読込し、全添付の ID・格納名・長さ・SHA-256 が一致することを検証してから成功を返します。
+GUI では **「添付ファイル」** 画面の添付詳細にある **「パスフレーズで保護」**（「関連ルール」とは独立した設定。自動命名項目で保護を有効にすると `item-01` のような中立 ID を自動提案し、明示設定済みの ID は無断変更しません）を切り替え、**「TTF + WOFF2 書き出し」** を押すと対象 ID ごとの新規・確認入力ダイアログが開きます。書き出しでは `BGAT` を 1 度だけ生成して `.ttf` と `.woff2` で共有し、書き出し後に両ファイルを再読込・復号照合してから完了します。
 
-#### 方法 B：プロジェクトなしで既存の `.ttf` / `.woff2` に単体添付・差し替え・削除する
+#### 方法 B：プロジェクトなしで単体 `.ttf` / `.woff2` に保護添付・変更・解除・差し替えを行う
 
 ```sh
-# 原本（base.ttf / .woff2）を変更せず、新規ファイルとして添付を追加
-./build/bglyph attachments add base.ttf --id call --file call.wav --name "通報記録.wav" --out step1.ttf
-./build/bglyph attachments add step1.ttf --id report --file report.pdf --out archive.ttf
+# 対話実行（コマンドライン引数にパスフレーズは書かず、端末エコー抑止で入力）：
+./build/bglyph attachments add base.ttf --id item-01 --file call.wav --name "通報記録.wav" --protect --out first.ttf
+./build/bglyph attachments add first.ttf --id item-02 --file report.pdf --name "調査報告書.pdf" --protect --out second.ttf
+./build/bglyph attachments add second.ttf --id item-03 --file readme.txt --name "案内.txt" --out archive.ttf
 
-# 指定 ID の内容を差し替え（--name 省略時は既存の格納名を維持）
-./build/bglyph attachments replace archive.ttf --id call --file revised.wav --out revised.ttf
+# 保護済み項目の差し替え（現在のパスフレーズを確認して保護を維持したまま再暗号化。他の保護項目 item-02 は復号不要でそのまま保持）
+./build/bglyph attachments replace archive.ttf --id item-01 --file revised.wav --out revised.ttf
 
-# 指定 ID を削除（最後の一件を削除すると BGAT テーブル自体を完全に除去）
-./build/bglyph attachments remove revised.ttf --id report --out final.ttf
+# パスフレーズの変更（現在の値を確認後に新しい値で再暗号化して新規フォントへ出力。元フォントは不変）
+./build/bglyph attachments change-passphrase archive.ttf --id item-01 --out changed.ttf
 
-# 再配布前の最終ファイル単体検証
-./build/bglyph attachments verify final.ttf --json
+# 保護の解除（現在の値で認証後に保護を外した新規フォントを出力。最後の保護項目を解除すると BGAT v1 で出力）
+./build/bglyph attachments unprotect changed.ttf --id item-01 --out unlocked.ttf
+
+# 既存の平文添付への保護設定、および明示 ID 指定での削除（別名保存）
+./build/bglyph attachments protect unlocked.ttf --id item-01 --out relocked.ttf
+./build/bglyph attachments remove relocked.ttf --id item-02 --out trimmed.ttf
 ```
 
-GUI でもプロジェクトを開かずに `./build/bglyph gui` を起動し、**「添付ファイル → フォントを直接開く」** から `.ttf` または `.woff2` を選んで追加・差し替え・削除をステージングし、**「変更フォントを別名保存...」** で新規フォントとして保存できます（開いているプロジェクトの未保存編集も破棄されません）。
+GUI の **「添付ファイル → フォントを直接開く」** でも、開いた瞬間に全件のパスフレーズ入力を求めることはなく、対象項目ごとに **「保護を設定」「パスフレーズを変更」「保護を解除（保存前に平文フォントが作られる旨を明示）」「差し替え」「削除」「変更フォントを別名保存...」** を実行できます（未変更のロック中項目はパスフレーズ不要で暗号文のまま保持されます）。
 
 ### 2. 受け手向けの最短手順（フォント 1 ファイルのみ）
 
-#### CLI で確認・検証・抽出する（空の作業ディレクトリにフォント 1 つだけがある状態）
+#### CLI で一覧・検証・抽出する（空の作業ディレクトリにフォント 1 つだけがある状態）
 
 ```sh
-# 1. 添付一覧の確認（未検証の索引表示）と SHA-256 整合性検証
+# 1. 添付一覧の確認（パスフレーズ不要。ロック中項目は公開 ID・保護方式・暗号文サイズのみ表示）
 ./bglyph attachments list ArchiveSeven.ttf --json
-./bglyph attachments verify ArchiveSeven.ttf --json
 
-# 2. 選んだ ID だけ抽出、または全件を抽出
-./bglyph attachments extract ArchiveSeven.ttf --id call --out-dir ./selected
-./bglyph attachments extract ArchiveSeven.ttf --all --out-dir ./recovered
+# 2. 保護なし項目の抽出（パスフレーズ入力不要）
+./bglyph attachments extract ArchiveSeven.ttf --id item-03 --out-dir ./public-files
+
+# 3. 保護付き項目の個別抽出・復号検証（選んだ ID のパスフレーズだけを要求）
+./bglyph attachments extract ArchiveSeven.ttf --id item-01 --out-dir ./recordings
+./bglyph attachments verify ArchiveSeven.ttf --id item-02
+
+# 非対話での抽出（--passphrases-stdin）：
+printf '%s' '{"item-01":{"current":"午前零時のカセット"}}' \
+  | ./bglyph attachments extract ArchiveSeven.ttf --id item-01 --out-dir ./recordings --passphrases-stdin --json
 ```
+
+複数 ID 指定や `extract --all` では、選択された全件の認証・復号と復号後ファイル名の衝突検査をすべて終えてから保存先へ確定します。パスフレーズの不足・認証失敗・復号後の同名衝突・キャンセル時は **平文ファイルを 1 件も確定しません**。
 
 #### ネイティブ GUI で確認・検証・抽出する（端末不要）
 
-1. `BloodyGlyphantom.app` を起動（または `./bglyph gui ArchiveSeven.ttf` / `./bglyph gui ArchiveSeven.woff2` で直接起動）します。
-2. **「添付ファイル → フォントを直接開く」** でフォントを選択すると、状態（「検証済み」「添付なし」「破損」「未対応形式」の区別）、格納名、ID、サイズが表示され、詳細欄から **SHA-256 のワンクリックコピー** が可能です。
-3. 抽出先フォルダを選び（OS フォルダ選択またはパス欄入力）、対象にチェックを入れて抽出ボタンを押すと、**抽出前の保存先・同名衝突確認パネル** が表示されます（既存ファイルの上書きは拒否、キャンセル可能）。確認後に確定すると検証済みバイト列が直下に保存されます。
+1. `BloodyGlyphantom.app`（または `./bglyph gui ArchiveSeven.ttf` / `./bglyph gui ArchiveSeven.woff2`）を起動します。
+2. 一覧では **「保護なし」「ロック中」「検証済み」「エラー」** が明確に区別され、ロック中は公開 ID・保護状態・格納サイズのみを表示します（復号済みであるかのようなファイル名やハッシュは表示しません）。
+3. 取り出したい項目だけを選んで抽出を実行すると、選択した保護項目だけのマスク付きパスフレーズ入力ダイアログ（表示切替・貼り付け・日本語 IME・キャンセル対応、IME 変換確定前の Enter では誤送信しません）が開きます。単体操作の認証はその処理中のみ有効で、完了・中止・別ファイル切替時に即座に消去されます（「検証済み」バッジを次の操作でパスフレーズを省略する権限には使いません）。
 
-### 3. 対応形式・安全上限・外部ツール利用時の注意
+#### Web ブラウザだけで解錠する・物語サイトに組み込む（アプリ導入不要：[`docs/STORY_EMBEDDING_GUIDE.ja.md`](./docs/STORY_EMBEDDING_GUIDE.ja.md) / [`examples/browser-unlocker/`](./examples/browser-unlocker/README.md)）
 
-- **対応フォント形式：** 単体・静的な TrueType `.ttf` および本ツール対応の `.woff2`。単体添付操作は字形や `GSUB` の再コンパイルを行わず、レンダラー・`hb-shape`・GUI に依存しません。署名テーブル `DSIG` を持つフォントを編集した場合は無効化された署名を除去し `DSIG_STRIPPED` 診断を明示します。`BGSA` / `BGSX` 等の他テーブルは改変せず保持します。
-- **信頼しない入力に対する既定上限（環境変数で変更可能）：**
+`bglyph` 本体を持たないプレイヤー向け、または制作者が作品サイト内の「資料室端末」「証拠保管庫」画面として解錠機能を組み込むための手順書を **[物語サイト・ARG 組み込みマニュアル（`docs/STORY_EMBEDDING_GUIDE.ja.md`）](./docs/STORY_EMBEDDING_GUIDE.ja.md)** に、動作するリファレンス実装を [`examples/browser-unlocker/`](./examples/browser-unlocker/README.md) に同梱しています。外部 CDN・サーバー通信ゼロで [`examples/browser-unlocker/index.html`](./examples/browser-unlocker/index.html) を直接ブラウザで開く（`file://` ダブルクリックまたは静的ホスティング）か、単一ライブラリ [`examples/browser-unlocker/bgat-unlocker.js`](./examples/browser-unlocker/bgat-unlocker.js)（`BgatUnlocker.inspectFont` / `BgatUnlocker.extractAttachment`）を作品 HTML から読み込むだけで、`.ttf`・`.woff2` の両方をブラウザ内の Web Worker（`Argon2id` + `XChaCha20-Poly1305`）で検査・解錠できます。
+
+### 3. パスフレーズ規則・安全上限・外部ツール利用時の注意
+
+- **パスフレーズの正規化と入力上限：** 日本語・英語の単語や文章、空白、記号を使用できます。全経路で **Unicode NFC** の UTF-8 に正規化し、前後空白の削除・大文字小文字変換・全角半角変換は行いません。空文字は保護用に受け付けず（`EMPTY_PASSPHRASE`）、NFC 正規化後 **`1,024` UTF-8 バイト**を超える入力は切り捨てず明示拒否します（`PASSPHRASE_TOO_LONG`）。平文コマンドライン引数・環境変数・プロジェクトファイル経由の秘密入力は用意しておらず、`--json` または非対話実行で値がない場合は入力待ちにせず `PASSPHRASE_REQUIRED` と対象 ID を返して終了します。
+- **対応フォント形式：** 単体・静的な TrueType `.ttf` および本ツール対応の `.woff2`。単体添付操作は字形や `GSUB` の再コンパイルを行わず、レンダラー・`hb-shape`・GUI に依存しません。`DSIG` 署名テーブルを持つフォントを編集した場合は無効化された署名を除去して `DSIG_STRIPPED` を通知し、`BGSA` / `BGSX` 等の他テーブルはそのまま保持します。
+- **信頼しない入力および鍵導出（KDF）の既定上限（環境変数で変更可能）：**
   - SFNT テーブル数上限：`256`（`BGLYPH_MAX_SFNT_TABLES`）
   - 添付件数上限：`256`（`BGLYPH_MAX_ATTACHMENTS`）
   - `BGAT` JSON 索引サイズ上限：`1 MiB`（`BGLYPH_MAX_BGAT_INDEX_BYTES`）
-  - 単一添付サイズ上限：`64 MiB`（`BGLYPH_MAX_SINGLE_ATTACHMENT_BYTES`）
-  - 添付合計サイズ上限：`256 MiB`（`BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES`）
+  - 単一添付の平文サイズ上限：`64 MiB`（`BGLYPH_MAX_SINGLE_ATTACHMENT_BYTES`、暗号文では `BGP2`＋AEAD 付加分最大 `317` バイトを別枠で計算）
+  - 添付平文合計サイズ上限：`256 MiB`（`BGLYPH_MAX_TOTAL_ATTACHMENT_BYTES`）
   - WOFF2 展開後合計サイズ上限：`512 MiB`（`BGLYPH_MAX_WOFF2_DECOMPRESSED_BYTES`）
-- **格納名・抽出先の保護：** 格納名は単一のファイル名に限定され、区切り文字・親ディレクトリ `..`・ドライブ指定・制御文字・末尾の空白やピリオド・Windows 予約名（`CON` / `NUL` / `COM1`〜`COM9` / `LPT1`〜`LPT9`）・代替データストリーム・大文字小文字や Unicode 正規化（NFC/NFD）による衝突を拒否します。抽出は指定ディレクトリ直下に限定され、シンボリックリンク／ジャンクション越えや既存ファイル上書きを拒否し、同一ディレクトリ内の一時ファイルで SHA-256 を再検証してからアトミックに確定します。
-- **第三者ツールでのサブセット化と再検証：** `fontTools`（`pyftsubset`）等の外部ツールは既定で未知の独自テーブルを削除します。サブセット化で添付を保持する場合は `--no-subset-tables+=BGAT`（または `--passthrough-tables`）を指定し、再配布前に必ず `bglyph attachments verify <final.ttf|final.woff2> --json` で最終ファイルを再検証してください。
+  - Argon2id13 出力固定コスト：`ops = 2`、`memKib = 65536`（`64 MiB`）、`parallelism = 1`。入力フォントの KDF 許可上限は既定で `ops <= 6`（`BGLYPH_MAX_KDF_OPS`、絶対上限 `16`）、`memKib <= 262144`（`256 MiB`、`BGLYPH_MAX_KDF_MEM_KIB`、絶対上限 `512 MiB`）、同時鍵導出数 `1` に制限されます。
+- **格納名・抽出先の保護：** 公開項目および復号後の格納名の双方に対し、単一ファイル名制約（区切り文字・`..`・ドライブ指定・制御文字・末尾空白／ピリオド・Windows 予約名・代替データストリーム・大小文字／Unicode NFC-NFD 衝突の禁止）を適用します。抽出は指定ディレクトリ直下に限定され、シンボリックリンク／ジャンクション越えや既存ファイル上書きを拒否し、全選択項目の認証・検証完了後にアトミックに確定します。
+- **第三者ツールでのサブセット化と再検証：** `fontTools`（`pyftsubset`）等の外部ツールは既定で未知の独自テーブルを削除します。サブセット化で添付を保持する場合は `--no-subset-tables+=BGAT`（または `--passthrough-tables`）を指定し、再配布前に必ず `bglyph attachments verify <final.ttf|final.woff2>` で最終ファイルを再検証してください。
 
 ---
 

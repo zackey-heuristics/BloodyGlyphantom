@@ -207,7 +207,89 @@ for EXT in ttf woff2; do
     "$BGLYPH_BIN" attachments remove "$REC_DIR/rem1.$EXT" --id notes --out "$REC_DIR/rem2.$EXT" --json > "$WORK_TMP/att_rem2_$EXT.json"
     "$BGLYPH_BIN" attachments remove "$REC_DIR/rem2.$EXT" --id call --out "$REC_DIR/stripped.$EXT" --json > "$WORK_TMP/att_strip_$EXT.json"
     "$BGLYPH_BIN" attachments verify "$REC_DIR/stripped.$EXT" --json > "$WORK_TMP/att_ver_strip_$EXT.json"
+
+    # BGAT v2 per-attachment optional passphrase lifecycle via --passphrases-stdin (TTF & WOFF2)
+    V2_DIR="$WORK_TMP/v2_standalone_$EXT"
+    mkdir -p "$V2_DIR"
+    printf '%s' '{"item-01":{"new":"雨の旧市庁舎 第七鍵 #01"}}' | \
+        "$BGLYPH_BIN" attachments add "$REC_DIR/stripped.$EXT" --id item-01 --file "$PROJ_DIR/assets/attachments/call.wav" --name "通報記録.wav" --protect --out "$V2_DIR/s1.$EXT" --passphrases-stdin --json > "$WORK_TMP/v2_add1_$EXT.json"
+    printf '%s' '{"item-02":{"new":"Midnight Room 404 — 調査票"}}' | \
+        "$BGLYPH_BIN" attachments add "$V2_DIR/s1.$EXT" --id item-02 --file "$PROJ_DIR/assets/attachments/report.pdf" --name "調査報告書.pdf" --protect --out "$V2_DIR/s2.$EXT" --passphrases-stdin --json > "$WORK_TMP/v2_add2_$EXT.json"
+    "$BGLYPH_BIN" attachments add "$V2_DIR/s2.$EXT" --id item-03 --file "$PROJ_DIR/assets/attachments/notes.bin" --name "案内.bin" --out "$V2_DIR/mixed_v2.$EXT" --json > "$WORK_TMP/v2_add3_$EXT.json"
+
+    "$BGLYPH_BIN" attachments list "$V2_DIR/mixed_v2.$EXT" --json > "$WORK_TMP/v2_list_$EXT.json"
+    "$BGLYPH_BIN" attachments extract "$V2_DIR/mixed_v2.$EXT" --id item-03 --out-dir "$V2_DIR/ext_pub" --json > "$WORK_TMP/v2_ext_pub_$EXT.json"
+    printf '%s' '{"item-01":{"current":"雨の旧市庁舎 第七鍵 #01"}}' | \
+        "$BGLYPH_BIN" attachments extract "$V2_DIR/mixed_v2.$EXT" --id item-01 --out-dir "$V2_DIR/ext_01" --passphrases-stdin --json > "$WORK_TMP/v2_ext_01_$EXT.json"
+
+    WRONG_RC=0
+    printf '%s' '{"item-02":{"current":"雨の旧市庁舎 第七鍵 #01"}}' | \
+        "$BGLYPH_BIN" attachments extract "$V2_DIR/mixed_v2.$EXT" --id item-02 --out-dir "$V2_DIR/ext_wrong" --passphrases-stdin --json > "$WORK_TMP/v2_ext_wrong_$EXT.json" 2>/dev/null || WRONG_RC=$?
+    if [ "$WRONG_RC" -ne 2 ]; then
+        echo "ERROR: Expected exit code 2 on wrong passphrase for item-02 ($EXT), got $WRONG_RC" >&2
+        exit 1
+    fi
+
+    printf '%s' '{"item-01":{"current":"雨の旧市庁舎 第七鍵 #01","new":"改訂後の合言葉 Alpha-2"}}' | \
+        "$BGLYPH_BIN" attachments change-passphrase "$V2_DIR/mixed_v2.$EXT" --id item-01 --out "$V2_DIR/rekeyed.$EXT" --passphrases-stdin --json > "$WORK_TMP/v2_rekey_$EXT.json"
+    printf '%s' '{"item-01":{"current":"改訂後の合言葉 Alpha-2"}}' | \
+        "$BGLYPH_BIN" attachments verify "$V2_DIR/rekeyed.$EXT" --id item-01 --passphrases-stdin --json > "$WORK_TMP/v2_ver_rekey_$EXT.json"
+    printf '%s' '{"item-01":{"current":"改訂後の合言葉 Alpha-2"}}' | \
+        "$BGLYPH_BIN" attachments unprotect "$V2_DIR/rekeyed.$EXT" --id item-01 --out "$V2_DIR/unp1.$EXT" --passphrases-stdin --json > "$WORK_TMP/v2_unp1_$EXT.json"
+    printf '%s' '{"item-02":{"current":"Midnight Room 404 — 調査票"}}' | \
+        "$BGLYPH_BIN" attachments unprotect "$V2_DIR/unp1.$EXT" --id item-02 --out "$V2_DIR/back_v1.$EXT" --passphrases-stdin --json > "$WORK_TMP/v2_back_v1_$EXT.json"
 done
+
+# SchemaVersion 2 project build + verify via --passphrases-stdin
+"$BGLYPH_BIN" inspect "$PROJ_JSON" --json > "$WORK_TMP/inspect_pre_v2.json"
+python3 - "$WORK_TMP/inspect_pre_v2.json" "$PROJ_DIR/v2_prot_changes.json" << 'PYV2_CHG'
+import json, sys
+rev = json.load(open(sys.argv[1], "r", encoding="utf-8"))["revision"]
+chg = {
+    "schemaVersion": 2,
+    "baseRevision": rev,
+    "operations": [
+        {"op": "update_attachment", "id": "call", "set": {"protection": "passphrase"}}
+    ]
+}
+json.dump(chg, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PYV2_CHG
+V2_PROP_JSON="$PROJ_DIR/ci_v2.proposal.json"
+"$BGLYPH_BIN" propose "$PROJ_JSON" --changes "$PROJ_DIR/v2_prot_changes.json" --out "$V2_PROP_JSON" --json > "$WORK_TMP/v2_propose.json"
+"$BGLYPH_BIN" apply "$PROJ_JSON" --proposal "$V2_PROP_JSON" --json > "$WORK_TMP/v2_apply.json"
+DIST_V2="$WORK_TMP/dist_v2_proj"
+printf '%s' '{"call":{"new":"プロジェクト配布用パスフレーズ 01"}}' | \
+    "$BGLYPH_BIN" build "$PROJ_JSON" --format ttf,woff2 --out "$DIST_V2" --passphrases-stdin --json > "$WORK_TMP/v2_build.json"
+printf '%s' '{"call":{"current":"プロジェクト配布用パスフレーズ 01"}}' | \
+    "$BGLYPH_BIN" verify "$PROJ_JSON" --out "$DIST_V2" --passphrases-stdin --json > "$WORK_TMP/v2_verify.json"
+
+# Verify standalone browser reference unlocker (examples/browser-unlocker/bgat-unlocker.js) against real TTF & WOFF2
+if command -v node >/dev/null 2>&1; then
+    node - "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$WORK_TMP" "$PROJ_DIR" << 'NODE_EOF'
+const fs = require("fs");
+const crypto = require("crypto");
+const BgatUnlocker = require(process.argv[2]);
+const work = process.argv[3];
+const proj = process.argv[4];
+const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+(async () => {
+  const wavSha = sha(fs.readFileSync(proj + "/assets/attachments/call.wav"));
+  const binSha = sha(fs.readFileSync(proj + "/assets/attachments/notes.bin"));
+  for (const ext of ["ttf", "woff2"]) {
+    const v1Bytes = new Uint8Array(fs.readFileSync(`${work}/v2_standalone_${ext}/back_v1.${ext}`));
+    const v1Info = BgatUnlocker.inspectFont(v1Bytes);
+    if (v1Info.bgatVersion !== 1 || v1Info.attachmentCount !== 3) throw new Error("browser v1 inspect failed");
+    const v2Bytes = new Uint8Array(fs.readFileSync(`${work}/v2_standalone_${ext}/mixed_v2.${ext}`));
+    const v2Info = BgatUnlocker.inspectFont(v2Bytes);
+    if (v2Info.bgatVersion !== 2 || !v2Info.entries[0].locked || "name" in v2Info.entries[0]) throw new Error("browser v2 inspect failed");
+    const pub = await BgatUnlocker.extractAttachment(v2Bytes, "item-03");
+    if (pub.name !== "案内.bin" || sha(pub.bytes) !== binSha) throw new Error("browser v2 public extract failed");
+    const dec = await BgatUnlocker.extractAttachment(v2Bytes, "item-01", "雨の旧市庁舎 第七鍵 #01");
+    if (dec.name !== "通報記録.wav" || sha(dec.bytes) !== wavSha) throw new Error("browser v2 protected extract failed");
+  }
+})();
+NODE_EOF
+fi
 
 VERIFY_INFO=$(python3 - "$OS_NAME" "$WORK_TMP" "$PROJ_DIR" "$DIST_JA" << 'PYEOF'
 import hashlib, json, os, sys
@@ -229,7 +311,8 @@ def load_ok(name, expected_code=0):
     return obj
 
 load_ok("version.json")
-load_ok("doctor.json")
+doc = load_ok("doctor.json")
+assert any(c["name"] == "libsodium-crypto" and c["available"] is True and "1.0.20" in c["detail"] for c in doc["data"]["dependencies"]), f"libsodium check missing in doctor: {doc}"
 load_ok("init.json")
 ins = load_ok("inspect.json")
 assert "OFL" in ins["data"]["baseFont"]["license"] or "Open Font License" in ins["data"]["baseFont"]["license"]
@@ -283,6 +366,35 @@ for ext in ("ttf", "woff2"):
     v_strip = load_ok(f"att_ver_strip_{ext}.json")
     assert v_strip["data"]["attachmentCount"] == 0 and v_strip["data"]["hasBgatTable"] is False
 
+    v2_lst = load_ok(f"v2_list_{ext}.json")
+    assert v2_lst["data"]["bgatVersion"] == 2 and v2_lst["data"]["attachmentCount"] == 3
+    for e_it in v2_lst["data"]["attachments"]:
+        if e_it["id"] in ("item-01", "item-02"):
+            assert e_it["protection"] == "passphrase" and e_it["locked"] is True and "name" not in e_it and "sha256" not in e_it
+        else:
+            assert e_it["protection"] == "none" and e_it["name"] == "案内.bin"
+    load_ok(f"v2_ext_pub_{ext}.json")
+    load_ok(f"v2_ext_01_{ext}.json")
+    v2_wrong = load_ok(f"v2_ext_wrong_{ext}.json", expected_code=2)
+    assert any(d["code"] == "ATTACHMENT_AUTH_FAILED" for d in v2_wrong["diagnostics"])
+    v2_dir = os.path.join(work, f"v2_standalone_{ext}")
+    assert sha256_path(os.path.join(v2_dir, "ext_pub", "案内.bin")) == sha_notes
+    assert sha256_path(os.path.join(v2_dir, "ext_01", "通報記録.wav")) == sha_call
+    assert not os.path.exists(os.path.join(v2_dir, "ext_wrong"))
+    load_ok(f"v2_rekey_{ext}.json")
+    v2_vr = load_ok(f"v2_ver_rekey_{ext}.json")
+    assert v2_vr["data"]["verified"] is True
+    load_ok(f"v2_unp1_{ext}.json")
+    v2_b1 = load_ok(f"v2_back_v1_{ext}.json")
+    assert v2_b1["data"]["bgatVersion"] == 1
+
+load_ok("v2_propose.json")
+load_ok("v2_apply.json")
+v2_b = load_ok("v2_build.json")
+assert v2_b["data"]["bgatVersion"] == 2
+v2_v = load_ok("v2_verify.json")
+assert v2_v["data"]["attachmentsVerified"] is True
+
 backend = vd["rendererBackend"]
 in_proc = vd["inProcessPreview"]
 if os_name == "Darwin":
@@ -333,7 +445,32 @@ fi
 
 cat "$GUI_SMOKE_OUT"
 if [ "$GUI_RC" -eq 0 ] && grep -q "GUI_SMOKE_OK" "$GUI_SMOKE_OUT"; then
-    GUI_SMOKE_STATUS="pass (window opened + first preview texture uploaded, 0 WOFF2)"
+    # Also verify standalone BGAT v2 locked font window presentation (`mixed_v2.woff2`)
+    GUI_V2_OUT="$WORK_TMP/gui_smoke_v2.log"
+    V2_SMOKE_FONT="$WORK_TMP/v2_standalone_woff2/mixed_v2.woff2"
+    if [ "$OS_NAME" = "Linux" ] && [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+        python3 -c '
+import subprocess, sys
+p = subprocess.run(["xvfb-run", "-a", sys.argv[1], "gui", sys.argv[2], "--smoke-first-frame"], capture_output=True, text=True, timeout=25)
+sys.stdout.write(p.stdout)
+sys.stderr.write(p.stderr)
+sys.exit(p.returncode)
+' "$BGLYPH_BIN" "$V2_SMOKE_FONT" > "$GUI_V2_OUT" 2>&1 || GUI_RC=$?
+    else
+        python3 -c '
+import subprocess, sys
+p = subprocess.run([sys.argv[1], "gui", sys.argv[2], "--smoke-first-frame"], capture_output=True, text=True, timeout=25)
+sys.stdout.write(p.stdout)
+sys.stderr.write(p.stderr)
+sys.exit(p.returncode)
+' "$BGLYPH_BIN" "$V2_SMOKE_FONT" > "$GUI_V2_OUT" 2>&1 || GUI_RC=$?
+    fi
+    cat "$GUI_V2_OUT"
+    grep -q "standalone_entries=3" "$GUI_V2_OUT" || {
+        echo "ERROR: Standalone BGAT v2 GUI smoke did not load 3 entries" >&2
+        exit 1
+    }
+    GUI_SMOKE_STATUS="pass (project + standalone BGAT v2 locked window opened, 0 WOFF2)"
 elif [ "$GUI_RC" -eq 3 ]; then
     GUI_SMOKE_STATUS="skipped cleanly (exit 3: no display/GPU surface available in runner)"
 else
@@ -370,8 +507,18 @@ cp "$ROOT_DIR/assets/sample/OFL.txt" "$PKG_ROOT/assets/sample/"
 cp "$ROOT_DIR/LICENSE" "$PKG_ROOT/LICENSE"
 cp "$ROOT_DIR/assets/sample/OFL.txt" "$PKG_ROOT/licenses/BIZUDGothic-OFL.txt"
 cp "$ROOT_DIR/third_party/quirc/LICENSE" "$PKG_ROOT/licenses/quirc-ISC-LICENSE.txt"
+cp "$ROOT_DIR/third_party/libsodium/LICENSE" "$PKG_ROOT/licenses/libsodium-ISC-LICENSE.txt"
 cp "$ROOT_DIR/README.md" "$PKG_ROOT/README.md"
 cp "$ROOT_DIR/README.ja.md" "$PKG_ROOT/README.ja.md"
+mkdir -p "$PKG_ROOT/docs"
+cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.md" "$PKG_ROOT/docs/"
+cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.ja.md" "$PKG_ROOT/docs/"
+mkdir -p "$PKG_ROOT/examples/browser-unlocker"
+cp "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$PKG_ROOT/examples/browser-unlocker/"
+cp "$ROOT_DIR/examples/browser-unlocker/tokens.css" "$PKG_ROOT/examples/browser-unlocker/"
+cp "$ROOT_DIR/examples/browser-unlocker/styles.css" "$PKG_ROOT/examples/browser-unlocker/"
+cp "$ROOT_DIR/examples/browser-unlocker/index.html" "$PKG_ROOT/examples/browser-unlocker/"
+cp "$ROOT_DIR/examples/browser-unlocker/README.md" "$PKG_ROOT/examples/browser-unlocker/"
 
 ARCHIVE_PATH="$ARTIFACT_OUT_DIR/$ARTIFACT_ID.tar.gz"
 rm -f "$ARCHIVE_PATH"
@@ -405,7 +552,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 | Blood Toolchain | \`$BLOOD_VER\` |
 | Static Check / Lint / Unit & Fuzz Tests | Pass (\`blood check\`, \`blood lint\`, \`blood test\`) |
 | CLI E2E + Proposal Conflict + Bilingual Parity | Pass (including spaces & Japanese path \`検証 空白/archive\`) |
-| BGAT v1 Embedded Attachments (TTF & WOFF2) | Pass (collab propose/conflict/apply, font-only list/verify/extract, Japanese+space names, last-remove BGAT omission) |
+| BGAT v1 / v2 Embedded Attachments (TTF & WOFF2) | Pass (unprotected BGAT v1 + Argon2id13/XChaCha20-Poly1305 BGAT v2, independent triggers vs passphrases, font-only list/verify/extract/rekey/unprotect) |
 | GUI State / Async Coalescing / Zero-WOFF2 Counter Tests | Pass (\`0\` TTF rebuilds on preview-only edits, \`0\` WOFF2 in live preview) |
 | Font Shaping & Raster Backend | \`$RENDER_BACKEND\` (in-process preview: \`$IN_PROC_PREVIEW\`, rules verified: \`$RULES_VERIFIED\`, \`hb-shape\`: \`$HB_CHECKED\`) |
 | Native Window First-Frame Smoke | $GUI_SMOKE_STATUS |

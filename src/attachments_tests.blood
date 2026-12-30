@@ -266,10 +266,62 @@ test "NIST SHA-256 test vectors, bidirectional CLI<->GUI handoff in TTF & WOFF2 
                 assert sh_n == bglyph.attachments.sha256_hex(notes_bin)
             }
         }
+    }
+}
 
-        // 3. Direction B: Create standalone attachments via CLI (`bglyph attachments add` on both TTF and WOFF2) -> Recipient opens & extracts via GUI Standalone Mode without any project!
+test "standalone CLI->GUI handoff in TTF & WOFF2 with font-only isolated recipient dir (no project.json)" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-att-cli2gui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let call_wav = make_synthetic_wav(320)
+        let report_pdf = make_synthetic_pdf("最後の通報 調査記録")
+        let notes_bin: Vec<u8> = Vec.with_capacity(260)
+        for bv in 0..256u64 { notes_bin.push(bv.to_u8()) }
+        notes_bin.push(0x00)
+        notes_bin.push(0xFF)
+        notes_bin.push(0xFE)
+        notes_bin.push(0x00)
+
+        let ext_assets = tmp.join("external_source_files")?
+        std.sys.Fs.make_dir_all(ext_assets.clone())?
+        let src_call = std.path.join(ext_assets.clone(), "call.wav")
+        let src_report = std.path.join(ext_assets.clone(), "report.pdf")
+        let src_notes = std.path.join(ext_assets, "notes.bin")
+        std.sys.Fs.write_atomic(src_call.clone(), call_wav.clone())?
+        std.sys.Fs.write_atomic(src_report.clone(), report_pdf.clone())?
+        std.sys.Fs.write_atomic(src_notes.clone(), notes_bin.clone())?
+
+        let base_ttf = bglyph.ttf_minimal.build_synthetic_ttf(
+            "CliToGuiBase",
+            "CliToGuiBase-Regular",
+            1000,
+            800,
+            -200,
+            [bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x41,
+                outline: bglyph.contour.rect_outline(40, 0, 560, 700, 1000),
+            }],
+            [],
+            [],
+            [],
+            [],
+        )?
+        let base_w2 = bglyph.woff2.encode_woff2(base_ttf.clone())?
+        let src_ttf_p = tmp.join("base.ttf")?
+        let src_w2_p = tmp.join("base.woff2")?
+        std.sys.Fs.write_atomic(src_ttf_p.clone(), base_ttf)?
+        std.sys.Fs.write_atomic(src_w2_p.clone(), base_w2)?
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+
+        // Direction B: Create standalone attachments via CLI (`bglyph attachments add` on both TTF and WOFF2) -> Recipient opens & extracts via GUI Standalone Mode without any project!
         for fmt_ext in ["ttf", "woff2"] {
-            let cli_src_font = std.path.join(tmp.path(), "dist_no_att/ArchiveSeven.$fmt_ext")
+            let cli_src_font = if fmt_ext == "ttf" { src_ttf_p.clone() } else { src_w2_p.clone() }
             let step1_font = tmp.join("cli_step1.$fmt_ext")?
             let step2_font = tmp.join("cli_step2.$fmt_ext")?
             let final_cli_font = tmp.join("cli_archive.$fmt_ext")?
@@ -757,7 +809,7 @@ test "untrusted input & failure protections: corrupt BGAT, unknown version/magic
             }
         }
 
-        // 6. Mid-extraction cancellation after item 1 commits -> `partial: true`, `ok: false`, pre-existing file untouched, zero `.part` temp files left!
+        // 6. Mid-extraction cancellation (even after item 0 links!) atomically rolls back newly linked files so ZERO files are committed while pre-existing bystander file remains untouched and zero `.part` temp files remain!
         let cancel_dir = tmp.join("cancel_midway")?
         std.sys.Fs.make_dir_all(cancel_dir.clone())?
         let bystander = std.path.join(cancel_dir.clone(), "bystander.txt")
@@ -774,15 +826,17 @@ test "untrusted input & failure protections: corrupt BGAT, unknown version/magic
             .Ja,
             { =>
                 calls += 1
-                // Allow pre-check (1), stage item 0 (2), stage item 1 (3), commit item 0 (4), then cancel before commit item 1 (5)!
-                calls >= 5
+                // Allow initial pre-check (1), decrypt/check x2 (2..3), pre-mkdir (4), stage x2 (5..6), link item 0 (7), then cancel right before linking item 1 (8)!
+                calls >= 8
             },
         )
         assert !cancel_rep.ok
         assert cancel_rep.cancelled
-        assert cancel_rep.partial
-        assert cancel_rep.extracted.len() == 1
+        assert !cancel_rep.partial
+        assert cancel_rep.extracted.is_empty()
         assert std.sys.Fs.read(bystander)? == b"KEEP_INTACT".to_vec()
+        assert !std.sys.Fs.exists(std.path.join(cancel_dir.clone(), "ok.bin"))?
+        assert !std.sys.Fs.exists(std.path.join(cancel_dir.clone(), "second.bin"))?
         for entry in std.sys.Fs.list(cancel_dir)? {
             assert !entry.name.starts_with(".bglyph_extract_")
         }
@@ -951,5 +1005,1337 @@ test "project revision compatibility, AI collaboration attachment proposals, in-
         let vrep_bad_base = bglyph.compiler.validate_project(tmp.path(), bad_base_proj, .Ja)
         assert bglyph.model.has_errors(vrep_bad_base.diagnostics)
         assert has_diag_code(vrep_bad_base.diagnostics, "BASE_FONT_HAS_ATTACHMENTS")
+    }
+}
+
+priv fn bytes_contain_subslice(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let last = haystack.len() - needle.len()
+    for i in 0..(last + 1) {
+        if haystack[i..(i + needle.len())] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_secret(pass: str) -> bglyph.crypto_ffi.SecretBuf needs { bglyph.platform.PlatformSys } {
+    match bglyph.crypto_ffi.normalize_passphrase_utf8(std.bytes.of_str(pass), "test", "pass", .En) {
+        .Ok(sb) => sb,
+        .Err(_) => bglyph.crypto_ffi.SecretBuf.empty(),
+    }
+}
+
+priv fn mk_pm_cur1(id1: str, pass1: str) -> bglyph.attachments.PassphraseMap needs { bglyph.platform.PlatformSys } {
+    let pm = bglyph.attachments.PassphraseMap.empty()
+    let _ = pm.insert_entry(id1, bglyph.attachments.PassphraseEntry.only_current(mk_secret(pass1)))
+    pm
+}
+
+priv fn mk_pm_cur2(id1: str, pass1: str, id2: str, pass2: str) -> bglyph.attachments.PassphraseMap needs { bglyph.platform.PlatformSys } {
+    let pm = bglyph.attachments.PassphraseMap.empty()
+    let _ = pm.insert_entry(id1, bglyph.attachments.PassphraseEntry.only_current(mk_secret(pass1)))
+    let _ = pm.insert_entry(id2, bglyph.attachments.PassphraseEntry.only_current(mk_secret(pass2)))
+    pm
+}
+
+priv fn mk_pm_new2(id1: str, pass1: str, id2: str, pass2: str) -> bglyph.attachments.PassphraseMap needs { bglyph.platform.PlatformSys } {
+    let pm = bglyph.attachments.PassphraseMap.empty()
+    let _ = pm.insert_entry(id1, bglyph.attachments.PassphraseEntry.only_new(mk_secret(pass1)))
+    let _ = pm.insert_entry(id2, bglyph.attachments.PassphraseEntry.only_new(mk_secret(pass2)))
+    pm
+}
+
+priv fn extract_raw_bgat_table_from_font(font_bytes: [u8]) -> Option<Vec<u8>> {
+    let limits = bglyph.attachments.AttachmentLimits.defaults()
+    let .Ok(cont) = bglyph.attachments.parse_font_container_untrusted(font_bytes, "font", limits, .En) else {
+        return .None
+    }
+    for t in cont.tables {
+        if t.tag == bglyph.attachments.BGAT_TAG {
+            return .Some(t.data.clone())
+        }
+    }
+    .None
+}
+
+test "BGAT v2 mixed 3-item trigger independence, font-only recipient GUI<->CLI roundtrip in TTF & WOFF2 (EN & JA), unlinked protection, and shared passphrase without cross-item auto-try" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-bgat-v2-mixed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let limits = bglyph.attachments.AttachmentLimits.defaults()
+        let pass_a = "雨の旧市庁舎　第七保管庫の鍵 #01"
+        let pass_b = "Midnight Archive / Room 404 — 閲覧注意"
+
+        let author_dir = tmp.join("author_v2")?
+        let proj_path = match bglyph.verify_font.init_sample_project(author_dir.clone(), .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let tape_png = make_cassette_png()
+        std.sys.Fs.write_atomic(std.path.join(author_dir.clone(), "assets/tape.png"), tape_png)?
+
+        let wav_bytes = make_synthetic_wav(256)
+        let pdf_bytes = make_synthetic_pdf("最後の通報 調査報告書")
+        let readme_bytes = str_to_vec("案内：この資料フォントには公開テキストと個別保護された証拠資料が含まれます。\n")
+
+        let ext_src = tmp.join("ext_src")?
+        std.sys.Fs.make_dir_all(ext_src.clone())?
+        let f_wav = std.path.join(ext_src.clone(), "call.wav")
+        let f_pdf = std.path.join(ext_src.clone(), "report.pdf")
+        let f_txt = std.path.join(ext_src, "readme.txt")
+        std.sys.Fs.write_atomic(f_wav.clone(), wav_bytes.clone())?
+        std.sys.Fs.write_atomic(f_pdf.clone(), pdf_bytes.clone())?
+        std.sys.Fs.write_atomic(f_txt.clone(), readme_bytes.clone())?
+
+        // Baseline font with `"最後の通報"` -> cassette image rule and 0 attachments
+        let p0 = match bglyph.model.parse_project_json(std.sys.Fs.read_text(proj_path.clone())?, proj_path.clone(), .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        p0.rules.push(bglyph.model.Rule {
+            id: "call-sign",
+            enabled: true,
+            input: "最後の通報",
+            output: .Image { path: "assets/tape.png", threshold: 144, extra_json: [] },
+            extra_json: [],
+        })
+        std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(p0)))?
+        let dist_baseline = tmp.join("dist_baseline")?
+        assert bglyph.cli.run_cli(["build", proj_path.clone(), "--format", "ttf", "--out", dist_baseline.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        let ttf_baseline = std.sys.Fs.read(std.path.join(dist_baseline, "ArchiveSeven.ttf"))?
+
+        // 1. Author configures the exact 3-item mixed scenario in GUI (JA & EN), verifies neutral IDs (`item-01`, `item-02`),
+        //    verifies cancelling Export modal writes ZERO plaintext files, and exports encrypted TTF + WOFF2!
+        let gui_s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        bglyph.gui.gui_update(mut gui_s, .SetWorkspaceTab { idx: 1 }, mut cmds)
+
+        // Enable default protection -> auto-suggests neutral IDs `item-01`, `item-02` instead of leaking filenames!
+        bglyph.gui.gui_update(mut gui_s, .ToggleProjAttAddProtectDefault, mut cmds)
+        assert gui_s.proj_att_add_protect_default
+
+        bglyph.gui.gui_update(mut gui_s, .SetProjAttAddPathInput { text: f_wav.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .AddProjectAttachmentFromPath, mut cmds)
+        assert gui_s.project.attachments[0].id == "item-01"
+        assert gui_s.project.attachments[0].protection == .Passphrase
+        assert gui_s.project.schema_version == 2
+        bglyph.gui.gui_update(mut gui_s, .SetSelectedProjectAttachmentName { text: "通報記録.wav" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .ToggleSelectedProjectAttachmentRule { rule_id: "call-sign" }, mut cmds)
+
+        bglyph.gui.gui_update(mut gui_s, .SetProjAttAddPathInput { text: f_pdf.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .AddProjectAttachmentFromPath, mut cmds)
+        assert gui_s.project.attachments[1].id == "item-02"
+        assert gui_s.project.attachments[1].protection == .Passphrase
+        bglyph.gui.gui_update(mut gui_s, .SetSelectedProjectAttachmentName { text: "調査報告書.pdf" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .ToggleSelectedProjectAttachmentRule { rule_id: "call-sign" }, mut cmds)
+
+        // Third item: unprotected (`"none"`), NO linked rule!
+        bglyph.gui.gui_update(mut gui_s, .ToggleProjAttAddProtectDefault, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SetProjAttAddPathInput { text: f_txt.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .AddProjectAttachmentFromPath, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SetSelectedProjectAttachmentId { text: "item-03" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .SetSelectedProjectAttachmentName { text: "案内.txt" }, mut cmds)
+        assert gui_s.project.attachments[2].protection == .None
+        assert gui_s.project.attachments[2].rule_ids.is_empty()
+
+        bglyph.gui.gui_update(mut gui_s, .SaveProject, mut cmds)
+        assert !gui_s.unsaved
+
+        // Verify cancelling Export Passphrase modal NEVER falls back to plaintext export!
+        let dist_cancelled = tmp.join("dist_cancelled")?
+        bglyph.gui.gui_update(mut gui_s, .ExportFontsToPath { out_dir: dist_cancelled.clone() }, mut cmds)
+        assert gui_s.export_pass_modal.is_some()
+        bglyph.gui.gui_update(mut gui_s, .CancelExportPassphraseModal, mut cmds)
+        assert gui_s.export_pass_modal.is_none()
+        assert !std.sys.Fs.exists(dist_cancelled)?
+
+        // Open Export Passphrase modal again, verify masked `"●"` bullets & confirm mismatch rejection, then export!
+        let dist_v2 = tmp.join("dist_v2_gui")?
+        bglyph.gui.gui_update(mut gui_s, .ExportFontsToPath { out_dir: dist_v2.clone() }, mut cmds)
+        let cur_em = move gui_s.export_pass_modal
+        gui_s.export_pass_modal = .None
+        if move cur_em is .Some(em) {
+            assert em.rows.len() == 2
+            assert em.rows[0].id == "item-01"
+            assert em.rows[1].id == "item-02"
+            em.rows[0].new_field.set_text_programmatic(pass_a.clone())
+            em.rows[0].confirm_field.set_text_programmatic("wrong_confirm")
+            em.rows[0].refresh_live_flags(gui_s.lang)
+            assert !em.rows[0].nfc_matches
+            // Masked field buffer contains ONLY `"●"` bullets (zero secret characters!)
+            assert !em.rows[0].new_field.mask_tf.value.contains("市庁舎")
+            assert em.rows[0].new_field.mask_tf.value.contains("●")
+            gui_s.export_pass_modal = .Some(move em)
+        }
+        // Submitting while confirm mismatches MUST fail without exporting
+        bglyph.gui.gui_update(mut gui_s, .SubmitExportPassphraseModal, mut cmds)
+        assert gui_s.export_pass_modal.is_some()
+        assert !std.sys.Fs.exists(dist_v2.clone())?
+
+        // Fix confirmation and switch UI language to English before submitting
+        bglyph.gui.gui_update(mut gui_s, .SetLang { idx: 0 }, mut cmds)
+        let cur_em2 = move gui_s.export_pass_modal
+        gui_s.export_pass_modal = .None
+        if move cur_em2 is .Some(em) {
+            em.rows[0].confirm_field.set_text_programmatic(pass_a.clone())
+            em.rows[0].refresh_live_flags(gui_s.lang)
+            em.rows[1].new_field.set_text_programmatic(pass_b.clone())
+            em.rows[1].confirm_field.set_text_programmatic(pass_b.clone())
+            em.rows[1].refresh_live_flags(gui_s.lang)
+            assert em.rows[0].nfc_matches && em.rows[1].nfc_matches
+            gui_s.export_pass_modal = .Some(move em)
+        }
+        let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        let fake_shell = ui.FakeShell {}
+        let _ = scene.step_with(gui_s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        bglyph.gui.gui_update(mut gui_s, .SubmitExportPassphraseModal, mut cmds)
+        // Modal secrets MUST be wiped immediately on submit!
+        assert gui_s.export_pass_modal.is_none()
+        assert !gui_s.status_is_error
+
+        let built_ttf_p = std.path.join(dist_v2.clone(), "ArchiveSeven.ttf")
+        let built_w2_p = std.path.join(dist_v2.clone(), "ArchiveSeven.woff2")
+        let built_ttf = std.sys.Fs.read(built_ttf_p.clone())?
+        let built_w2 = std.sys.Fs.read(built_w2_p.clone())?
+
+        // Verify TTF and WOFF2 from the same export contain the EXACT same BGAT v2 table bytes!
+        let bgat_ttf = extract_raw_bgat_table_from_font(built_ttf)
+        let bgat_w2 = extract_raw_bgat_table_from_font(built_w2)
+        assert bgat_ttf.is_some() && bgat_ttf == bgat_w2
+
+        // Verify `"最後の通報"` shapes the exact same cassette ligature glyph as baseline (display trigger completely independent of decryption!)
+        if bglyph.verify_font.has_any_renderer() {
+            assert bglyph.verify_font.shape_font_any(ttf_baseline, "最後の通報", true)
+                == bglyph.verify_font.shape_font_any(built_ttf, "最後の通報", true)
+            assert bglyph.verify_font.shape_font_any(ttf_baseline, "最後の通報", true)
+                == bglyph.verify_font.shape_font_any(built_w2, "最後の通報", true)
+        }
+
+        // Verify `verify_built_fonts_with_passphrases` passes with A & B, and fails with `PASSPHRASE_REQUIRED` when passphrases are omitted!
+        let v_no_pass = bglyph.verify_font.verify_built_fonts_with_passphrases(
+            author_dir.clone(),
+            gui_s.project,
+            dist_v2.clone(),
+            bglyph.attachments.PassphraseMap.empty(),
+            .Ja,
+        )
+        assert !v_no_pass.ok && has_diag_code(v_no_pass.diagnostics, "PASSPHRASE_REQUIRED")
+
+        let pm_ab = mk_pm_cur2("item-01", pass_a.clone(), "item-02", pass_b.clone())
+        let v_with_pass = bglyph.verify_font.verify_built_fonts_with_passphrases(
+            author_dir.clone(),
+            gui_s.project,
+            dist_v2.clone(),
+            pm_ab,
+            .Ja,
+        )
+        pm_ab.wipe()
+        assert v_with_pass.ok && v_with_pass.attachments_verified
+
+        // Modifying/disabling/deleting `"最後の通報"` trigger NEVER changes attachment protection settings!
+        bglyph.gui.gui_update(mut gui_s, .SetWorkspaceTab { idx: 0 }, mut cmds)
+        for ri in 0..gui_s.project.rules.len() {
+            if gui_s.project.rules[ri].id == "call-sign" {
+                bglyph.gui.gui_update(mut gui_s, .SelectRule { index: ri }, mut cmds)
+                break
+            }
+        }
+        bglyph.gui.gui_update(mut gui_s, .SetRuleInput { text: "別のトリガー語句" }, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .ToggleRuleEnabled, mut cmds)
+        bglyph.gui.gui_update(mut gui_s, .DeleteSelectedRule, mut cmds)
+        assert gui_s.project.attachments.len() == 3
+        assert gui_s.project.attachments[0].protection == .Passphrase
+        assert gui_s.project.attachments[1].protection == .Passphrase
+        assert gui_s.project.attachments[2].protection == .None
+
+        // 2. Recipient receives ONLY the single `.ttf` or `.woff2` in an isolated folder (no project, no assets):
+        //    - `list` works without passphrases (`bgatVersion == 2`, `item-01`/`item-02` locked with empty name/sha256)
+        //    - `item-03` extracts with ZERO passphrases
+        //    - `item-01` extracts with ONLY `A` (never needing `B`)
+        //    - `A` FAILS on `item-02` (`AUTHENTICATION_FAILED`, 0 files written)
+        //    - `item-02` extracts with `B`
+        for fmt_ext in ["ttf", "woff2"] {
+            let rec_dir = tmp.join("recipient_v2_$fmt_ext")?
+            std.sys.Fs.make_dir_all(rec_dir.clone())?
+            let lone_font = std.path.join(rec_dir.clone(), "only_font.$fmt_ext")
+            std.sys.Fs.copy_file(std.path.join(dist_v2, "ArchiveSeven.$fmt_ext"), lone_font.clone())?
+            let lone_bytes = std.sys.Fs.read(lone_font.clone())?
+
+            assert bglyph.cli.run_cli(["attachments", "list", lone_font.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            let lrep = match bglyph.attachments.list_font_attachments_bytes(lone_bytes, lone_font.clone(), limits, .Ja) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert lrep.bgat_version == 2
+            assert lrep.entries.len() == 3
+            assert lrep.entries[0].id == "item-01" && lrep.entries[0].protection == .Passphrase && lrep.entries[0].name.is_empty() && lrep.entries[0].sha256.is_empty()
+            assert lrep.entries[1].id == "item-02" && lrep.entries[1].protection == .Passphrase && lrep.entries[1].name.is_empty() && lrep.entries[1].sha256.is_empty()
+            assert lrep.entries[2].id == "item-03" && lrep.entries[2].protection == .None && lrep.entries[2].name == "案内.txt"
+
+            // CLI extract `item-03` without any passphrase!
+            let out_public = std.path.join(rec_dir.clone(), "public_only")
+            assert bglyph.cli.run_cli(["attachments", "extract", lone_font.clone(), "--id", "item-03", "--out-dir", out_public.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert std.sys.Fs.read(std.path.join(out_public, "案内.txt"))? == readme_bytes
+
+            // Extract `item-01` with ONLY passphrase `A` (never supplying `B`)!
+            let out_a = std.path.join(rec_dir.clone(), "rec_item01")
+            let pm_only_a = mk_pm_cur1("item-01", pass_a)
+            let rep_a = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+                lone_bytes,
+                lone_font.clone(),
+                out_a.clone(),
+                false,
+                ["item-01"],
+                pm_only_a,
+                limits,
+                .Ja,
+                { => false },
+            )
+            pm_only_a.wipe()
+            assert rep_a.ok && rep_a.extracted.len() == 1
+            assert std.sys.Fs.read(std.path.join(out_a, "通報記録.wav"))? == wav_bytes
+
+            // Using passphrase `A` on `item-02` MUST FAIL with `ATTACHMENT_AUTH_FAILED` and exact JA/EN diagnostic, writing 0 files!
+            let out_wrong = std.path.join(rec_dir.clone(), "rec_wrong")
+            let pm_a_on_2 = mk_pm_cur1("item-02", pass_a)
+            let rep_wrong = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+                lone_bytes,
+                lone_font.clone(),
+                out_wrong.clone(),
+                false,
+                ["item-02"],
+                pm_a_on_2,
+                limits,
+                .Ja,
+                { => false },
+            )
+            pm_a_on_2.wipe()
+            assert !rep_wrong.ok && rep_wrong.extracted.is_empty()
+            assert has_diag_code(rep_wrong.diagnostics, "ATTACHMENT_AUTH_FAILED")
+            assert rep_wrong.diagnostics[0].message.contains("パスフレーズが違うか、データが破損しています")
+            assert !std.sys.Fs.exists(out_wrong)?
+
+            // Now open ONLY `lone_font` in GUI Standalone Mode (no project!) and extract `item-03` (0 prompts) & `item-02` (prompts ONLY for `item-02`)!
+            let s_rec = bglyph.gui.init_gui_state(.Some(lone_font), .Some(.Ja))
+            assert s_rec.standalone_status == .HasLockedAttachments
+            assert s_rec.standalone_bgat_version == 2
+            assert s_rec.standalone_entries.len() == 3
+            assert s_rec.standalone_entries[0].locked && s_rec.standalone_entries[0].name.is_empty() && s_rec.standalone_entries[0].sha256.is_empty()
+            assert s_rec.standalone_entries[1].locked && s_rec.standalone_entries[1].name.is_empty() && s_rec.standalone_entries[1].sha256.is_empty()
+            assert !s_rec.standalone_entries[2].locked && s_rec.standalone_entries[2].verified && s_rec.standalone_entries[2].name == "案内.txt"
+
+            // GUI extract `item-03` -> ZERO passphrase modal!
+            let gui_pub_dir = std.path.join(rec_dir.clone(), "gui_public")
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneAllExtractChecks { checked: false }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .ToggleStandaloneEntryExtractCheck { index: 2 }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneExtractDirInput { text: gui_pub_dir.clone() }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .PlanStandaloneExtract { select_all: false }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .ConfirmStandaloneExtract, mut cmds)
+            assert s_rec.standalone_pass_modal.is_none()
+            assert std.sys.Fs.read(std.path.join(gui_pub_dir, "案内.txt"))? == readme_bytes
+
+            // GUI extract `item-02` -> modal asks ONLY for `item-02` (1 row)!
+            let gui_b_dir = std.path.join(rec_dir, "gui_item02")
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneAllExtractChecks { checked: false }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .ToggleStandaloneEntryExtractCheck { index: 1 }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .SetStandaloneExtractDirInput { text: gui_b_dir.clone() }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .PlanStandaloneExtract { select_all: false }, mut cmds)
+            bglyph.gui.gui_update(mut s_rec, .ConfirmStandaloneExtract, mut cmds)
+            assert s_rec.standalone_pass_modal.is_some()
+            let cur_sm = move s_rec.standalone_pass_modal
+            s_rec.standalone_pass_modal = .None
+            if move cur_sm is .Some(sm) {
+                assert sm.rows.len() == 1 && sm.rows[0].id == "item-02"
+                sm.rows[0].current_field.set_text_programmatic(pass_b.clone())
+                sm.rows[0].refresh_live_flags(s_rec.lang)
+                s_rec.standalone_pass_modal = .Some(move sm)
+            }
+            let _ = scene.step_with(s_rec, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+            bglyph.gui.gui_update(mut s_rec, .SubmitStandalonePassphraseModal, mut cmds)
+            assert s_rec.standalone_pass_modal.is_none()
+            assert std.sys.Fs.read(std.path.join(gui_b_dir, "調査報告書.pdf"))? == pdf_bytes
+        }
+
+        // 3. Build mixed font via standalone `mutate_font_attachments_v2_bytes` (`add --protect`) with two unlinked items
+        //    sharing the SAME explicit passphrase, and verify one item's input is NEVER auto-tried on the other!
+        let shared_p = "共通で明示設定した合言葉-77"
+        let (fmt1, b1, chk1, _) = match bglyph.attachments.mutate_font_attachments_v2_bytes(
+            ttf_baseline,
+            "base.ttf",
+            .Add {
+                id: "twin-01",
+                name: "twin_one.txt",
+                data: b"TWIN_ONE".to_vec(),
+                protect_passphrase: .Some(mk_secret(shared_p.clone())),
+            },
+            limits,
+            .En,
+        ) {
+            .Ok(q) => q,
+            .Err(_) => { assert false; return },
+        }
+        assert fmt1 == .Ttf
+        let c1 = chk1
+        bglyph.attachments.wipe_expected_written_checks(mut c1)
+        let (_, b2, chk2, _) = match bglyph.attachments.mutate_font_attachments_v2_bytes(
+            b1,
+            "step1.ttf",
+            .Add {
+                id: "twin-02",
+                name: "twin_two.txt",
+                data: b"TWIN_TWO".to_vec(),
+                protect_passphrase: .Some(mk_secret(shared_p.clone())),
+            },
+            limits,
+            .En,
+        ) {
+            .Ok(q) => q,
+            .Err(_) => { assert false; return },
+        }
+        let c2 = chk2
+        bglyph.attachments.wipe_expected_written_checks(mut c2)
+
+        // Supplying passphrase only for `twin-01` when extracting `--all` MUST fail with `PASSPHRASE_REQUIRED` for `twin-02` (zero auto-try!)
+        let twin_fail_dir = tmp.join("twin_no_autotry")?
+        let pm_twin1_only = mk_pm_cur1("twin-01", shared_p.clone())
+        let rep_no_autotry = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+            b2,
+            "twins.ttf",
+            twin_fail_dir.clone(),
+            true,
+            [],
+            pm_twin1_only,
+            limits,
+            .En,
+            { => false },
+        )
+        pm_twin1_only.wipe()
+        assert !rep_no_autotry.ok && rep_no_autotry.extracted.is_empty()
+        assert has_diag_code(rep_no_autotry.diagnostics, "PASSPHRASE_REQUIRED")
+        assert rep_no_autotry.diagnostics[0].rule_id == "twin-02"
+        assert !std.sys.Fs.exists(twin_fail_dir)?
+
+        // Explicitly supplying `shared_p` for BOTH `twin-01` and `twin-02` succeeds!
+        let twin_ok_dir = tmp.join("twin_both_explicit")?
+        let pm_twin_both = mk_pm_cur2("twin-01", shared_p.clone(), "twin-02", shared_p)
+        let rep_twin_ok = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+            b2,
+            "twins.ttf",
+            twin_ok_dir.clone(),
+            true,
+            [],
+            pm_twin_both,
+            limits,
+            .En,
+            { => false },
+        )
+        pm_twin_both.wipe()
+        assert rep_twin_ok.ok && rep_twin_ok.extracted.len() == 2
+        assert std.sys.Fs.read(std.path.join(twin_ok_dir.clone(), "twin_one.txt"))? == b"TWIN_ONE".to_vec()
+        assert std.sys.Fs.read(std.path.join(twin_ok_dir, "twin_two.txt"))? == b"TWIN_TWO".to_vec()
+    }
+}
+
+test "BGAT v1 <-> v2 protection lifecycle (protect, protected replace preserving untouched sibling ciphertext, change-passphrase, unprotect, remove, return to BGAT v1) across TTF, WOFF2, and GUI modals" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-bgat-v2-lifecycle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let limits = bglyph.attachments.AttachmentLimits.defaults()
+        let base_ttf = bglyph.ttf_minimal.build_synthetic_ttf(
+            "V2Lifecycle",
+            "V2Lifecycle-Regular",
+            1000,
+            800,
+            -200,
+            [bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x41,
+                outline: bglyph.contour.rect_outline(40, 0, 560, 700, 1000),
+            }],
+            [],
+            [],
+            [],
+            [],
+        )?
+        let base_w2 = bglyph.woff2.encode_woff2(base_ttf)?
+
+        let fa = tmp.join("alpha.bin")?
+        let fa_v2 = tmp.join("alpha_v2.bin")?
+        let fb = tmp.join("beta.bin")?
+        let fc = tmp.join("gamma.txt")?
+        std.sys.Fs.write(fa.clone(), b"ALPHA_ORIGINAL_111")?
+        std.sys.Fs.write(fa_v2.clone(), b"ALPHA_REPLACED_22222")?
+        std.sys.Fs.write(fb.clone(), b"BETA_SIBLING_SECRET_333")?
+        std.sys.Fs.write(fc.clone(), b"GAMMA_ADDED_IN_GUI")?
+
+        for fmt_ext in ["ttf", "woff2"] {
+            let clean_p = tmp.join("base.$fmt_ext")?
+            if fmt_ext == "woff2" {
+                std.sys.Fs.write_atomic(clean_p.clone(), base_w2)?
+            } else {
+                std.sys.Fs.write_atomic(clean_p.clone(), base_ttf)?
+            }
+
+            // Step 1: Create BGAT v1 font with 2 unprotected items (`doc-a`, `doc-b`)
+            let v1_step1 = tmp.join("v1_1.$fmt_ext")?
+            let v1_both = tmp.join("v1_both.$fmt_ext")?
+            assert bglyph.cli.run_cli(["attachments", "add", clean_p, "--id", "doc-a", "--file", fa.clone(), "--out", v1_step1.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            assert bglyph.cli.run_cli(["attachments", "add", v1_step1, "--id", "doc-b", "--file", fb.clone(), "--out", v1_both.clone(), "--json"]) == bglyph.cli.EXIT_OK
+            let v1_bytes = std.sys.Fs.read(v1_both.clone())?
+            let l_v1 = match bglyph.attachments.list_font_attachments_bytes(v1_bytes, "v1", limits, .En) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert l_v1.bgat_version == 1
+
+            // Step 2: `protect` `doc-a` -> upgrades to BGAT v2 (`bgatVersion == 2`), `v1_both` on disk remains unchanged!
+            let s_prot_a = bglyph.gui.init_gui_state(.Some(v1_both.clone()), .Some(.En))
+            let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+            let v2_a_only_p = tmp.join("v2_a_only.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SelectStandaloneEntry { index: 0 }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .OpenStandaloneProtectModal, mut cmds)
+            assert s_prot_a.standalone_pass_modal.is_some()
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneModalOutFontInput { text: v2_a_only_p.clone() }, mut cmds)
+            let m1 = move s_prot_a.standalone_pass_modal
+            s_prot_a.standalone_pass_modal = .None
+            if move m1 is .Some(sm) {
+                sm.rows[0].new_field.set_text_programmatic("pass-doc-a-v1")
+                sm.rows[0].confirm_field.set_text_programmatic("pass-doc-a-v1")
+                sm.rows[0].refresh_live_flags(s_prot_a.lang)
+                s_prot_a.standalone_pass_modal = .Some(move sm)
+            }
+            bglyph.gui.gui_update(mut s_prot_a, .SubmitStandalonePassphraseModal, mut cmds)
+            assert !s_prot_a.status_is_error
+            assert std.sys.Fs.read(v1_both)? == v1_bytes
+            assert s_prot_a.standalone_bgat_version == 2
+
+            // Step 3: `protect` `doc-b` as well (`pass-doc-b-keep`)
+            let v2_both_p = tmp.join("v2_both.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SelectStandaloneEntry { index: 1 }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .OpenStandaloneProtectModal, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneModalOutFontInput { text: v2_both_p.clone() }, mut cmds)
+            let m2 = move s_prot_a.standalone_pass_modal
+            s_prot_a.standalone_pass_modal = .None
+            if move m2 is .Some(sm) {
+                sm.rows[0].new_field.set_text_programmatic("pass-doc-b-keep")
+                sm.rows[0].confirm_field.set_text_programmatic("pass-doc-b-keep")
+                sm.rows[0].refresh_live_flags(s_prot_a.lang)
+                s_prot_a.standalone_pass_modal = .Some(move sm)
+            }
+            bglyph.gui.gui_update(mut s_prot_a, .SubmitStandalonePassphraseModal, mut cmds)
+            assert !s_prot_a.status_is_error
+            let v2_both_bytes = std.sys.Fs.read(v2_both_p.clone())?
+
+            // Snapshot `doc-b`'s exact KDF salt, AEAD nonce, and raw ciphertext slice before mutating `doc-a`!
+            let bgat_before_rep = extract_raw_bgat_table_from_font(v2_both_bytes) ?? []
+            let (ents_before, ds_before) = match bglyph.attachments.parse_bgat_index_untrusted(bgat_before_rep, limits, .En) {
+                .Ok(pair) => pair,
+                .Err(_) => { assert false; return },
+            }
+            assert ents_before.len() == 2 && ents_before[0].id == "doc-a" && ents_before[1].id == "doc-b"
+            let doc_a_kdf_before = ents_before[0].kdf
+            let doc_b_kdf_before = ents_before[1].kdf
+            let doc_b_aead_before = ents_before[1].aead
+            let doc_b_cipher_before = bgat_before_rep[(ds_before + ents_before[1].offset)..(ds_before + ents_before[1].offset + ents_before[1].length)].to_vec()
+
+            // Step 4: Replace protected `doc-a` WITHOUT touching or supplying passphrase for `doc-b`!
+            // - Fails if current passphrase for `doc-a` is wrong or missing
+            let bad_rep = bglyph.attachments.mutate_font_attachments_v2_bytes(
+                v2_both_bytes,
+                "v2_both",
+                .Replace {
+                    id: "doc-a",
+                    name_override: .None,
+                    data: b"SHOULD_FAIL".to_vec(),
+                    current_passphrase: .Some(mk_secret("wrong-pass")),
+                },
+                limits,
+                .En,
+            )
+            assert bad_rep.is_err()
+
+            // - Succeeds via GUI `ReplaceStandaloneEntryFromPath` with `pass-doc-a-v1` (re-encrypts `doc-a` with fresh salt/nonce, keeps `doc-b` ciphertext byte-identical!)
+            let v2_rep_p = tmp.join("v2_replaced.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SelectStandaloneEntry { index: 0 }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .ReplaceStandaloneEntryFromPath { path: fa_v2.clone() }, mut cmds)
+            assert s_prot_a.standalone_pass_modal.is_some()
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneModalOutFontInput { text: v2_rep_p.clone() }, mut cmds)
+            let m3 = move s_prot_a.standalone_pass_modal
+            s_prot_a.standalone_pass_modal = .None
+            if move m3 is .Some(sm) {
+                assert sm.rows.len() == 1 && sm.rows[0].id == "doc-a"
+                sm.rows[0].current_field.set_text_programmatic("pass-doc-a-v1")
+                sm.rows[0].refresh_live_flags(s_prot_a.lang)
+                s_prot_a.standalone_pass_modal = .Some(move sm)
+            }
+            bglyph.gui.gui_update(mut s_prot_a, .SubmitStandalonePassphraseModal, mut cmds)
+            assert !s_prot_a.status_is_error
+
+            let v2_rep_bytes = std.sys.Fs.read(v2_rep_p.clone())?
+            let bgat_after_rep = extract_raw_bgat_table_from_font(v2_rep_bytes) ?? []
+            let (ents_after, ds_after) = match bglyph.attachments.parse_bgat_index_untrusted(bgat_after_rep, limits, .En) {
+                .Ok(pair) => pair,
+                .Err(_) => { assert false; return },
+            }
+            // Entry order preserved (`doc-a` at 0, `doc-b` at 1); `doc-a` got fresh salt/nonce; `doc-b` kept exact salt/nonce/ciphertext!
+            assert ents_after[0].id == "doc-a" && ents_after[1].id == "doc-b"
+            assert ents_after[0].kdf != doc_a_kdf_before
+            assert ents_after[1].kdf == doc_b_kdf_before
+            assert ents_after[1].aead == doc_b_aead_before
+            assert bgat_after_rep[(ds_after + ents_after[1].offset)..(ds_after + ents_after[1].offset + ents_after[1].length)].to_vec() == doc_b_cipher_before
+
+            // Step 5: `change-passphrase` on `doc-a` (`pass-doc-a-v1` -> `pass-doc-a-ROTATED`), still zero passphrase needed for `doc-b`!
+            let v2_rot_p = tmp.join("v2_rotated.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SelectStandaloneEntry { index: 0 }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .OpenStandaloneChangePassModal, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneModalOutFontInput { text: v2_rot_p.clone() }, mut cmds)
+            let m4 = move s_prot_a.standalone_pass_modal
+            s_prot_a.standalone_pass_modal = .None
+            if move m4 is .Some(sm) {
+                sm.rows[0].current_field.set_text_programmatic("pass-doc-a-v1")
+                sm.rows[0].new_field.set_text_programmatic("pass-doc-a-ROTATED")
+                sm.rows[0].confirm_field.set_text_programmatic("pass-doc-a-ROTATED")
+                sm.rows[0].refresh_live_flags(s_prot_a.lang)
+                s_prot_a.standalone_pass_modal = .Some(move sm)
+            }
+            bglyph.gui.gui_update(mut s_prot_a, .SubmitStandalonePassphraseModal, mut cmds)
+            assert !s_prot_a.status_is_error
+            let v2_rot_bytes = std.sys.Fs.read(v2_rot_p.clone())?
+
+            // Old passphrase MUST fail on `v2_rotated`, new passphrase MUST succeed, and `v2_replaced` MUST still accept old passphrase!
+            let pm_old = mk_pm_cur1("doc-a", "pass-doc-a-v1")
+            let ver_old_on_rot = bglyph.attachments.verify_font_attachments_filtered_bytes(v2_rot_bytes, "rot", ["doc-a"], pm_old, true, limits, .En)
+            assert !ver_old_on_rot.ok && has_diag_code(ver_old_on_rot.diagnostics, "ATTACHMENT_AUTH_FAILED")
+            let ver_old_on_prev = bglyph.attachments.verify_font_attachments_filtered_bytes(v2_rep_bytes, "prev", ["doc-a"], pm_old, true, limits, .En)
+            pm_old.wipe()
+            assert ver_old_on_prev.ok
+
+            let pm_new_rot = mk_pm_cur2("doc-a", "pass-doc-a-ROTATED", "doc-b", "pass-doc-b-keep")
+            let ext_rot_dir = tmp.join("ext_rotated_$fmt_ext")?
+            let rep_rot_ext = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+                v2_rot_bytes,
+                "rot",
+                ext_rot_dir.clone(),
+                true,
+                [],
+                pm_new_rot,
+                limits,
+                .En,
+                { => false },
+            )
+            pm_new_rot.wipe()
+            assert rep_rot_ext.ok
+            assert std.sys.Fs.read(std.path.join(ext_rot_dir.clone(), "alpha.bin"))? == b"ALPHA_REPLACED_22222".to_vec()
+            assert std.sys.Fs.read(std.path.join(ext_rot_dir, "beta.bin"))? == b"BETA_SIBLING_SECRET_333".to_vec()
+
+            // Step 6: GUI `SaveModifiedAs` adding an unprotected item `gamma.txt` to `v2_rotated` requires ZERO passphrases for `doc-a` or `doc-b`!
+            let v2_plus_gamma_p = tmp.join("v2_plus_gamma.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneAddPathInput { text: fc.clone() }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .AddStandaloneEntryFromPath, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneSaveOutInput { text: v2_plus_gamma_p.clone() }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .SaveStandaloneFontToPath, mut cmds)
+            assert s_prot_a.standalone_pass_modal.is_none()
+            assert !s_prot_a.status_is_error
+            assert std.sys.Fs.exists(v2_plus_gamma_p)?
+
+            // Remove `gamma` back out via CLI `remove` (still ZERO passphrases needed!)
+            let v2_no_gamma_p = tmp.join("v2_no_gamma.$fmt_ext")?
+            assert bglyph.cli.run_cli(["attachments", "remove", tmp.join("v2_plus_gamma.$fmt_ext")?, "--id", "gamma", "--out", v2_no_gamma_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+            // Step 7: `unprotect` `doc-a` (1 protected remains -> still BGAT v2), then `unprotect` `doc-b` (last protected removed -> returns to BGAT v1!)
+            bglyph.gui.open_standalone_font_in_state(mut s_prot_a, v2_no_gamma_p)
+            let v2_unp1_p = tmp.join("v2_unp1.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SelectStandaloneEntry { index: 0 }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .OpenStandaloneUnprotectModal, mut cmds)
+            // Render unprotect modal to exercise plaintext-output warning callout
+            let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+            let fake_shell = ui.FakeShell {}
+            let _ = scene.step_with(s_prot_a, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneModalOutFontInput { text: v2_unp1_p.clone() }, mut cmds)
+            let m5 = move s_prot_a.standalone_pass_modal
+            s_prot_a.standalone_pass_modal = .None
+            if move m5 is .Some(sm) {
+                sm.rows[0].current_field.set_text_programmatic("pass-doc-a-ROTATED")
+                sm.rows[0].refresh_live_flags(s_prot_a.lang)
+                s_prot_a.standalone_pass_modal = .Some(move sm)
+            }
+            bglyph.gui.gui_update(mut s_prot_a, .SubmitStandalonePassphraseModal, mut cmds)
+            assert !s_prot_a.status_is_error
+            assert s_prot_a.standalone_bgat_version == 2
+
+            let back_to_v1_p = tmp.join("back_to_v1.$fmt_ext")?
+            bglyph.gui.gui_update(mut s_prot_a, .SelectStandaloneEntry { index: 1 }, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .OpenStandaloneUnprotectModal, mut cmds)
+            bglyph.gui.gui_update(mut s_prot_a, .SetStandaloneModalOutFontInput { text: back_to_v1_p.clone() }, mut cmds)
+            let m6 = move s_prot_a.standalone_pass_modal
+            s_prot_a.standalone_pass_modal = .None
+            if move m6 is .Some(sm) {
+                sm.rows[0].current_field.set_text_programmatic("pass-doc-b-keep")
+                sm.rows[0].refresh_live_flags(s_prot_a.lang)
+                s_prot_a.standalone_pass_modal = .Some(move sm)
+            }
+            bglyph.gui.gui_update(mut s_prot_a, .SubmitStandalonePassphraseModal, mut cmds)
+            assert !s_prot_a.status_is_error
+            // Returned to BGAT v1 (`bgatVersion == 1`) accepted even by legacy v1-only BGAT parser!
+            assert s_prot_a.standalone_bgat_version == 1
+            let back_v1_bytes = std.sys.Fs.read(back_to_v1_p)?
+            let back_bgat = extract_raw_bgat_table_from_font(back_v1_bytes) ?? []
+            assert bglyph.attachments.parse_bgat_index_with_version_untrusted(back_bgat, limits, false, .En).is_ok()
+        }
+    }
+}
+
+test "BGAT v2 negative security & atomicity: tampered ciphertext/AAD, KDF policy caps, post-decryption filename collision, --all 1-fail zero-commit, stdin validation, and GUI stale/verified-badge non-reuse" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-bgat-v2-neg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let limits = bglyph.attachments.AttachmentLimits.defaults()
+        let base_ttf = bglyph.ttf_minimal.build_synthetic_ttf(
+            "V2NegBase",
+            "V2NegBase-Regular",
+            1000,
+            800,
+            -200,
+            [bglyph.ttf_minimal.SyntheticChar {
+                codepoint: 0x41,
+                outline: bglyph.contour.rect_outline(40, 0, 560, 700, 1000),
+            }],
+            [],
+            [],
+            [],
+            [],
+        )?
+
+        // 1. Forbidden CLI passphrase arguments & non-interactive `--json` missing passphrase fail immediately!
+        let base_p = tmp.join("base.ttf")?
+        std.sys.Fs.write_atomic(base_p.clone(), base_ttf.clone())?
+        let dummy_f = tmp.join("d.bin")?
+        std.sys.Fs.write(dummy_f.clone(), b"DATA")?
+        assert bglyph.cli.run_cli(["attachments", "add", base_p.clone(), "--id", "x", "--file", dummy_f.clone(), "--protect", "--passphrase=secret", "--out", tmp.join("no1.ttf")?, "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+        assert bglyph.cli.run_cli(["attachments", "add", base_p.clone(), "--id", "x", "--file", dummy_f, "--protect", "--out", tmp.join("no2.ttf")?, "--json"]) == bglyph.cli.EXIT_INPUT_ERROR
+
+        // 2. `--passphrases-stdin` parser rejects duplicate IDs, duplicate roles, unknown roles, non-strings, empty strings, >1024B WITHOUT quoting secrets!
+        let canary_bad = "CANARY_STDIN_SECRET_DO_NOT_QUOTE_5512"
+        for bad_stdin in [
+            "{\"a\":{\"new\":\"$canary_bad\"},\"a\":{\"new\":\"$canary_bad\"}}",
+            "{\"a\":{\"new\":\"$canary_bad\",\"new\":\"$canary_bad\"}}",
+            "{\"a\":{\"password\":\"$canary_bad\"}}",
+            "{\"a\":{}}",
+            "{\"a\":{\"new\":123}}",
+            "{\"a\":{\"new\":\"\"}}",
+        ] {
+            match bglyph.cli.parse_passphrases_stdin_json(std.bytes.of_str(bad_stdin), .En) {
+                .Ok(pm) => {
+                    pm.wipe()
+                    assert false
+                },
+                .Err(d) => {
+                    assert !d.message.contains(canary_bad)
+                },
+            }
+        }
+
+        // 3. Ciphertext bit-flip, Poly1305 tag bit-flip, AAD-bound index ID tampering, and KDF parameter policy limit rejection!
+        let (v2_ttf, chk0, _) = match bglyph.attachments.embed_build_items_into_ttf_bytes(
+            base_ttf,
+            [
+                .EncryptNew {
+                    id: "item-01",
+                    name: "secret_a.txt",
+                    data: b"SECRET_PAYLOAD_A".to_vec(),
+                    passphrase: mk_secret("correct-horse-battery"),
+                },
+                .Plain {
+                    id: "item-02",
+                    name: "public_b.txt",
+                    data: b"PUBLIC_PAYLOAD_B".to_vec(),
+                },
+            ],
+            limits,
+            .En,
+        ) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let c0 = chk0
+        bglyph.attachments.wipe_expected_written_checks(mut c0)
+
+        let orig_bgat = extract_raw_bgat_table_from_font(v2_ttf) ?? []
+        // Legacy v1 BGAT parser MUST explicitly reject BGAT v2 (`UNSUPPORTED_BGAT_VERSION`)!
+        match bglyph.attachments.parse_bgat_index_with_version_untrusted(orig_bgat, limits, false, .En) {
+            .Ok(_) => assert false,
+            .Err(d) => assert d.code == "UNSUPPORTED_BGAT_VERSION",
+        }
+
+        // 3a. Flip 1 bit in `item-01` ciphertext -> `AUTHENTICATION_FAILED`!
+        let (_, ds) = match bglyph.attachments.parse_bgat_index_untrusted(orig_bgat, limits, .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let flipped_bgat = orig_bgat.clone()
+        flipped_bgat[ds + 10] = flipped_bgat[ds + 10] ^ 0x01
+        let base_cont = match bglyph.attachments.parse_font_container_untrusted(base_ttf, "base.ttf", limits, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let t_flip = base_cont.tables.clone()
+        t_flip.push(bglyph.ttf_minimal.RawTable { tag: b"BGAT", data: move flipped_bgat })
+        let flipped_ttf = bglyph.ttf_minimal.assemble_sfnt(move t_flip)
+
+        let pm_chb = mk_pm_cur1("item-01", "correct-horse-battery")
+        let v_flip = bglyph.attachments.verify_font_attachments_filtered_bytes(flipped_ttf, "flipped.ttf", ["item-01"], pm_chb, true, limits, .En)
+        assert !v_flip.ok && has_diag_code(v_flip.diagnostics, "ATTACHMENT_AUTH_FAILED")
+
+        // 3b. Tamper public `id` in BGAT v2 index JSON (`"item-01"` -> `"item-00"`, keeping sorted order `< "item-02"` and same byte length) -> AAD mismatch -> `ATTACHMENT_AUTH_FAILED`!
+        let index_len = ((orig_bgat[8].to_u64() << 24) | (orig_bgat[9].to_u64() << 16) | (orig_bgat[10].to_u64() << 8) | orig_bgat[11].to_u64())
+        let idx_str = std.text.from_utf8_lossy(orig_bgat[12..(12 + index_len)])
+        let tampered_idx_str = idx_str.replace("\"item-01\"", "\"item-00\"")
+        let aad_tampered_bgat = std.bytes.Bytes.new()
+        aad_tampered_bgat.push_bytes(orig_bgat[0..12])
+        aad_tampered_bgat.push_str(tampered_idx_str)
+        aad_tampered_bgat.push_bytes(orig_bgat[(12 + index_len)..orig_bgat.len()])
+        let t_aad = base_cont.tables.clone()
+        t_aad.push(bglyph.ttf_minimal.RawTable { tag: b"BGAT", data: std.bytes.Bytes.into_vec(move aad_tampered_bgat) })
+        let aad_ttf = bglyph.ttf_minimal.assemble_sfnt(move t_aad)
+        let pm_00 = mk_pm_cur1("item-00", "correct-horse-battery")
+        let v_aad = bglyph.attachments.verify_font_attachments_filtered_bytes(aad_ttf, "aad.ttf", ["item-00"], pm_00, true, limits, .En)
+        pm_00.wipe()
+        pm_chb.wipe()
+        assert !v_aad.ok && has_diag_code(v_aad.diagnostics, "ATTACHMENT_AUTH_FAILED")
+
+        // 3c. Untrusted KDF `ops: 99` or `memKib: 1048576` (1 GiB > 256 MiB policy cap) -> rejected BEFORE Argon2 allocation (`KDF_LIMIT_EXCEEDED`)!
+        let excessive_kdf_str = idx_str.replace("\"ops\":2", "\"ops\":99")
+        let exc_b = std.bytes.Bytes.new()
+        exc_b.push_bytes(b"BGAT")
+        exc_b.push_u16_be(2)
+        exc_b.push_u16_be(0)
+        exc_b.push_u32_be(excessive_kdf_str.len().to_u32())
+        exc_b.push_str(excessive_kdf_str)
+        exc_b.push_bytes(orig_bgat[(12 + index_len)..orig_bgat.len()])
+        match bglyph.attachments.parse_bgat_index_untrusted(std.bytes.Bytes.into_vec(move exc_b), limits, .En) {
+            .Ok(_) => assert false,
+            .Err(d) => assert d.code == "KDF_LIMIT_EXCEEDED",
+        }
+
+        // 4. Post-decryption filename collision between two protected items (`Report.PDF` vs `report.pdf`) AND `--all` 1-fail atomicity -> ZERO files committed!
+        // Build step 1 (`pub-ok` + locked `sec-1` `"Report.PDF"`), then add `sec-2` (`"report.pdf"`) via standalone `Add` while `sec-1`'s name is hidden in ciphertext!
+        let (coll_step1_ttf, chk_c1, _) = match bglyph.attachments.embed_build_items_into_ttf_bytes(
+            base_ttf,
+            [
+                .Plain {
+                    id: "pub-ok",
+                    name: "readme.txt",
+                    data: b"README_PUBLIC".to_vec(),
+                },
+                .EncryptNew {
+                    id: "sec-1",
+                    name: "Report.PDF",
+                    data: b"PDF_ONE".to_vec(),
+                    passphrase: mk_secret("pass-sec-1"),
+                },
+            ],
+            limits,
+            .En,
+        ) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let cc1 = chk_c1
+        bglyph.attachments.wipe_expected_written_checks(mut cc1)
+
+        let (_, coll_ttf, chk_c2, _) = match bglyph.attachments.mutate_font_attachments_v2_bytes(
+            coll_step1_ttf,
+            "coll_step1.ttf",
+            .Add {
+                id: "sec-2",
+                name: "report.pdf",
+                data: b"PDF_TWO".to_vec(),
+                protect_passphrase: .Some(mk_secret("pass-sec-2")),
+            },
+            limits,
+            .En,
+        ) {
+            .Ok(q) => q,
+            .Err(_) => { assert false; return },
+        }
+        let cc2 = chk_c2
+        bglyph.attachments.wipe_expected_written_checks(mut cc2)
+
+        // 4a. `--all` where `sec-2` has WRONG passphrase while `pub-ok` and `sec-1` succeed -> ZERO files written!
+        let all_auth_fail_dir = tmp.join("all_1_fail")?
+        let pm_1ok_2bad = mk_pm_cur2("sec-1", "pass-sec-1", "sec-2", "WRONG-PASS")
+        let rep_1fail = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+            coll_ttf,
+            "coll.ttf",
+            all_auth_fail_dir.clone(),
+            true,
+            [],
+            pm_1ok_2bad,
+            limits,
+            .En,
+            { => false },
+        )
+        pm_1ok_2bad.wipe()
+        assert !rep_1fail.ok && rep_1fail.extracted.is_empty()
+        assert has_diag_code(rep_1fail.diagnostics, "ATTACHMENT_AUTH_FAILED")
+        assert !std.sys.Fs.exists(all_auth_fail_dir)?
+
+        // 4b. `--all` where BOTH passphrases are valid, revealing post-decryption filename collision `Report.PDF` vs `report.pdf` -> ZERO files written!
+        let post_dec_coll_dir = tmp.join("post_dec_collision")?
+        let pm_both_valid = mk_pm_cur2("sec-1", "pass-sec-1", "sec-2", "pass-sec-2")
+        let rep_pcoll = bglyph.attachments.extract_font_attachments_v2_with_cancel_fn(
+            coll_ttf,
+            "coll.ttf",
+            post_dec_coll_dir.clone(),
+            true,
+            [],
+            pm_both_valid,
+            limits,
+            .En,
+            { => false },
+        )
+        pm_both_valid.wipe()
+        assert !rep_pcoll.ok && rep_pcoll.extracted.is_empty()
+        assert has_diag_code(rep_pcoll.diagnostics, "DUPLICATE_ATTACHMENT_NAME")
+        assert !std.sys.Fs.exists(post_dec_coll_dir)?
+
+        // 5. GUI Verified-badge non-reuse & stale plan/result invalidation when selection or out_dir changes!
+        let v2_font_p = tmp.join("gui_stale_test.ttf")?
+        std.sys.Fs.write_atomic(v2_font_p.clone(), v2_ttf)?
+        let sg = bglyph.gui.init_gui_state(.Some(v2_font_p), .Some(.En))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+
+        // Verify `item-01` -> badge becomes Verified (`verified == true`), YET `locked` stays `true`, `name`/`sha256` stay `""`,
+        // and subsequent Extract STILL requires entering passphrase anew!
+        bglyph.gui.gui_update(mut sg, .SelectStandaloneEntry { index: 0 }, mut cmds)
+        bglyph.gui.gui_update(mut sg, .VerifySelectedStandaloneEntry, mut cmds)
+        assert sg.standalone_pass_modal.is_some()
+        let vm = move sg.standalone_pass_modal
+        sg.standalone_pass_modal = .None
+        if move vm is .Some(sm) {
+            sm.rows[0].current_field.set_text_programmatic("correct-horse-battery")
+            sm.rows[0].refresh_live_flags(sg.lang)
+            sg.standalone_pass_modal = .Some(move sm)
+        }
+        bglyph.gui.gui_update(mut sg, .SubmitStandalonePassphraseModal, mut cmds)
+        assert sg.standalone_entries[0].verified
+        assert sg.standalone_entries[0].locked
+        assert sg.standalone_entries[0].name.is_empty()
+        assert sg.standalone_entries[0].sha256.is_empty()
+
+        let ext_g_dir = tmp.join("gui_after_verify")?
+        bglyph.gui.gui_update(mut sg, .SetStandaloneExtractDirInput { text: ext_g_dir.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut sg, .PlanStandaloneExtract { select_all: true }, mut cmds)
+        assert sg.standalone_extract_plan.is_some()
+
+        // Changing `out_dir` between `PlanStandaloneExtract` and `ConfirmStandaloneExtract` invalidates the plan & bumps `standalone_generation`!
+        let old_gen = sg.standalone_generation
+        bglyph.gui.gui_update(mut sg, .SetStandaloneExtractDirInput { text: tmp.join("changed_dir")? }, mut cmds)
+        assert sg.standalone_generation > old_gen
+        assert sg.standalone_extract_plan.is_none()
+
+        // Re-plan on `ext_g_dir` -> `ConfirmStandaloneExtract` MUST still open passphrase modal for `item-01` despite `verified == true`!
+        bglyph.gui.gui_update(mut sg, .SetStandaloneExtractDirInput { text: ext_g_dir.clone() }, mut cmds)
+        bglyph.gui.gui_update(mut sg, .PlanStandaloneExtract { select_all: true }, mut cmds)
+        bglyph.gui.gui_update(mut sg, .ConfirmStandaloneExtract, mut cmds)
+        assert sg.standalone_pass_modal.is_some()
+        assert !std.sys.Fs.exists(ext_g_dir)?
+        bglyph.gui.wipe_all_gui_secrets(mut sg)
+    }
+}
+
+test "Japanese NFC/width/case/space passphrase rules, 1024-byte limit, and 0-byte & binary & overhead size limits" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let limits = bglyph.attachments.AttachmentLimits.defaults()
+
+        // 1. Japanese NFC vs NFD Dakuten/Handakuten equivalence, and strict distinction of width, case, and leading/trailing spaces!
+        // NFD: "か" + U+3099 + "き" + U+3099 + "く" + U+3099 + " ぱ" (U+306F + U+309A)
+        let pass_nfd = "\u{304B}\u{3099}\u{304D}\u{3099}\u{304F}\u{3099} \u{306F}\u{309A}スフレーズ"
+        let pass_nfc = "がぎぐ ぱスフレーズ"
+        let sb_nfd = match bglyph.crypto_ffi.normalize_passphrase_utf8(std.bytes.of_str(pass_nfd), "id1", "p", .Ja) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let sb_nfc = match bglyph.crypto_ffi.normalize_passphrase_utf8(std.bytes.of_str(pass_nfc), "id1", "p", .Ja) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert sb_nfd.ct_equals(sb_nfc)
+
+        // Encrypt empty 0-byte file with NFD passphrase -> decrypt with NFC passphrase SUCCEEDS!
+        let enc_zero = match bglyph.crypto_ffi.encrypt_attachment_v2("zero-id", "空ファイル.txt", [], sb_nfd, limits.kdf_policy(), .Ja) {
+            .Ok(e) => e,
+            .Err(_) => { assert false; return },
+        }
+        sb_nfd.wipe()
+        let dec_zero = match bglyph.crypto_ffi.decrypt_attachment_v2(
+            "zero-id",
+            enc_zero.0,
+            enc_zero.1,
+            enc_zero.2,
+            sb_nfc,
+            limits.max_single_bytes,
+            limits.kdf_policy(),
+            .Ja,
+        ) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        sb_nfc.wipe()
+        assert dec_zero.name == "空ファイル.txt" && dec_zero.data.is_empty()
+
+        // Fullwidth vs halfwidth, case, and leading/trailing spaces MUST NOT fold!
+        let bin_256: Vec<u8> = Vec.with_capacity(256)
+        for bi in 0..256u64 { bin_256.push(bi.to_u8()) }
+        let s_base_distinct = mk_secret("ＡＢＣ１２３ ArchiveSecret 合言葉")
+        let enc_distinct = match bglyph.crypto_ffi.encrypt_attachment_v2("bin-id", "raw.bin", bin_256, s_base_distinct, limits.kdf_policy(), .Ja) {
+            .Ok(e) => e,
+            .Err(_) => { assert false; return },
+        }
+        for wrong_variant in [
+            "ABC123 ArchiveSecret 合言葉",
+            "ＡＢＣ１２３ archivesecret 合言葉",
+            " ＡＢＣ１２３ ArchiveSecret 合言葉",
+            "ＡＢＣ１２３ ArchiveSecret 合言葉 ",
+        ] {
+            let sw = mk_secret(wrong_variant.clone())
+            assert !s_base_distinct.ct_equals(sw)
+            assert bglyph.crypto_ffi.decrypt_attachment_v2("bin-id", enc_distinct.0, enc_distinct.1, enc_distinct.2, sw, limits.max_single_bytes, limits.kdf_policy(), .Ja).is_err()
+            sw.wipe()
+        }
+        s_base_distinct.wipe()
+
+        // Empty passphrase rejected (`EMPTY_PASSPHRASE`); 1024-byte UTF-8 accepted; 1025-byte UTF-8 rejected without truncation (`PASSPHRASE_TOO_LONG`)!
+        match bglyph.crypto_ffi.normalize_passphrase_utf8(b"", "id", "p", .Ja) {
+            .Ok(_) => assert false,
+            .Err(d) => assert d.code == "EMPTY_PASSPHRASE",
+        }
+        let pass_1024_bytes: Vec<u8> = Vec.filled(1024, 0x61u8)
+        let pass_1025_bytes: Vec<u8> = Vec.filled(1025, 0x61u8)
+        match bglyph.crypto_ffi.normalize_passphrase_utf8(pass_1024_bytes, "id", "p", .En) {
+            .Ok(sb) => {
+                assert sb.len() == 1024
+                sb.wipe()
+            },
+            .Err(_) => assert false,
+        }
+        match bglyph.crypto_ffi.normalize_passphrase_utf8(pass_1025_bytes, "id", "p", .En) {
+            .Ok(_) => assert false,
+            .Err(d) => assert d.code == "PASSPHRASE_TOO_LONG",
+        }
+
+        // Plaintext vs ciphertext size limit boundaries (`max_single_bytes = 16`, `max_total_bytes = 16`, plus `MAX_CIPHERTEXT_OVERHEAD_BYTES = 317`!)
+        let lim_16 = bglyph.attachments.AttachmentLimits {
+            max_single_bytes: 16,
+            max_total_bytes: 16,
+            ..bglyph.attachments.AttachmentLimits.defaults()
+        }
+        let lim_32 = bglyph.attachments.AttachmentLimits {
+            max_single_bytes: 32,
+            max_total_bytes: 32,
+            ..bglyph.attachments.AttachmentLimits.defaults()
+        }
+        let p16: Vec<u8> = Vec.filled(16, 0x55u8)
+        let p17: Vec<u8> = Vec.filled(17, 0x55u8)
+        let p9: Vec<u8> = Vec.filled(9, 0x55u8)
+        let bgat_16_ok: Vec<u8> = match bglyph.attachments.encode_bgat_auto(
+            [.EncryptNew { id: "b16", name: "a.bin", data: p16, passphrase: mk_secret("boundary-pass") }],
+            lim_16,
+            .En,
+        ) {
+            .Ok(pair_ok) => {
+                let chks = pair_ok.1
+                bglyph.attachments.wipe_expected_written_checks(mut chks)
+                pair_ok.0 ?? []
+            },
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.attachments.parse_bgat_index_untrusted(bgat_16_ok, lim_16, .En).is_ok()
+
+        // 17-byte single plaintext exceeds `max_single_bytes = 16`!
+        assert bglyph.attachments.encode_bgat_auto(
+            [.EncryptNew { id: "b17", name: "a.bin", data: p17.clone(), passphrase: mk_secret("boundary-pass") }],
+            lim_16,
+            .En,
+        ).is_err()
+        // Two 9-byte plaintexts (18 plaintext bytes) exceed `max_total_bytes = 16`!
+        assert bglyph.attachments.encode_bgat_auto(
+            [
+                .EncryptNew { id: "p9a", name: "a.bin", data: p9.clone(), passphrase: mk_secret("boundary-pass") },
+                .EncryptNew { id: "p9b", name: "b.bin", data: p9, passphrase: mk_secret("boundary-pass") },
+            ],
+            lim_16,
+            .En,
+        ).is_err()
+        // Encrypting 17-byte plaintext with 1-byte name "x" under `lim_32` produces 80-byte ciphertext (<= 16 + 317 = 333),
+        // which passes structural index check under `lim_16` yet is REJECTED post-decryption because `actual_plain_len (17) > max_single_bytes (16)`!
+        let enc_17 = match bglyph.crypto_ffi.encrypt_attachment_v2("b17", "x", p17, mk_secret("boundary-pass"), lim_32.kdf_policy(), .En) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let s_bp = mk_secret("boundary-pass")
+        match bglyph.crypto_ffi.decrypt_attachment_v2("b17", enc_17.0, enc_17.1, enc_17.2, s_bp, lim_16.max_single_bytes, lim_16.kdf_policy(), .En) {
+            .Ok(_) => assert false,
+            .Err(d) => assert d.code == "ATTACHMENT_LIMIT_EXCEEDED",
+        }
+        // And an untrusted ciphertext of 334 bytes (> 16 + 317 = 333) is rejected BEFORE Argon2id key derivation!
+        let ct_334: Vec<u8> = Vec.filled(334, 0xAAu8)
+        match bglyph.crypto_ffi.decrypt_attachment_v2("b17", enc_17.0, enc_17.1, ct_334, s_bp, lim_16.max_single_bytes, lim_16.kdf_policy(), .En) {
+            .Ok(_) => assert false,
+            .Err(d) => assert d.code == "ATTACHMENT_LIMIT_EXCEEDED",
+        }
+        s_bp.wipe()
+    }
+}
+
+test "BGAT v2 canary zero-leakage audit, randomness vs v1 determinism (including QR/shaping match), schema v2 collab warnings, and legacy v1 rejection" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-bgat-v2-audit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let limits = bglyph.attachments.AttachmentLimits.defaults()
+        let canary_pass_1 = "CANARY_SECRET_PASSPHRASE_ALPHA_9941_秘密の合言葉"
+        let canary_pass_2 = "CANARY_SECRET_PASSPHRASE_BETA_8832"
+        let canary_hidden_name = "CANARY_HIDDEN_FILENAME_極秘録音.wav"
+        let canary_plain_body = str_to_vec("CANARY_PLAINTEXT_ATTACHMENT_BODY_7711_DO_NOT_LEAK")
+        let canary_plain_sha = bglyph.attachments.sha256_hex(canary_plain_body)
+
+        // Lightweight synthetic base TTF (`A`, `B`, `Q`, `R`) + QR rule `"QR" -> "https://example.com/v2-qr"`
+        // so repeated TTF+WOFF2 exports & QR decodes run in milliseconds across all 3 OSes!
+        let pdir = tmp.join("audit_proj")?
+        let assets_dir = std.path.join(pdir.clone(), "assets")
+        let att_sub = std.path.join(pdir.clone(), "assets/attachments")
+        std.sys.Fs.make_dir_all(att_sub.clone())?
+        let base_ttf = bglyph.ttf_minimal.build_synthetic_ttf(
+            "AuditSeven",
+            "AuditSeven-Regular",
+            1000,
+            800,
+            -200,
+            [
+                bglyph.ttf_minimal.SyntheticChar { codepoint: 0x41, outline: bglyph.contour.rect_outline(40, 0, 560, 700, 1000) },
+                bglyph.ttf_minimal.SyntheticChar { codepoint: 0x42, outline: bglyph.contour.rect_outline(60, 0, 540, 700, 1000) },
+                bglyph.ttf_minimal.SyntheticChar { codepoint: 0x51, outline: bglyph.contour.rect_outline(50, 0, 550, 700, 1000) },
+                bglyph.ttf_minimal.SyntheticChar { codepoint: 0x52, outline: bglyph.contour.rect_outline(55, 0, 545, 700, 1000) },
+            ],
+            [],
+            [],
+            [],
+            [],
+        )?
+        std.sys.Fs.write_atomic(std.path.join(assets_dir, "base.ttf"), base_ttf)?
+        std.sys.Fs.write(std.path.join(att_sub.clone(), "rec1.bin"), canary_plain_body.clone())?
+        std.sys.Fs.write(std.path.join(att_sub, "rec2.bin"), b"SECOND_SECRET_BODY_4422")?
+
+        let ppath = std.path.join(pdir.clone(), "project.json")
+        let init_v1_json = "{\"schemaVersion\":1,\"font\":{\"family\":\"Archive Seven\",\"base\":\"assets/base.ttf\"},\"rules\":[{\"id\":\"qr-rule\",\"enabled\":true,\"input\":\"QR\",\"output\":{\"type\":\"qr\",\"value\":\"https://example.com/v2-qr\",\"ecc\":\"M\"}}]}"
+        std.sys.Fs.write_atomic(ppath.clone(), std.bytes.of_str(init_v1_json))?
+
+        // Legacy v1 project revision & deterministic byte-identity check before adding protection
+        let p_v1 = match bglyph.model.parse_project_json(std.sys.Fs.read_text(ppath.clone())?, ppath.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let rev0 = bglyph.model.compute_project_revision(pdir.clone(), p_v1)
+
+        // Forbidden secret fields in project / changes / proposal JSON MUST be rejected WITHOUT quoting the canary value!
+        for secret_key in ["passphrase", "passphrases", "password", "secret", "key", "decryptionKey", "encryptionKey"] {
+            let bad_proj_json = "{\"schemaVersion\":2,\"$secret_key\":\"$canary_pass_1\",\"font\":{\"family\":\"X\",\"base\":\"assets/base.ttf\"},\"rules\":[]}"
+            match bglyph.model.parse_project_json(bad_proj_json, "bad.json", .En) {
+                .Ok(_) => assert false,
+                .Err(d) => {
+                    assert d.code == "FORBIDDEN_SECRET_FIELD"
+                    assert !d.message.contains(canary_pass_1)
+                },
+            }
+            let bad_chg_json = "{\"schemaVersion\":2,\"baseRevision\":\"$rev0\",\"operations\":[{\"op\":\"add_attachment\",\"attachment\":{\"id\":\"item-01\",\"path\":\"assets/attachments/rec1.bin\",\"name\":\"x.bin\",\"protection\":\"passphrase\",\"$secret_key\":\"$canary_pass_1\"}}]}"
+            match bglyph.collab.parse_change_request(bad_chg_json, "bad_chg.json", .En) {
+                .Ok(_) => assert false,
+                .Err(d) => {
+                    assert d.code == "FORBIDDEN_SECRET_FIELD"
+                    assert !d.message.contains(canary_pass_1)
+                },
+            }
+        }
+
+        // `schemaVersion: 1` with `"protection": "passphrase"` MUST fail closed (`SCHEMA_V1_PROTECTION_FORBIDDEN`),
+        // and `schemaVersion: 2` missing `"protection"` MUST fail closed (`MISSING_FIELD` / `INVALID_PROTECTION_MODE`)!
+        let bad_v1_prot = "{\"schemaVersion\":1,\"font\":{\"family\":\"X\",\"base\":\"assets/base.ttf\"},\"rules\":[],\"attachments\":[{\"id\":\"item-01\",\"path\":\"assets/attachments/rec1.bin\",\"name\":\"x.bin\",\"protection\":\"passphrase\"}]}"
+        assert bglyph.model.parse_project_json(bad_v1_prot, "v1_prot.json", .En).is_err()
+        let bad_v2_missing_prot = "{\"schemaVersion\":2,\"font\":{\"family\":\"X\",\"base\":\"assets/base.ttf\"},\"rules\":[],\"attachments\":[{\"id\":\"item-01\",\"path\":\"assets/attachments/rec1.bin\",\"name\":\"x.bin\"}]}"
+        assert bglyph.model.parse_project_json(bad_v2_missing_prot, "v2_noprot.json", .En).is_err()
+
+        // Propose & apply `add_attachment` with `"protection": "passphrase"` -> upgrades proposal & project to `schemaVersion: 2`!
+        let add_prot_req = "{\"schemaVersion\":2,\"baseRevision\":\"$rev0\",\"operations\":[{\"op\":\"add_attachment\",\"attachment\":{\"id\":\"item-01\",\"path\":\"assets/attachments/rec1.bin\",\"name\":\"$canary_hidden_name\",\"protection\":\"passphrase\"}},{\"op\":\"add_attachment\",\"attachment\":{\"id\":\"item-02\",\"path\":\"assets/attachments/rec2.bin\",\"name\":\"second.bin\",\"protection\":\"passphrase\"}}]}"
+        let req1_p = tmp.join("req1.json")?
+        let prop1_p = tmp.join("prop1.proposal.json")?
+        std.sys.Fs.write_atomic(req1_p.clone(), std.bytes.of_str(add_prot_req))?
+        assert bglyph.cli.run_cli(["propose", ppath.clone(), "--changes", req1_p.clone(), "--out", prop1_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+        // Legacy v1 parsers MUST reject v2 change requests and v2 proposals!
+        assert bglyph.collab.parse_change_request_with_max_schema(std.sys.Fs.read_text(req1_p)?, "req1.json", 1, .En).is_err()
+        assert bglyph.collab.parse_proposal_with_max_schema(std.sys.Fs.read_text(prop1_p.clone())?, "prop1.json", 1, .En).is_err()
+
+        assert bglyph.cli.run_cli(["diff", ppath.clone(), "--proposal", prop1_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["apply", ppath.clone(), "--proposal", prop1_p.clone(), "--dry-run", "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["apply", ppath.clone(), "--proposal", prop1_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+
+        // Legacy v1 project parser MUST reject the upgraded `schemaVersion: 2` `project.json` (can never silently export plaintext)!
+        let proj_v2_txt = std.sys.Fs.read_text(ppath.clone())?
+        assert bglyph.model.parse_project_json_with_max_schema(proj_v2_txt.clone(), ppath.clone(), 1, .En).is_err()
+        let proj_v2 = match bglyph.model.parse_project_json(proj_v2_txt, ppath.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert proj_v2.schema_version == 2
+        let rev_v2 = bglyph.model.compute_project_revision(pdir.clone(), proj_v2)
+
+        // Two independent encrypted exports with the exact same project & passphrases MUST produce DISTINCT random salt/nonce/ciphertext,
+        // while BOTH verify identically for attachment decryption, OpenType shaping, and `quirc` QR decoding!
+        let dist_run1 = tmp.join("dist_run1")?
+        let dist_run2 = tmp.join("dist_run2")?
+        let pm_exp1 = mk_pm_new2("item-01", canary_pass_1.clone(), "item-02", canary_pass_2.clone())
+        let exp1 = bglyph.compiler.export_project_distribution_with_passphrases(pdir.clone(), proj_v2, pm_exp1, dist_run1.clone(), true, true, limits, .En)
+        pm_exp1.wipe()
+        assert exp1.is_ok()
+
+        let pm_exp2 = mk_pm_new2("item-01", canary_pass_1.clone(), "item-02", canary_pass_2.clone())
+        let exp2 = bglyph.compiler.export_project_distribution_with_passphrases(pdir.clone(), proj_v2, pm_exp2, dist_run2.clone(), true, true, limits, .En)
+        pm_exp2.wipe()
+        assert exp2.is_ok()
+
+        let ttf_r1 = std.sys.Fs.read(std.path.join(dist_run1.clone(), "ArchiveSeven.ttf"))?
+        let w2_r1 = std.sys.Fs.read(std.path.join(dist_run1.clone(), "ArchiveSeven.woff2"))?
+        let notice_r1 = std.sys.Fs.read(std.path.join(dist_run1.clone(), "FONT_LICENSE_NOTICE.txt"))?
+        let ttf_r2 = std.sys.Fs.read(std.path.join(dist_run2.clone(), "ArchiveSeven.ttf"))?
+
+        // Independent builds MUST NOT produce identical ciphertext, while `.ttf` and `.woff2` within run 1 share the exact BGAT table!
+        assert ttf_r1 != ttf_r2
+        assert extract_raw_bgat_table_from_font(ttf_r1) == extract_raw_bgat_table_from_font(w2_r1)
+        assert extract_raw_bgat_table_from_font(ttf_r1) != extract_raw_bgat_table_from_font(ttf_r2)
+
+        if bglyph.platform.has_in_process_renderer() || bglyph.verify_font.find_executable_on_path("hb-shape").is_some() {
+            let pm_ver1 = mk_pm_cur2("item-01", canary_pass_1.clone(), "item-02", canary_pass_2.clone())
+            let vr1 = bglyph.verify_font.verify_built_fonts_with_passphrases(pdir.clone(), proj_v2, dist_run1.clone(), pm_ver1, .En)
+            pm_ver1.wipe()
+            assert vr1.ok && vr1.attachments_verified && vr1.qr_checks.len() == 1 && vr1.qr_checks[0].px_256
+            let pm_ver2 = mk_pm_cur2("item-01", canary_pass_1.clone(), "item-02", canary_pass_2.clone())
+            let vr2 = bglyph.verify_font.verify_built_fonts_with_passphrases(pdir.clone(), proj_v2, dist_run2, pm_ver2, .En)
+            pm_ver2.wipe()
+            assert vr2.ok && vr2.attachments_verified && vr2.qr_checks.len() == 1 && vr2.qr_checks[0].px_256
+        }
+
+        // ZERO-LEAKAGE AUDIT across raw TTF, raw WOFF2, decompressed WOFF2 SFNT, FONT_LICENSE_NOTICE.txt, project.json, undo history, and proposal JSON!
+        let decomp_w2_r1 = bglyph.woff2.decode_woff2_to_ttf(w2_r1)?
+        for font_blob in [ttf_r1.clone(), w2_r1, decomp_w2_r1, notice_r1.clone()] {
+            assert !bytes_contain_subslice(font_blob, std.bytes.of_str(canary_pass_1))
+            assert !bytes_contain_subslice(font_blob, std.bytes.of_str(canary_pass_2))
+            assert !bytes_contain_subslice(font_blob, std.bytes.of_str(canary_hidden_name))
+            assert !bytes_contain_subslice(font_blob, canary_plain_body)
+            assert !bytes_contain_subslice(font_blob, std.bytes.of_str(canary_plain_sha))
+        }
+        for json_file_p in [
+            ppath.clone(),
+            prop1_p,
+            std.path.join(pdir.clone(), ".bglyph/history/undo_latest.json"),
+        ] {
+            let jbytes = std.sys.Fs.read(json_file_p)?
+            assert !bytes_contain_subslice(jbytes, std.bytes.of_str(canary_pass_1))
+            assert !bytes_contain_subslice(jbytes, std.bytes.of_str(canary_pass_2))
+        }
+
+        // Proposal `update_attachment`: omitting `protection` preserves `"passphrase"`, while setting `"none"` flags `protectionRemoved: true` & `ATTACHMENT_PROTECTION_REMOVED` warning!
+        let upd_req = "{\"schemaVersion\":2,\"baseRevision\":\"$rev_v2\",\"operations\":[{\"op\":\"update_attachment\",\"id\":\"item-01\",\"set\":{\"name\":\"renamed_still_protected.wav\"}},{\"op\":\"update_attachment\",\"id\":\"item-02\",\"set\":{\"protection\":\"none\"}}]}"
+        let req2_p = tmp.join("req2.json")?
+        let prop2_p = tmp.join("prop2.proposal.json")?
+        std.sys.Fs.write_atomic(req2_p.clone(), std.bytes.of_str(upd_req))?
+        assert bglyph.cli.run_cli(["propose", ppath.clone(), "--changes", req2_p, "--out", prop2_p.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        let parsed_prop2 = match bglyph.collab.parse_proposal(std.sys.Fs.read_text(prop2_p.clone())?, prop2_p.clone(), .En) {
+            .Ok(pr) => pr,
+            .Err(_) => { assert false; return },
+        }
+        assert parsed_prop2.schema_version == 2
+        assert !parsed_prop2.changes[0].protection_removed
+        if parsed_prop2.changes[0].att_after is .Some(a1_after) {
+            assert a1_after.protection == .Passphrase
+        } else { assert false }
+        assert parsed_prop2.changes[1].protection_removed
+        let diff_rep2 = bglyph.collab.diff_proposal(pdir.clone(), proj_v2, parsed_prop2, .En)
+        assert has_diag_code(diff_rep2.diagnostics, "ATTACHMENT_PROTECTION_REMOVED")
+
+        // GUI selective proposal apply + Undo/Redo + `verify` detecting `ATTACHMENT_PROTECTION_MISMATCH`!
+        let s_col = bglyph.gui.init_gui_state(.Some(ppath.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        bglyph.gui.load_proposal_file_into_state(mut s_col, prop2_p)
+        let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        let fake_shell = ui.FakeShell {}
+        let _ = scene.step_with(s_col, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+
+        // Apply only op 1 (`item-02` protection -> none) while unchecking op 0
+        bglyph.gui.gui_update(mut s_col, .ToggleProposalOp { op_index: 0 }, mut cmds)
+        bglyph.gui.gui_update(mut s_col, .ApplySelectedProposal, mut cmds)
+        assert s_col.project.attachments[0].protection == .Passphrase
+        assert s_col.project.attachments[1].protection == .None
+
+        // Against `dist_run1` (where `item-02` was protected), `verify_built_fonts_with_passphrases` MUST detect `ATTACHMENT_PROTECTION_MISMATCH`!
+        let v_mismatch = bglyph.verify_font.verify_built_fonts_with_passphrases(
+            pdir,
+            s_col.project,
+            dist_run1,
+            bglyph.attachments.PassphraseMap.empty(),
+            .Ja,
+        )
+        assert !v_mismatch.ok && has_diag_code(v_mismatch.diagnostics, "ATTACHMENT_PROTECTION_MISMATCH")
+
+        // GUI Undo & Redo preserve `protection` policy without secrets, and CLI `undo` restores original v1 project!
+        bglyph.gui.gui_update(mut s_col, .UndoEdit, mut cmds)
+        assert s_col.project.attachments[1].protection == .Passphrase
+        bglyph.gui.gui_update(mut s_col, .RedoEdit, mut cmds)
+        assert s_col.project.attachments[1].protection == .None
+        assert bglyph.cli.run_cli(["undo", ppath.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        let p_restored_v1 = match bglyph.model.parse_project_json_with_max_schema(std.sys.Fs.read_text(ppath)?, "restored.json", 1, .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert p_restored_v1.schema_version == 1 && p_restored_v1.attachments.is_empty()
     }
 }

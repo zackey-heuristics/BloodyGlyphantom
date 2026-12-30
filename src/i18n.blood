@@ -967,8 +967,258 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.att.delivery_summary",
-            en: "Recipient Delivery Summary (embedded directly inside exported TTF & WOFF2; anyone with the font can extract):",
-            ja: "受け手に渡る添付一覧（書き出す TTF / WOFF2 本体に格納・フォント入手者は誰でも抽出可能）:",
+            en: "Recipient Delivery Summary (embedded inside exported TTF & WOFF2; unprotected items are readable without a passphrase, protected items require their own passphrase):",
+            ja: "受け手に渡る添付一覧（書き出す TTF / WOFF2 本体に格納・保護なしはそのまま抽出可能、保護ありは個別のパスフレーズが必要）:",
+        },
+        Entry {
+            key: "diag.crypto_init_failed",
+            en: "Cryptographic subsystem (libsodium) failed to initialize.",
+            ja: "暗号基盤（libsodium）の初期化に失敗しました。",
+        },
+        Entry {
+            key: "diag.pass_required",
+            en: "Passphrase is required for protected attachment '{0}' ({1}).",
+            ja: "保護された添付ファイル '{0}' にはパスフレーズ（{1}）が必要です。",
+        },
+        Entry {
+            key: "diag.pass_required.fix",
+            en: "Run interactively in a terminal or pass UTF-8 JSON via --passphrases-stdin.",
+            ja: "対話端末で実行するか、--passphrases-stdin で UTF-8 JSON を渡してください。",
+        },
+        Entry {
+            key: "diag.pass_empty",
+            en: "Passphrase for attachment '{0}' must not be empty. To leave an attachment unprotected, explicitly set protection to 'none'.",
+            ja: "添付ファイル '{0}' のパスフレーズは空にできません。保護しない場合は明示的に保護なし（none）を選択してください。",
+        },
+        Entry {
+            key: "diag.pass_empty.fix",
+            en: "Provide a non-empty passphrase (1..1024 UTF-8 bytes after NFC normalization).",
+            ja: "1〜1024 UTF-8 バイト（NFC 正規化後）のパスフレーズを指定してください。",
+        },
+        Entry {
+            key: "diag.pass_too_long",
+            en: "Passphrase for attachment '{0}' exceeds maximum length ({1} UTF-8 bytes after NFC normalization > {2} byte limit; input is never truncated).",
+            ja: "添付ファイル '{0}' のパスフレーズが上限を超えています（NFC 正規化後 {1} バイト > 上限 {2} バイト・切り捨ては行いません）。",
+        },
+        Entry {
+            key: "diag.pass_invalid_utf8",
+            en: "Passphrase for attachment '{0}' is not valid UTF-8 or contains NUL bytes.",
+            ja: "添付ファイル '{0}' のパスフレーズが有効な UTF-8 でないか、NUL バイトを含んでいます。",
+        },
+        Entry {
+            key: "diag.pass_mismatch_confirm",
+            en: "New passphrase and confirmation do not match for attachment '{0}'.",
+            ja: "添付ファイル '{0}' の新しいパスフレーズと確認入力が一致しません。",
+        },
+        Entry {
+            key: "diag.pass_auth_failed",
+            en: "Incorrect passphrase or corrupted attachment data for '{0}'.",
+            ja: "添付ファイル '{0}' のパスフレーズが違うか、データが破損しています。",
+        },
+        Entry {
+            key: "diag.pass_auth_failed.fix",
+            en: "Check the exact passphrase (spaces, case, and fullwidth/halfwidth characters are distinguished; forgotten passphrases cannot be recovered from a distributed font).",
+            ja: "空白・大小文字・全角半角を区別して確認してください（忘れたパスフレーズは配布フォントから復旧できません）。",
+        },
+        Entry {
+            key: "diag.pass_stdin_bad",
+            en: "Invalid --passphrases-stdin input: {0}",
+            ja: "--passphrases-stdin の入力形式が不正です: {0}",
+        },
+        Entry {
+            key: "diag.kdf_unsupported",
+            en: "Unsupported KDF algorithm '{1}' on attachment '{0}'.",
+            ja: "添付ファイル '{0}' の鍵導出方式 '{1}' には対応していません。",
+        },
+        Entry {
+            key: "diag.aead_unsupported",
+            en: "Unsupported AEAD cipher '{1}' on attachment '{0}'.",
+            ja: "添付ファイル '{0}' の暗号方式 '{1}' には対応していません。",
+        },
+        Entry {
+            key: "diag.kdf_bounds",
+            en: "Attachment '{0}' KDF parameter ({1}) is outside allowed policy bounds ({2}).",
+            ja: "添付ファイル '{0}' の鍵導出パラメータ（{1}）が許容範囲（{2}）外です。",
+        },
+        Entry {
+            key: "diag.kdf_failed",
+            en: "Argon2id key derivation failed (out of memory or invalid parameters) for attachment '{0}'.",
+            ja: "添付ファイル '{0}' の Argon2id 鍵導出に失敗しました（メモリ不足またはパラメータ不正）。",
+        },
+        Entry {
+            key: "diag.schema_v1_protection",
+            en: "schemaVersion 1 cannot store passphrase protection settings (found on '{0}'). Upgrade to schemaVersion 2 so legacy v1 tools cannot silently ignore protection.",
+            ja: "schemaVersion 1 ではパスフレーズ保護設定（'{0}'）を保持できません。旧版で保護が無視されるのを防ぐため schemaVersion 2 を使用してください。",
+        },
+        Entry {
+            key: "diag.schema_v2_missing_prot",
+            en: "schemaVersion 2 requires explicit 'protection' ('none' or 'passphrase') on every attachment (missing or invalid on '{0}').",
+            ja: "schemaVersion 2 では全添付項目に明示的な 'protection'（'none' または 'passphrase'）が必須です（'{0}' が欠落または不正）。",
+        },
+        Entry {
+            key: "diag.forbidden_secret_field",
+            en: "Refusing secret/passphrase field '{0}' in JSON file: passphrases and keys must never be stored in project, change, or proposal files.",
+            ja: "JSON 内の秘密情報フィールド '{0}' を拒否しました。パスフレーズや鍵をプロジェクトファイル・変更案・提案ファイルに保存することは禁止されています。",
+        },
+        Entry {
+            key: "diag.verify_prot_mismatch",
+            en: "Exported font attachment '{0}' protection mode ('{1}') does not match project setting ('{2}').",
+            ja: "書き出されたフォント内の添付 '{0}' の保護状態（'{1}'）がプロジェクト設定（'{2}'）と一致しません。",
+        },
+        Entry {
+            key: "gui.att.protect_toggle",
+            en: "Protect with Passphrase (independent of display triggers & linked rules)",
+            ja: "パスフレーズで保護（表示用トリガー・関連ルールとは完全に独立）",
+        },
+        Entry {
+            key: "gui.att.plaintext_project_notice",
+            en: "Note: Protection applies to attachments embedded inside exported .ttf/.woff2 fonts. Source files inside your working project folder remain plaintext on disk.",
+            ja: "注意：保護されるのは配布用フォント（.ttf / .woff2）内の添付データです。制作中のプロジェクトフォルダ内の元素材ファイルは平文のまま保持されます。",
+        },
+        Entry {
+            key: "gui.att.public_id_notice",
+            en: "Note: Attachment IDs, item count, ciphertext byte size, and display rule triggers remain publicly visible in the font. Do not put secret answers inside IDs or display rules. Short/guessable words have limited strength, and forgotten passphrases cannot be recovered.",
+            ja: "案内：添付 ID・件数・暗号文サイズ・表示ルールの語句は公開されます。ID や表示ルールに答えを書かないでください。短い語句の保護強度には限界があり、忘れたパスフレーズは配布フォントから復旧できません。",
+        },
+        Entry {
+            key: "gui.att.badge_unprotected",
+            en: "Unprotected",
+            ja: "保護なし",
+        },
+        Entry {
+            key: "gui.att.badge_locked",
+            en: "Locked (Passphrase)",
+            ja: "ロック中（保護あり）",
+        },
+        Entry {
+            key: "gui.att.badge_verified",
+            en: "Verified",
+            ja: "検証済み",
+        },
+        Entry {
+            key: "gui.att.badge_error",
+            en: "Error",
+            ja: "エラー",
+        },
+        Entry {
+            key: "gui.att.btn_protect",
+            en: "Set Passphrase...",
+            ja: "保護を設定...",
+        },
+        Entry {
+            key: "gui.att.btn_change_pass",
+            en: "Change Passphrase...",
+            ja: "パスフレーズを変更...",
+        },
+        Entry {
+            key: "gui.att.btn_unprotect",
+            en: "Remove Protection...",
+            ja: "保護を解除...",
+        },
+        Entry {
+            key: "gui.att.unprotect_warning",
+            en: "Warning: Removing protection writes an UNPROTECTED plaintext copy of this attachment (including its filename and contents) into the newly saved font file.",
+            ja: "警告：保護を解除して保存すると、この添付の格納ファイル名と本文が暗号化されていない平文として新しいフォントファイルに書き出されます。",
+        },
+        Entry {
+            key: "gui.att.pass_current",
+            en: "Current Passphrase",
+            ja: "現在のパスフレーズ",
+        },
+        Entry {
+            key: "gui.att.pass_new",
+            en: "New Passphrase",
+            ja: "新しいパスフレーズ",
+        },
+        Entry {
+            key: "gui.att.pass_confirm",
+            en: "Confirm New Passphrase",
+            ja: "新しいパスフレーズ（確認）",
+        },
+        Entry {
+            key: "gui.att.pass_show",
+            en: "Show",
+            ja: "表示",
+        },
+        Entry {
+            key: "gui.att.pass_hide",
+            en: "Hide",
+            ja: "マスク",
+        },
+        Entry {
+            key: "cli.prompt.current",
+            en: "Enter current passphrase for attachment '{0}': ",
+            ja: "添付ファイル '{0}' の現在のパスフレーズを入力してください: ",
+        },
+        Entry {
+            key: "cli.prompt.new",
+            en: "Enter new passphrase for attachment '{0}': ",
+            ja: "添付ファイル '{0}' の新しいパスフレーズを入力してください: ",
+        },
+        Entry {
+            key: "cli.prompt.confirm",
+            en: "Confirm new passphrase for attachment '{0}': ",
+            ja: "添付ファイル '{0}' の新しいパスフレーズ（確認）を入力してください: ",
+        },
+        Entry {
+            key: "diag.pass_mismatch",
+            en: "New passphrase and confirmation do not match for attachment '{0}'.",
+            ja: "添付ファイル '{0}' の新しいパスフレーズと確認入力が一致しません。",
+        },
+        Entry {
+            key: "collab.diff_prot_removed",
+            en: "Passphrase protection will be REMOVED from attachment '{0}' ('passphrase' -> 'none'); subsequent font exports will embed this attachment in plaintext.",
+            ja: "添付ファイル '{0}' のパスフレーズ保護が解除されます（'passphrase' -> 'none'）。以後の書き出しフォントには平文で格納されます。",
+        },
+        Entry {
+            key: "cli.att.plaintext_proj_notice",
+            en: "Note: Passphrase protection encrypts attachments embedded inside exported .ttf/.woff2 fonts. Source files inside your working project folder remain plaintext.",
+            ja: "注意：パスフレーズで暗号化されるのは書き出す配布フォント（.ttf / .woff2）内の添付です。プロジェクトフォルダ内の元素材ファイルは平文のまま保持されます。",
+        },
+        Entry {
+            key: "cli.att.irrecoverable_notice",
+            en: "Note: Attachment IDs, item count, ciphertext size, and display rule triggers remain public. Forgotten passphrases cannot be recovered from a distributed font.",
+            ja: "案内：添付 ID・件数・暗号文サイズ・表示トリガーは公開されます。忘れたパスフレーズは配布フォントから復旧できません。",
+        },
+        Entry {
+            key: "gui.att.unprotect_warn",
+            en: "Protection removed on attachment '{0}': output font '{1}' stores this attachment's filename and contents in UNPROTECTED plaintext.",
+            ja: "添付ファイル '{0}' の保護を解除しました。出力フォント '{1}' には格納ファイル名と本文が暗号化されていない平文として保存されます。",
+        },
+        Entry {
+            key: "diag.schema_v1_protection.fix",
+            en: "Set \"schemaVersion\": 2 in project/change/proposal JSON when using passphrase protection.",
+            ja: "パスフレーズ保護を使用する場合は JSON の \"schemaVersion\" を 2 に設定してください。",
+        },
+        Entry {
+            key: "diag.schema_v2_missing_prot.fix",
+            en: "Specify \"protection\": \"none\" or \"protection\": \"passphrase\" on every attachment entry in schemaVersion 2.",
+            ja: "schemaVersion 2 ではすべての添付項目に \"protection\": \"none\" または \"protection\": \"passphrase\" を明示してください。",
+        },
+        Entry {
+            key: "diag.invalid_protection",
+            en: "Invalid attachment protection mode '{0}' on '{1}' (expected 'none' or 'passphrase').",
+            ja: "添付 '{1}' の保護モード '{0}' が不正です（'none' または 'passphrase' を指定してください）。",
+        },
+        Entry {
+            key: "diag.att_bad_filename",
+            en: "Invalid attachment stored filename '{0}': {1}",
+            ja: "添付ファイルの格納名 '{0}' が不正です: {1}",
+        },
+        Entry {
+            key: "diag.att_bad_filename.fix",
+            en: "Use a single portable filename (1..255 UTF-8 bytes) without path separators, control characters, or reserved device names.",
+            ja: "パス区切り文字・制御文字・予約デバイス名を含まない単一ファイル名（1〜255 UTF-8 バイト）を指定してください。",
+        },
+        Entry {
+            key: "diag.att_corrupt_bgat",
+            en: "Corrupt BGAT attachment container data: {0}",
+            ja: "BGAT 添付コンテナのデータが破損しています: {0}",
+        },
+        Entry {
+            key: "diag.prot_mismatch",
+            en: "Built font attachment '{0}' protection mode ('{2}') does not match project setting ('{1}').",
+            ja: "書き出し済みフォント内の添付 '{0}' の保護モード（'{2}'）がプロジェクト設定（'{1}'）と一致しません。",
         },
     ]
 }

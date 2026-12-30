@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "const": 1
+      "enum": [1, 2]
     },
     "font": {
       "type": "object",
@@ -37,6 +37,46 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "const": 2 }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "required": ["id", "path", "protection"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "const": 1 }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "attachments": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "protection": { "const": "none" }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "rule": {
       "type": "object",
@@ -116,9 +156,45 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "protection": {
+          "type": "string",
+          "enum": ["none", "passphrase"]
+        }
+      },
+      "propertyNames": {
+        "not": {
+          "enum": [
+            "passphrase",
+            "passphrases",
+            "password",
+            "passwords",
+            "secret",
+            "secrets",
+            "key",
+            "keys",
+            "decryptionKey",
+            "encryptionKey"
+          ]
         }
       },
       "additionalProperties": true
+    }
+  },
+  "propertyNames": {
+    "not": {
+      "enum": [
+        "passphrase",
+        "passphrases",
+        "password",
+        "passwords",
+        "secret",
+        "secrets",
+        "key",
+        "keys",
+        "decryptionKey",
+        "encryptionKey"
+      ]
     }
   },
   "additionalProperties": true
