@@ -108,25 +108,39 @@
 
     <section class="sheet-section" aria-labelledby="specimen-heading">
       <div class="section-head">
-        <h2 id="specimen-heading">表示トリガー試写欄（OpenType 組版・復号とは独立）</h2>
+        <h2 id="specimen-heading">表示トリガー試写欄（標準組版と単一 run 統一組版の比較）</h2>
         <div class="specimen-toolbar">
-          <span id="specimen-note">表示語句を入力しても添付の自動復号や自動再生は起きません。</span>
+          <span id="specimen-note">左はブラウザ標準組版、右は bglyph-shaper.js の単一 run 統一組版（日英混在・Chromium の漢字＋かな混在の差を吸収）です。</span>
           <button type="button" class="btn btn-sm" id="btn-toggle-liga" aria-pressed="true">合字 (liga): 有効</button>
         </div>
       </div>
       <div class="specimen-grid">
-        <textarea
-          id="specimen-input"
-          class="specimen-textarea"
-          aria-labelledby="specimen-heading"
-          spellcheck="false"
-        >議事録抜粋：旧市庁舎および最後の通報を確認せよ。第七倉庫</textarea>
+        <div class="specimen-pane">
+          <label for="specimen-input" class="field-label" id="lbl-specimen-native">入力およびブラウザ標準組版（OS・ブラウザ依存）</label>
+          <textarea
+            id="specimen-input"
+            class="specimen-textarea"
+            spellcheck="false"
+          >議事録：旧市庁舎 / 管理番号A-031 / あなたは誰ですか / 第七倉庫</textarea>
+        </div>
+        <div class="specimen-pane">
+          <div class="specimen-pane-head">
+            <span class="field-label" id="lbl-specimen-unified">単一 run 統一組版プレビュー（bglyph-shaper.js）</span>
+            <span class="field-label num" id="val-shaper-status">フォント未読込</span>
+          </div>
+          <div
+            id="specimen-unified-output"
+            class="specimen-unified-output"
+            role="region"
+            aria-labelledby="lbl-specimen-unified"
+          >議事録：旧市庁舎 / 管理番号A-031 / あなたは誰ですか / 第七倉庫</div>
+        </div>
       </div>
     </section>
 
     <section class="reference-band" aria-labelledby="embed-heading">
-      <details>
-        <summary id="embed-heading">制作者向け：物語サイトへの組み込みコード例（bgat-unlocker.js）</summary>
+      <details class="reference-details">
+        <summary id="embed-heading">制作者向け：物語サイトへの添付解錠コード例（bgat-unlocker.js）</summary>
         <p id="embed-desc" class="embed-desc">
           bgat-unlocker.js 1 ファイルを作品ページと同じフォルダに置くだけで、サーバー通信・外部 CDN なしで任意の添付 ID を解錠できます。
         </p>
@@ -147,15 +161,38 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
 }
 &lt;/script&gt;</code></pre>
       </details>
+
+      <details class="reference-details">
+        <summary id="embed-shaper-heading">制作者向け：ブラウザ・OS 間の run 分割差を吸収するコード例（bglyph-shaper.js）</summary>
+        <p id="embed-shaper-desc" class="embed-desc">
+          bglyph-shaper.js はフォント内の cmap / GSUB / glyf を直接単一 run として評価するため、HTML / JS に正解トリガーを書かずに日英混在や漢字＋かな混在トリガーを全ブラウザ共通で発火させられます。
+        </p>
+        <pre class="code-block"><code>&lt;script src="./bglyph-shaper.js"&gt;&lt;/script&gt;
+&lt;script&gt;
+async function unifyStoryShaping() {
+  const font = await BglyphShaper.fetchFont("./ArchiveSeven.woff2");
+
+  // 1. 物語本文要素（data-bglyph-text 属性付き）をその場で単一 run シェーピング
+  font.enhanceElements("[data-bglyph-text]");
+
+  // 2. プレイヤーの入力欄を IME 安全にリアルタイム照合プレビュー枠へ反映
+  font.bindInputPreview(
+    document.querySelector("#player-memo"),
+    document.querySelector("#player-memo-preview")
+  );
+}
+&lt;/script&gt;</code></pre>
+      </details>
     </section>
 
     <footer class="footer-note">
-      <span id="footer-left">BloodyGlyphantom Browser Unlocker Reference (MIT License). All cryptographic operations run locally in your browser.</span>
-      <span id="footer-right">Argon2id v1.3 (NFC UTF-8) + XChaCha20-Poly1305 + SHA-256</span>
+      <span id="footer-left">BloodyGlyphantom Browser Unlocker &amp; Single-Run Shaper Reference (MIT License). All operations run locally in your browser.</span>
+      <span id="footer-right">OpenType GSUB Single-Run + Argon2id v1.3 + XChaCha20-Poly1305</span>
     </footer>
   </div>
 
   <script src="./bgat-unlocker.js"></script>
+  <script src="./bglyph-shaper.js"></script>
   <script>
     (function () {
       "use strict";
@@ -202,12 +239,18 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
           workingKdf: "Argon2id 鍵導出と認証を実行中...",
           unlockedOk: "認証に成功しました（復号名: {0} / {1} / SHA-256: {2}）。入力値は消去されました。",
           savedPlainOk: "SHA-256 を検証して '{0}'（{1}）の保存を開始しました。",
-          specimenHeading: "表示トリガー試写欄（OpenType 組版・復号とは独立）",
-          specimenNote: "表示語句を入力しても添付の自動復号や自動再生は起きません。",
+          specimenHeading: "表示トリガー試写欄（標準組版と単一 run 統一組版の比較）",
+          specimenNote: "左はブラウザ標準組版、右は bglyph-shaper.js の単一 run 統一組版（日英混在・Chromium の漢字＋かな混在の差を吸収）です。",
+          specimenNativeLabel: "入力およびブラウザ標準組版（OS・ブラウザ依存）",
+          specimenUnifiedLabel: "単一 run 統一組版プレビュー（bglyph-shaper.js）",
+          shaperNoFont: "フォント未読込",
+          shaperSubstituted: "発火区間: {0}",
           ligaOn: "合字 (liga): 有効",
           ligaOff: "合字 (liga): 無効",
-          embedHeading: "制作者向け：物語サイトへの組み込みコード例（bgat-unlocker.js）",
-          embedDesc: "bgat-unlocker.js 1 ファイルを作品ページと同じフォルダに置くだけで、サーバー通信・外部 CDN なしで任意の添付 ID を解錠できます。"
+          embedHeading: "制作者向け：物語サイトへの添付解錠コード例（bgat-unlocker.js）",
+          embedDesc: "bgat-unlocker.js 1 ファイルを作品ページと同じフォルダに置くだけで、サーバー通信・外部 CDN なしで任意の添付 ID を解錠できます。",
+          embedShaperHeading: "制作者向け：ブラウザ・OS 間の run 分割差を吸収するコード例（bglyph-shaper.js）",
+          embedShaperDesc: "bglyph-shaper.js はフォント内の cmap / GSUB / glyf を直接単一 run として評価するため、HTML / JS に正解トリガーを書かずに日英混在や漢字＋かな混在トリガーを全ブラウザ共通で発火させられます。"
         },
         en: {
           title: "Font Attachment Unlock Ledger",
@@ -250,12 +293,18 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
           workingKdf: "Running Argon2id key derivation and AEAD authentication...",
           unlockedOk: "Authenticated ({0}, {1}, SHA-256: {2}). Input secret cleared.",
           savedPlainOk: "Verified SHA-256 and started download of '{0}' ({1}).",
-          specimenHeading: "Display trigger specimen (OpenType shaping, independent of decryption)",
-          specimenNote: "Typing trigger phrases shapes glyphs only and never decrypts or auto-plays attachments.",
+          specimenHeading: "Display trigger specimen (browser-native vs unified single-run shaping)",
+          specimenNote: "Left uses browser-native run segmentation; right uses bglyph-shaper.js unified single-run shaping across mixed scripts and Kanji+Kana.",
+          specimenNativeLabel: "Input and browser-native shaping (OS / browser dependent)",
+          specimenUnifiedLabel: "Unified single-run preview (bglyph-shaper.js)",
+          shaperNoFont: "No font loaded",
+          shaperSubstituted: "Triggered spans: {0}",
           ligaOn: "Ligatures (liga): On",
           ligaOff: "Ligatures (liga): Off",
           embedHeading: "For creators: embedding bgat-unlocker.js into an in-story web page",
-          embedDesc: "Place bgat-unlocker.js beside your HTML to inspect and unlock specific attachment IDs completely offline."
+          embedDesc: "Place bgat-unlocker.js beside your HTML to inspect and unlock specific attachment IDs completely offline.",
+          embedShaperHeading: "For creators: eliminating OS / browser run-splitting differences (bglyph-shaper.js)",
+          embedShaperDesc: "bglyph-shaper.js shapes each line as a single GSUB run directly from the font binary, firing mixed-script and Kanji+Kana triggers across all browsers without hardcoding triggers."
         }
       };
 
@@ -269,6 +318,8 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
         busyId: null,
         ligaEnabled: true,
         loadedFontFace: null,
+        shaperFont: null,
+        shaperSpanCount: 0,
         // Transient metadata after explicit verify/unlock (never caches passphrases or plaintext bytes!)
         rowNotes: new Map()
       };
@@ -321,11 +372,39 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
         }
       }
 
+      function renderUnifiedSpecimen() {
+        const inputEl = document.getElementById("specimen-input");
+        const outEl = document.getElementById("specimen-unified-output");
+        const statusEl = document.getElementById("val-shaper-status");
+        outEl.classList.toggle("is-liga-off", !state.ligaEnabled);
+
+        if (!state.shaperFont) {
+          state.shaperSpanCount = 0;
+          statusEl.textContent = tr("shaperNoFont");
+          outEl.textContent = inputEl.value || "";
+          return;
+        }
+        try {
+          const stats = state.shaperFont.renderToElement(outEl, inputEl.value || "", {
+            liga: state.ligaEnabled,
+            mode: "hybrid"
+          });
+          state.shaperSpanCount = stats.substitutedSegmentCount;
+          statusEl.textContent = tr("shaperSubstituted", [stats.substitutedSegmentCount]);
+        } catch (_err) {
+          state.shaperSpanCount = 0;
+          statusEl.textContent = tr("shaperNoFont");
+          outEl.textContent = inputEl.value || "";
+        }
+      }
+
       function clearLoadedFont() {
         if (state.fontBytes) state.fontBytes.fill(0);
         state.fontName = "";
         state.fontBytes = null;
         state.inspectInfo = null;
+        state.shaperFont = null;
+        state.shaperSpanCount = 0;
         state.loadError = "";
         state.expandedId = null;
         state.busyId = null;
@@ -340,6 +419,8 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
         state.busyId = null;
         state.rowNotes.clear();
         state.loadError = "";
+        state.shaperFont = null;
+        state.shaperSpanCount = 0;
         setNotice("", "");
 
         document.getElementById("ledger-empty").hidden = true;
@@ -349,14 +430,22 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
 
         try {
           const info = BgatUnlocker.inspectFont(uint8);
+          let shaper = null;
+          try {
+            shaper = await BglyphShaper.loadFont(uint8);
+          } catch (_shaperErr) {
+            shaper = null;
+          }
           state.fontName = name;
           state.fontBytes = uint8;
           state.inspectInfo = info;
+          state.shaperFont = shaper;
           await registerPreviewFontFace(uint8);
         } catch (err) {
           state.fontName = name;
           state.fontBytes = null;
           state.inspectInfo = null;
+          state.shaperFont = null;
           state.loadError = err && typeof err.localized === "function"
             ? "[" + err.code + "] " + err.localized(state.lang)
             : String(err);
@@ -666,15 +755,20 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
         document.getElementById("th-action").textContent = tr("thAction");
         document.getElementById("specimen-heading").textContent = tr("specimenHeading");
         document.getElementById("specimen-note").textContent = tr("specimenNote");
+        document.getElementById("lbl-specimen-native").textContent = tr("specimenNativeLabel");
+        document.getElementById("lbl-specimen-unified").textContent = tr("specimenUnifiedLabel");
         document.getElementById("btn-toggle-liga").textContent = state.ligaEnabled ? tr("ligaOn") : tr("ligaOff");
         document.getElementById("embed-heading").textContent = tr("embedHeading");
         document.getElementById("embed-desc").textContent = tr("embedDesc");
+        document.getElementById("embed-shaper-heading").textContent = tr("embedShaperHeading");
+        document.getElementById("embed-shaper-desc").textContent = tr("embedShaperDesc");
       }
 
       function renderAll() {
         renderStaticLabels();
         renderSummary();
         renderLedger();
+        renderUnifiedSpecimen();
       }
 
       // Wire events
@@ -727,7 +821,12 @@ async function unlockStoryClue(fontUrl, attachmentId, passphrase) {
         btn.setAttribute("aria-pressed", state.ligaEnabled ? "true" : "false");
         area.classList.toggle("is-liga-off", !state.ligaEnabled);
         renderStaticLabels();
+        renderUnifiedSpecimen();
       });
+
+      const specimenArea = document.getElementById("specimen-input");
+      specimenArea.addEventListener("input", renderUnifiedSpecimen);
+      specimenArea.addEventListener("compositionend", renderUnifiedSpecimen);
 
       // If hosted over http(s) beside ArchiveSeven.woff2, surface a 1-click button for story demos
       if (location.protocol === "http:" || location.protocol === "https:") {

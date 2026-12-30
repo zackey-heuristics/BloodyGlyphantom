@@ -430,7 +430,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.ja.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.ja.md")
     $PkgBrowserDir = Join-Path $PkgRoot "examples\browser-unlocker"
     New-Item -ItemType Directory -Force -Path $PkgBrowserDir | Out-Null
-    foreach ($Bf in @("bgat-unlocker.js", "tokens.css", "styles.css", "index.html", "README.md")) {
+    foreach ($Bf in @("bgat-unlocker.js", "bglyph-shaper.js", "tokens.css", "styles.css", "index.html", "README.md")) {
         Copy-Item -LiteralPath (Join-Path $RootDir "examples\browser-unlocker\$Bf") -Destination (Join-Path $PkgBrowserDir $Bf)
     }
 

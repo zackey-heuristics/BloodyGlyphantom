@@ -263,14 +263,38 @@ printf '%s' '{"call":{"new":"プロジェクト配布用パスフレーズ 01"}}
 printf '%s' '{"call":{"current":"プロジェクト配布用パスフレーズ 01"}}' | \
     "$BGLYPH_BIN" verify "$PROJ_JSON" --out "$DIST_V2" --passphrases-stdin --json > "$WORK_TMP/v2_verify.json"
 
-# Verify standalone browser reference unlocker (examples/browser-unlocker/bgat-unlocker.js) against real TTF & WOFF2
+# Verify standalone browser reference unlocker & single-run shaper against real TTF & WOFF2
+SHAPER_PROJ="$WORK_TMP/shaper_mixed_proj"
+"$BGLYPH_BIN" init "$SHAPER_PROJ" --json > "$WORK_TMP/shaper_init.json"
+python3 - "$SHAPER_PROJ/project.json" << 'PY_SHAPER_PROJ'
+import json, sys
+p = sys.argv[1]
+doc = json.load(open(p, "r", encoding="utf-8"))
+doc["rules"].append({
+    "id": "mixed_ascii_cjk",
+    "enabled": True,
+    "input": "管理番号A-031",
+    "output": {"type": "text", "value": "地下二階七番扉"}
+})
+doc["rules"].append({
+    "id": "kanji_kana_blink",
+    "enabled": True,
+    "input": "あなたは誰ですか",
+    "output": {"type": "text", "value": "第七記録官です"}
+})
+json.dump(doc, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY_SHAPER_PROJ
+"$BGLYPH_BIN" build "$SHAPER_PROJ/project.json" --format ttf,woff2 --out "$SHAPER_PROJ/dist" --json > "$WORK_TMP/shaper_build.json"
+
 if command -v node >/dev/null 2>&1; then
-    node - "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$WORK_TMP" "$PROJ_DIR" << 'NODE_EOF'
+    node - "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$WORK_TMP" "$PROJ_DIR" "$SHAPER_PROJ/dist" << 'NODE_EOF'
 const fs = require("fs");
 const crypto = require("crypto");
 const BgatUnlocker = require(process.argv[2]);
-const work = process.argv[3];
-const proj = process.argv[4];
+const BglyphShaper = require(process.argv[3]);
+const work = process.argv[4];
+const proj = process.argv[5];
+const shaperDist = process.argv[6];
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 (async () => {
   const wavSha = sha(fs.readFileSync(proj + "/assets/attachments/call.wav"));
@@ -286,6 +310,38 @@ const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
     if (pub.name !== "案内.bin" || sha(pub.bytes) !== binSha) throw new Error("browser v2 public extract failed");
     const dec = await BgatUnlocker.extractAttachment(v2Bytes, "item-01", "雨の旧市庁舎 第七鍵 #01");
     if (dec.name !== "通報記録.wav" || sha(dec.bytes) !== wavSha) throw new Error("browser v2 protected extract failed");
+  }
+
+  // Verify single-run OpenType shaping parity between .ttf and .woff2 for mixed CJK+ASCII and Kanji+Kana
+  const shaperTtf = await BglyphShaper.loadFont(new Uint8Array(fs.readFileSync(`${shaperDist}/ArchiveSeven.ttf`)));
+  const shaperW2 = await BglyphShaper.loadFont(new Uint8Array(fs.readFileSync(`${shaperDist}/ArchiveSeven.woff2`)));
+  const sampleLine = "記録：管理番号A-031 / あなたは誰ですか / 旧市庁舎 / 第七倉庫";
+  const rTtf = shaperTtf.shapeLine(sampleLine);
+  const rW2 = shaperW2.shapeLine(sampleLine);
+  const gTtf = rTtf.glyphs.map((g) => `${g.gid}+${g.advance}`).join("|");
+  const gW2 = rW2.glyphs.map((g) => `${g.gid}+${g.advance}`).join("|");
+  if (gTtf !== gW2) throw new Error("TTF vs WOFF2 single-run shaping mismatch");
+
+  const expected1 = shaperTtf.shapeLine("地下二階七番扉", { liga: false }).glyphs.map((g) => g.gid).join(",");
+  const actual1 = shaperW2.shapeLine("管理番号A-031").glyphs.map((g) => g.gid).join(",");
+  if (actual1 !== expected1) throw new Error(`Mixed-script trigger failed: ${actual1} !== ${expected1}`);
+
+  const expected2 = shaperTtf.shapeLine("第七記録官です", { liga: false }).glyphs.map((g) => g.gid).join(",");
+  const actual2 = shaperW2.shapeLine("あなたは誰ですか").glyphs.map((g) => g.gid).join(",");
+  if (actual2 !== expected2) throw new Error(`Kanji+Kana trigger failed: ${actual2} !== ${expected2}`);
+
+  const subSegs = rW2.segments.filter((s) => s.kind === "substituted");
+  if (subSegs.length !== 4) throw new Error(`Expected 4 substituted segments, got ${subSegs.length}`);
+  for (const seg of subSegs) {
+    if (!seg.svg || !seg.svg.pathData || !seg.svg.pathData.startsWith("M")) {
+      throw new Error(`Missing SVG pathData on substituted segment '${seg.sourceText}'`);
+    }
+  }
+  const rOff = shaperW2.shapeLine(sampleLine, { liga: false });
+  if (rOff.hasSubstitutions) throw new Error("Expected 0 substitutions when liga: false");
+  const fullSvg = shaperW2.renderToSVGString(sampleLine);
+  if (!fullSvg.startsWith("<svg ") || !fullSvg.includes("<path d=\"M")) {
+    throw new Error("renderToSVGString produced invalid SVG");
   }
 })();
 NODE_EOF
@@ -515,6 +571,7 @@ cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.md" "$PKG_ROOT/docs/"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.ja.md" "$PKG_ROOT/docs/"
 mkdir -p "$PKG_ROOT/examples/browser-unlocker"
 cp "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$PKG_ROOT/examples/browser-unlocker/"
+cp "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/tokens.css" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/styles.css" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/index.html" "$PKG_ROOT/examples/browser-unlocker/"

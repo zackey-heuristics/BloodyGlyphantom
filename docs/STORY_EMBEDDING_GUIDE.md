@@ -2,7 +2,7 @@
 
 [日本語マニュアルはこちら (STORY_EMBEDDING_GUIDE.ja.md)](./STORY_EMBEDDING_GUIDE.ja.md) | [Main README (../README.md)](../README.md) | [Browser Unlocker Reference (../examples/browser-unlocker/)](../examples/browser-unlocker/README.md)
 
-This manual explains how creators using **BloodyGlyphantom (`bglyph`)** can combine an exported `.woff2` (or `.ttf`) font with the zero-dependency **[`bgat-unlocker.js`](../examples/browser-unlocker/bgat-unlocker.js)** reference library to build **in-universe story webpages and ARG terminals where players discover visual clues and unlock passphrase-protected attachments directly in their web browser—without installing any app or running a backend server**.
+This manual explains how creators using **BloodyGlyphantom (`bglyph`)** can combine an exported `.woff2` (or `.ttf`) font with the zero-dependency **[`bgat-unlocker.js`](../examples/browser-unlocker/bgat-unlocker.js)** (attachment unlocking) and **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** (cross-browser single-run OpenType shaping) libraries to build **in-universe story webpages and ARG terminals where players discover visual clues and unlock passphrase-protected attachments directly in their web browser—without installing any app or running a backend server**.
 
 ---
 
@@ -67,7 +67,8 @@ Copy [`examples/browser-unlocker/bgat-unlocker.js`](../examples/browser-unlocker
 ```text
 my-story-site/
 ├── index.html                  # Your in-universe story / terminal page
-├── bgat-unlocker.js            # Copied from examples/browser-unlocker/bgat-unlocker.js
+├── bgat-unlocker.js            # Attachment unlocker (examples/browser-unlocker/bgat-unlocker.js)
+├── bglyph-shaper.js            # Optional: single-run OpenType shaper for mixed-script / Kanji+Kana triggers
 ├── ArchiveSeven.woff2          # Exported WOFF2 font (shapes glyphs + holds BGAT v2 data)
 ├── OFL.txt                     # Base font license file (include per base font terms)
 └── FONT_LICENSE_NOTICE.txt     # License attribution notice
@@ -241,7 +242,52 @@ fileInput.addEventListener("change", async () => {
 });
 ```
 
-See [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.html) for a complete bilingual reference UI implementing both drag-and-drop and live `FontFace` shaping preview.
+See [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.html) for a complete bilingual reference UI implementing drag-and-drop, live `FontFace` shaping, and side-by-side single-run `bglyph-shaper.js` comparison.
+
+### Recipe E: Eliminating OS & Browser Run-Splitting Differences (`bglyph-shaper.js`)
+
+When relying purely on browser-native CSS `@font-face` text layout, browser C++ run segmenters split text into script runs *before* invoking OpenType `GSUB`:
+
+- **Mixed CJK + ASCII/Latin/digits/spaces** (e.g. `管理番号A-031`) are split at script boundaries across browsers and fail to fire.
+- **Kanji + Hiragana/Katakana triggers** (e.g. `あなたは誰ですか`) fire as one run in Safari / macOS Core Text, but fail in Chromium browsers (Chrome / Edge) because Blink's `RunSegmenter` splits `Hani` and `Hira`/`Kana` into separate runs.
+
+Adding **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** solves both discrepancies across 100% of browsers and OSes:
+
+- **Zero spoilers in HTML or JS:** Reads `cmap`, `GSUB`, `hmtx`, `loca`, and `glyf` directly from your existing `.woff2` or `.ttf` binary—no trigger strings are written in JavaScript.
+- **No font rebuild required:** Works out-of-the-box with existing `bglyph`-exported `.woff2` and `.ttf` files.
+- **Hybrid DOM + inline `<svg>` rendering:** Untouched text stays native DOM `Text` nodes, while matched trigger spans (whether `Text`, `Url`, `Image`, or `QR` glyphs—including unmapped synthesized glyph IDs) render as baseline-aligned inline `<svg>` paths (`fill="currentColor"`, `1em` metric scaling).
+
+```html
+<!-- 1. In-story manuscript paragraph unified across all browsers -->
+<p class="story-manuscript" data-bglyph-text>
+  Dossier log: 管理番号A-031 / あなたは誰ですか
+</p>
+
+<!-- 2. IME-safe live player input + unified shaping monitor -->
+<label for="memo-input">Field notes:</label>
+<textarea id="memo-input" rows="3">管理番号A-031</textarea>
+<div id="memo-preview" class="story-manuscript"></div>
+
+<script src="./bglyph-shaper.js"></script>
+<script>
+  (async () => {
+    // Shares the same .woff2 already cached by @font-face and bgat-unlocker.js
+    const shaper = await BglyphShaper.fetchFont("./ArchiveSeven.woff2");
+
+    // Shape static or dynamic story elements in-place
+    shaper.enhanceElements("[data-bglyph-text]");
+
+    // Mirror <input> / <textarea> into a preview box without disturbing CJK IME composition
+    shaper.bindInputPreview(
+      document.getElementById("memo-input"),
+      document.getElementById("memo-preview")
+    );
+  })();
+</script>
+```
+
+> [!NOTE]
+> HTML `<input>` and `<textarea>` elements cannot host child `<svg>` nodes, and mutating `.value` during CJK IME composition (`compositionstart`–`compositionend`) breaks candidate selection. For interactive player input, always pair the input control with an adjacent preview container via `shaper.bindInputPreview(inputEl, previewEl)`.
 
 ---
 
@@ -254,6 +300,14 @@ See [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.
 - **`await BgatUnlocker.verifyAttachment(fontBytes, id, passphrase?, options?)`** — Verifies authenticity and SHA-256, wipes decrypted bytes immediately, and returns `{ id, protection, verified: true, name, length, sha256 }`.
 - **`await BgatUnlocker.extractAttachments(fontBytes, requests, options?)`** — All-or-nothing batch extraction over `[{ id, passphrase? }, ...]` with post-decryption filename collision verification.
 - **`BgatUnlocker.triggerDownload(extractedItem)`** — Downloads `{ name, bytes }` in the browser.
+
+### `BglyphShaper` Methods (Single-Run OpenType Shaping)
+
+- **`await BglyphShaper.loadFont(fontBytes, options?)`** / **`await BglyphShaper.fetchFont(url, options?)`** / **`BglyphShaper.loadFontSync(fontBytes, options?)`** — Parses `cmap`, `GSUB`, `hmtx`, `loca`, and `glyf` from `.ttf` or `.woff2` (automatically offloading `.woff2` Brotli decompression to an inline Web Worker in browsers).
+- **`shaper.renderToElement(targetEl, text, options?)`** — XSS-safe DOM renderer (zero `innerHTML`). Defaults to `{ mode: "hybrid", liga: true }` (untouched spans as DOM `Text` nodes, substituted spans as baseline-aligned inline `<svg>`); `{ mode: "svg" }` renders all glyphs as `<svg>`. Returns `{ lineCount, substitutedSegmentCount, substitutedGlyphCount }`.
+- **`shaper.bindInputPreview(inputEl, previewEl, options?)`** — IME-safe live binder from `<input>` / `<textarea>` to `previewEl` (returns `{ update(), destroy() }`).
+- **`shaper.enhanceElements(selectorOrElements, options?)`** — Shapes matching DOM elements in-place.
+- **`shaper.shapeText(text, options?)`** / **`shaper.renderToSVGString(text, options?)`** — Low-level shaped glyph inspection and DOM-free `<svg>` markup generation (usable in Node.js and tests).
 
 ### Handling `BgatError` Codes (`err.code`) for In-World Feedback
 
@@ -277,6 +331,6 @@ See [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.
    - **Unicode NFC is normalized automatically:** macOS NFD vs Windows/Linux NFC composed/decomposed characters (such as Japanese Dakuten `が`/`ぱ` or accented Latin letters) match seamlessly across OSes.
    - **Whitespace, letter case, and fullwidth/halfwidth forms are preserved verbatim:** `"Archive"` ≠ `"archive"`, `"1"` ≠ `"１"`, and leading/trailing spaces are not stripped. Add a brief input hint near your form (e.g., *"Case-sensitive, no leading/trailing spaces"*) so players don't get stuck on formatting.
 4. **Avoid trivially brute-forceable 3-letter/3-digit codes:** Because the `.woff2` file is downloaded to the player's browser, an attacker can run offline guesses against `Argon2id` (64 MiB). Multi-word phrases or full clue sentences resist offline brute-forcing far better than a 3-digit PIN.
-5. **Check Chromium script-run segmentation & font licenses:**
-   - For Japanese display triggers rendered in Chromium browsers, prefer single-script triggers (all-Kanji such as `旧市庁舎` or all-Kana) so Blink's `RunSegmenter` shapes the trigger in a single run (`bglyph validate` checks this automatically).
+5. **Choose pure-CSS triggers or `bglyph-shaper.js` for script-run consistency & verify font licenses:**
+   - If using pure CSS `@font-face` alone, prefer single-script triggers (all-Kanji such as `旧市庁舎` or all-Kana) so Chromium Blink's `RunSegmenter` does not split the run (`bglyph validate` diagnoses this automatically). If your story uses mixed CJK + ASCII triggers (`管理番号A-031`) or Kanji + Kana triggers (`あなたは誰ですか`) on the web, include `bglyph-shaper.js` (Recipe E) to unify single-run shaping across all browsers.
    - Verify that your base font's license permits modification and `@font-face` web distribution (and bundle `OFL.txt` / attribution notices accordingly), alongside rights for every embedded attachment.

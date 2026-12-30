@@ -2,7 +2,7 @@
 
 [English Manual (STORY_EMBEDDING_GUIDE.md)](./STORY_EMBEDDING_GUIDE.md) | [トップ説明書 (../README.ja.md)](../README.ja.md) | [ブラウザ解錠リファレンス実装 (../examples/browser-unlocker/)](../examples/browser-unlocker/README.md)
 
-このマニュアルでは、**BloodyGlyphantom（`bglyph`）** で制作したフォント（`.woff2` / `.ttf`）と、同梱の単一 JavaScript ライブラリ **[`bgat-unlocker.js`](../examples/browser-unlocker/bgat-unlocker.js)** を組み合わせて、**プレイヤーに専用アプリをインストールさせずに Web ブラウザ上の物語画面だけで手がかり表示と添付資料の解錠を完結させる方法**を解説します。
+このマニュアルでは、**BloodyGlyphantom（`bglyph`）** で制作したフォント（`.woff2` / `.ttf`）と、同梱の外部依存ゼロ JavaScript ライブラリ **[`bgat-unlocker.js`](../examples/browser-unlocker/bgat-unlocker.js)**（添付解錠用）および **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)**（ブラウザ・OS 間の組版 run 分割差吸収用）を組み合わせて、**プレイヤーに専用アプリをインストールさせずに Web ブラウザ上の物語画面だけで手がかり表示と添付資料の解錠を完結させる方法**を解説します。
 
 ---
 
@@ -71,7 +71,8 @@ bglyph build project.json --format ttf,woff2 --out dist
 ```text
 my-story-site/
 ├── index.html                  # 物語ページ本体
-├── bgat-unlocker.js            # examples/browser-unlocker/bgat-unlocker.js をコピー
+├── bgat-unlocker.js            # 添付解錠用（examples/browser-unlocker/bgat-unlocker.js）
+├── bglyph-shaper.js            # 任意：単一 run 組版統一用（日英混在・漢字＋かな混在トリガーを使う場合）
 ├── ArchiveSeven.woff2          # bglyph で書き出した WOFF2 フォント
 ├── OFL.txt                     # ベースフォントのライセンス文書（再配布条件に従い同梱）
 └── FONT_LICENSE_NOTICE.txt     # ライセンス案内
@@ -265,6 +266,51 @@ fileInput.addEventListener("change", async () => {
 
 完全な動作実装は [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.html) をそのまま参照・流用できます。
 
+### レシピ E：`bglyph-shaper.js` で OS・ブラウザ間の組版 run 分割差（日英混在・Chromium の漢字＋かな混在）を吸収する
+
+CSS の `@font-face` だけで表示トリガーを使う場合、ブラウザ内部の用字系分割（`RunSegmenter`）によって以下の制限が生じます。
+
+- `管理番号A-031` のような **日本語＋ASCII 英数字・空白・記号の混在** は、多くのブラウザで用字系境界ごとに別 run に分割されるため発火しません。
+- `あなたは誰ですか` のような **漢字＋ひらがな・カタカナ混在** は、Safari / Core Text では 1 区間として反応しますが、Chromium 系ブラウザ（Chrome / Edge の Blink）では漢字とかなが別 run に分割されるため発火しません。
+
+Web 物語ページに **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** を追加すると、同じ `.woff2`（または `.ttf`）の `cmap` / `GSUB` / `glyf` テーブルを JS 側で直接読み取り、**1 行を分割なしの単一 run として `GSUB` を適用**します。
+
+- **HTML / JS にトリガー語句を一切書かないためネタバレしません**（フォントバイナリ内の OpenType テーブルを直接評価します）。
+- **既存の書き出し済み `.woff2` / `.ttf` を作り直す必要はありません。**
+- 既定の `mode: "hybrid"` では、**未発火の通常テキストは標準の DOM テキストノードのまま残し、発火したトリガー区間だけをベースライン整合済みのインライン `<svg>`（`fill="currentColor"`、`1em` スケール）として描画**するため、文字・URL・画像・QR の全ルール種別が全ブラウザ・全 OS で同一に表示されます。
+
+```html
+<!-- 1. 本文中の段落（data-bglyph-text を付けた要素が単一 run で描画される） -->
+<p class="story-manuscript" data-bglyph-text>
+  調査記録：管理番号A-031 / あなたは誰ですか
+</p>
+
+<!-- 2. プレイヤーが自由に文字を打ち込める照合入力欄とリアルタイムプレビュー -->
+<label for="memo-input">調査メモ入力：</label>
+<textarea id="memo-input" rows="3">管理番号A-031</textarea>
+<div id="memo-preview" class="story-manuscript"></div>
+
+<script src="./bglyph-shaper.js"></script>
+<script>
+  (async () => {
+    // @font-face や bgat-unlocker.js と同じ .woff2 を共有可能（WOFF2 展開は自動で Web Worker 実行）
+    const shaper = await BglyphShaper.fetchFont("./ArchiveSeven.woff2");
+
+    // 本文中の要素を一括で単一 run シェーピング
+    shaper.enhanceElements("[data-bglyph-text]");
+
+    // 入力欄の値を日本語 IME 変換を壊さずにプレビュー枠へリアルタイム反映
+    shaper.bindInputPreview(
+      document.getElementById("memo-input"),
+      document.getElementById("memo-preview")
+    );
+  })();
+</script>
+```
+
+> [!NOTE]
+> `<input>` や `<textarea>` 要素の内部には HTML / `<svg>` を配置できず、日本語 IME 変換中に `.value` を直接書き換えると入力が崩れます。プレイヤーが打ち込む欄で単一 run 統一組版を使う場合は、上記 `shaper.bindInputPreview(inputEl, previewEl)` のように **入力欄のすぐ下に照合プレビュー枠（モニター表示枠）を並べる構成** にしてください。
+
 ---
 
 ## 5. API リファレンスとエラーコードの出し分け
@@ -282,6 +328,19 @@ fileInput.addEventListener("change", async () => {
   - `[{ id: "item-01", passphrase: "..." }, { id: "item-03" }]` のように複数件をまとめて検証し、復号後ファイル名の重複がないことを確認してから配列で返します（1 件でも失敗すると全件破棄されます）。
 - **`BgatUnlocker.triggerDownload(extractedItem)`**
   - `{ name, bytes }` をローカルファイルとしてブラウザに保存させます。
+
+### 公開メソッド（`BglyphShaper` — 単一 run 組版統一用）
+
+- **`await BglyphShaper.loadFont(fontBytes, options?)`** / **`await BglyphShaper.fetchFont(url, options?)`** / **`BglyphShaper.loadFontSync(fontBytes, options?)`**
+  - `.ttf` / `.woff2` から `cmap`・`GSUB`・`hmtx`・`loca`・`glyf` を読み込み、`shaper` インスタンスを返します（ブラウザ上の `.woff2` 展開は既定でインライン Web Worker で非同期実行）。
+- **`shaper.renderToElement(targetEl, text, options?)`**
+  - `innerHTML` を一切使わない XSS 安全な DOM 操作のみで `targetEl` に単一 run 組版結果を描画し、`{ lineCount, substitutedSegmentCount, substitutedGlyphCount }` を返します。`{ liga: false }` で合字無効化、`{ mode: "svg" }` で全字形 `<svg>` 描画に切り替え可能です。
+- **`shaper.bindInputPreview(inputEl, previewEl, options?)`**
+  - `<input>` / `<textarea>` の入力イベント（IME 変換確定を含む）を監視して `previewEl` を自動更新します（`{ update(), destroy() }` を返却）。
+- **`shaper.enhanceElements(selectorOrElements, options?)`**
+  - セレクタまたは要素配列の各テキストを単一 run 組版で一括置換描画します。
+- **`shaper.shapeText(text, options?)`** / **`shaper.renderToSVGString(text, options?)`**
+  - 低レベルなグリフ配列の取得や、Node.js・事前描画向けの単体 `<svg>` 文字列出力を行います。
 
 ### 主なエラーコード（`err.code`）と物語向けの文言カスタマイズ例
 
@@ -312,6 +371,6 @@ fileInput.addEventListener("change", async () => {
    - **空白・大文字小文字・全角半角は厳密に区別されます：** `1`（半角）と `１`（全角）、`Archive` と `archive`、前後のスペースは自動変換されません。入力欄の近くに「すべて全角日本語で入力」「スペースなし」などの入力規則を添えると、プレイヤーが表記ゆれで詰まるのを防げます。
 4. **総当たり（ブルートフォース）されにくいパスフレーズ長になっているか**
    - フォントファイル自体はプレイヤーの手元に渡るため、3 桁の数字（`007`）や極端に短い英単語（`cat`）ではオフライン総当たりで突破される可能性があります。`Argon2id`（64 MiB）のコストが活きるよう、**物語の複数の手がかりを組み合わせたフレーズや一文**（例：`午前零時のカセット`、`旧市庁舎地下二階七番扉`）に設定することを推奨します。
-5. **Chromium 系ブラウザの組版特性とフォントライセンスを守っているか**
-   - Web ページ上で表示トリガーも併用する場合、Chromium（Chrome / Edge）は「漢字」と「ひらがな・カタカナ」で組版区間を分割するため、Web ブラウザ対応を重視するトリガーは漢字のみ（`旧市庁舎`、`第七倉庫`）またはかなのみ（`さいごのつうほう`）にすると全ブラウザで確実に反応します（`bglyph validate` で自動診断できます）。
+5. **ブラウザ間の組版 run 分割特性とフォントライセンスを確認しているか**
+   - CSS の `@font-face` のみ（JS シェーパなし）で表示トリガーを使う場合、Chromium（Chrome / Edge）は「漢字」と「ひらがな・カタカナ」で組版区間を分割し、全ブラウザで日英混在も分割されます。CSS のみで完結させる場合は漢字のみ（`旧市庁舎`、`第七倉庫`）またはかなのみのトリガーにし、**`管理番号A-031` や `あなたは誰ですか` のような混在トリガーを Web 上で全ブラウザ共通発火させたい場合は `bglyph-shaper.js`（レシピ E）を併用**してください。
    - Web フォント（`.woff2`）としてサーバーに置いて配信する場合、**ベースにしたフォントのライセンスが改変と Web フォント配信を許可しているか**（SIL OFL 1.1 の場合はライセンス文書の同梱や予約フォント名規定など）と、添付した音声・画像・文書の再配布権利を必ず確認してください。

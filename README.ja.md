@@ -357,7 +357,8 @@ printf '%s' '{"item-01":{"current":"午前零時のカセット"}}' \
 
 1. **用字系による組版区間（run）の分割（日英混在および Chromium での漢字・かな混在）：**
    - `管理番号A-031` のように日本語と ASCII 英数字や空白が混在するトリガーは、単一 run として組版された場合は反応しますが、ブラウザやエディタが用字系ごとに run を分割すると発火しません。`validate` は `MIXED_SCRIPT_RUN_WARNING` を出し、`管理番号Ａー０３１` のような単一用字系の代替案を提示します。
-   - `あなたは誰ですか` のような漢字＋かな混在トリガーは、macOS Core Text・Safari/WebKit・単一 run の HarfBuzz では1つの区間として反応しますが、Chromium 系ブラウザ（Blink）の `RunSegmenter` は漢字（`Hani`）とひらがな（`Hira`）／カタカナ（`Kana`）を別 run に分割するため反応しません。`validate` は `KANJI_KANA_BLINK_RUN_HINT` でこの差を案内します。Chromium Web 表示を対象に含める場合は、漢字のみ（`旧市庁舎`、`第七倉庫`）またはかなのみ（`あなたはだれですか`）のトリガーを推奨します。
+   - `あなたは誰ですか` のような漢字＋かな混在トリガーは、macOS Core Text・Safari/WebKit・単一 run の HarfBuzz では1つの区間として反応しますが、Chromium 系ブラウザ（Blink）の `RunSegmenter` は漢字（`Hani`）とひらがな（`Hira`）／カタカナ（`Kana`）を別 run に分割するため反応しません。`validate` は `KANJI_KANA_BLINK_RUN_HINT` でこの差を案内します。CSS `@font-face` 単体で Chromium Web 表示を対象に含める場合は、漢字のみ（`旧市庁舎`、`第七倉庫`）またはかなのみ（`あなたはだれですか`）のトリガーを推奨します。
+   - **Web サイト・ブラウザアプリ上での統一回避策：** 同梱の外部依存ゼロ JS ライブラリ [`examples/browser-unlocker/bglyph-shaper.js`](./examples/browser-unlocker/bglyph-shaper.js)（使い方は [`docs/STORY_EMBEDDING_GUIDE.ja.md`](./docs/STORY_EMBEDDING_GUIDE.ja.md) レシピ E 参照）を Web ページ側で併用すると、フォント内の `cmap` / `GSUB` / `glyf` を直接 1 行＝単一 run として評価してインライン `<svg>` 描画するため、HTML / JS に正解トリガーを書かずに `管理番号A-031` や `あなたは誰ですか` も全ブラウザ・全 OS 共通で発火させられます。
 2. **大サイズ表示時の CSS 折り返し防止：** Web ページ上で複数文字の日本語 QR／画像トリガーを大きな文字サイズ（`140px`〜`256px` 等）で狭い枠内に配置する場合は、合字置換前の自動改行で語句が分割されないよう `white-space: nowrap` を指定してください（`examples/browser-test/index.html` 参照）。
 3. **QR コードの推奨表示サイズ：** QR コードは白背景・黒字を推奨します。`verify` は生成フォントから実際に描画した 64 / 128 / 256 / 512 px の画像を独立デコーダ `quirc` で読み取って実測推奨サイズを表示します（URL 等の Version 3・誤り訂正 M では通常 `128 px` 以上を推奨、64 px ではモジュール解像度不足により復号不可となる場合があります）。
 4. **表記ゆれの扱い：** ひらがな／カタカナ、大文字／小文字（`warehouse` と `Warehouse`）、全角／半角、NFC/NFD 合成文字は暗黙に同一視しません。複数の表記に反応させたい場合は、明示的に別ルールとして登録してください。
