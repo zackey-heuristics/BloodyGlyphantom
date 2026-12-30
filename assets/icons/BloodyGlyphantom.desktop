@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=BloodyGlyphantom
+GenericName=Reactive OpenType Font Authoring Tool
+GenericName[ja]=反応型OpenTypeフォント制作ツール
+Comment=Author reactive OpenType fonts (.ttf/.woff2) and passphrase-protected BGAT attachments
+Comment[ja]=特定の語句に反応するOpenTypeフォント（.ttf/.woff2）および保護添付ファイルの制作ツール
+Exec=bglyph gui %f
+Icon=bglyph
+Terminal=false
+Categories=Graphics;Utility;
+MimeType=font/ttf;font/woff2;application/json;

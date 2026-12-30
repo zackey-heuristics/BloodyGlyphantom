@@ -929,6 +929,7 @@ pub struct GuiState {
     pub base_preview_img_id: ui.ImageId
     pub base_preview_img_w: u32
     pub base_preview_img_h: u32
+    pub brand_icon_img_id: ui.ImageId
     pub shaped_gid_summary: str
 }
 
@@ -1282,6 +1283,7 @@ pub fn init_gui_state(
         base_preview_img_id: ui.ImageId.none(),
         base_preview_img_w: 0,
         base_preview_img_h: 0,
+        brand_icon_img_id: ui.ImageId.none(),
         shaped_gid_summary: "",
     }
 
@@ -6251,6 +6253,9 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root_st }) { mut v =>
         v.row("topbar", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: card_st }) { mut v =>
             v.row("top_left", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if !s.brand_icon_img_id.is_none() {
+                    v.image("brand_mark", ui.Size { w: 22.0, h: 22.0 }, s.brand_icon_img_id)
+                }
                 ui.kit.button(mut v, "btn_new", bglyph.i18n.tr(lang, "gui.new_project"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .NewSampleProject)
                 ui.kit.button(mut v, "btn_open", bglyph.i18n.tr(lang, "gui.open"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 6.0 }, .Dark, .OpenProjectDialog)
                 ui.kit.button(mut v, "btn_save", bglyph.i18n.tr(lang, "gui.save"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 6.0 }, .Dark, .SaveProject)
@@ -8262,6 +8267,10 @@ priv fn run_desktop_gui_with_tasks(
 
         let runner = ui.app.Runner.open<WinId, Msg>()
         let smoke_ready_presented = false
+        let brand_tex_uploaded = false
+        let app_icon_applied = false
+        let app_icon_big_png: Vec<u8> = []
+        let app_icon_small_png: Vec<u8> = []
         let turns: u64 = 0
 
         while runner.next(
@@ -8287,6 +8296,27 @@ priv fn run_desktop_gui_with_tasks(
             let win_h: u64 = 0
             let _ = runner.with_window(.Main) { win =>
                 win_h = win.host_handle()
+            }
+
+            if win_h != 0 && !brand_tex_uploaded {
+                brand_tex_uploaded = true
+                let (bw, bh, brgba) = bglyph.brand_icon.render_topbar_mark_rgba(56)
+                let new_brand_id = ui.ImageId.none()
+                let _ = runner.with_window(.Main) { mut win =>
+                    new_brand_id = win.upload_image(brgba, bw.to_u64(), bh.to_u64())
+                }
+                state.brand_icon_img_id = new_brand_id
+                runner.invalidate(.Main)
+            }
+
+            if win_h != 0 && !app_icon_applied && turns <= 4 {
+                if app_icon_big_png.is_empty() {
+                    app_icon_big_png = bglyph.brand_icon.render_app_tile_png(128, false)
+                    app_icon_small_png = bglyph.brand_icon.render_app_tile_png(32, true)
+                }
+                if bglyph.platform.set_process_app_icon_png(app_icon_big_png, app_icon_small_png) {
+                    app_icon_applied = true
+                }
             }
 
             let state_changed = pump_async_worker_mailbox(mut state, mailbox, wake_sink, win_h)

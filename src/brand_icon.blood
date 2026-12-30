@@ -1,0 +1,335 @@
+namespace bglyph.brand_icon
+
+@derive(Copy)
+priv struct SegF64 {
+    y_min: f64
+    y_max: f64
+    x_at_min: f64
+    slope: f64
+}
+
+priv fn push_line(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    off_x: f64,
+    off_y: f64,
+    vb_x: f64,
+    vb_y: f64,
+    scale: f64,
+    mut out: Vec<SegF64>,
+) {
+    let py0 = off_y + (y0 - vb_y) * scale
+    let py1 = off_y + (y1 - vb_y) * scale
+    if py0 == py1 { return }
+    let px0 = off_x + (x0 - vb_x) * scale
+    let px1 = off_x + (x1 - vb_x) * scale
+    if py0 < py1 {
+        out.push(SegF64 {
+            y_min: py0,
+            y_max: py1,
+            x_at_min: px0,
+            slope: (px1 - px0) / (py1 - py0),
+        })
+    } else {
+        out.push(SegF64 {
+            y_min: py1,
+            y_max: py0,
+            x_at_min: px1,
+            slope: (px0 - px1) / (py0 - py1),
+        })
+    }
+}
+
+priv fn push_quad(
+    x0: f64, y0: f64,
+    cx: f64, cy: f64,
+    x1: f64, y1: f64,
+    off_x: f64, off_y: f64, vb_x: f64, vb_y: f64, scale: f64,
+    mut out: Vec<SegF64>,
+) {
+    let steps: u32 = 12
+    let px = x0
+    let py = y0
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let omt = 1.0 - t
+        let nx = omt * omt * x0 + 2.0 * omt * t * cx + t * t * x1
+        let ny = omt * omt * y0 + 2.0 * omt * t * cy + t * t * y1
+        push_line(px, py, nx, ny, off_x, off_y, vb_x, vb_y, scale, mut out)
+        px = nx
+        py = ny
+    }
+}
+
+priv fn push_cubic(
+    x0: f64, y0: f64,
+    c1x: f64, c1y: f64,
+    c2x: f64, c2y: f64,
+    x1: f64, y1: f64,
+    off_x: f64, off_y: f64, vb_x: f64, vb_y: f64, scale: f64,
+    mut out: Vec<SegF64>,
+) {
+    let steps: u32 = 16
+    let px = x0
+    let py = y0
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let omt = 1.0 - t
+        let omt2 = omt * omt
+        let t2 = t * t
+        let nx = omt2 * omt * x0 + 3.0 * omt2 * t * c1x + 3.0 * omt * t2 * c2x + t2 * t * x1
+        let ny = omt2 * omt * y0 + 3.0 * omt2 * t * c1y + 3.0 * omt * t2 * c2y + t2 * t * y1
+        push_line(px, py, nx, ny, off_x, off_y, vb_x, vb_y, scale, mut out)
+        px = nx
+        py = ny
+    }
+}
+
+priv fn push_ellipse_arc(
+    cx: f64, cy: f64,
+    rx: f64, ry: f64,
+    theta0: f64, theta1: f64,
+    steps: u32,
+    off_x: f64, off_y: f64, vb_x: f64, vb_y: f64, scale: f64,
+    mut out: Vec<SegF64>,
+) {
+    let px = cx + rx * std.f64.cos(theta0)
+    let py = cy + ry * std.f64.sin(theta0)
+    for i in 1..=steps {
+        let t = theta0 + (theta1 - theta0) * (i.to_f64() / steps.to_f64())
+        let nx = cx + rx * std.f64.cos(t)
+        let ny = cy + ry * std.f64.sin(t)
+        push_line(px, py, nx, ny, off_x, off_y, vb_x, vb_y, scale, mut out)
+        px = nx
+        py = ny
+    }
+}
+
+/// Builds pixel-space line segments for `BloodyGlyphantom-Mark-Dark.svg` (`optical_small == false`)
+/// or `BloodyGlyphantom-Favicon.svg` (`optical_small == true`).
+priv fn build_mark_segments(off_x: f64, off_y: f64, span: f64, optical_small: bool) -> Vec<SegF64> {
+    let segs: Vec<SegF64> = Vec.with_capacity(256)
+    let pi: f64 = 3.14159265358979323846
+    let scale = span / 112.0
+
+    if !optical_small {
+        let vb_x = -8.0
+        let vb_y = -6.0
+        // Outer serif capital B
+        push_line(0.0, 0.0, 54.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(54.0, 0.0, 76.0, 0.0, 89.0, 9.0, 89.0, 25.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(89.0, 25.0, 89.0, 36.0, 83.0, 43.0, 74.0, 46.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(74.0, 46.0, 88.0, 49.0, 96.0, 58.0, 96.0, 72.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(96.0, 72.0, 96.0, 90.0, 81.0, 100.0, 59.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(59.0, 100.0, 0.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(0.0, 100.0, 0.0, 94.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(0.0, 94.0, 8.0, 93.0, 10.0, 91.0, 10.0, 84.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(10.0, 84.0, 10.0, 16.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(10.0, 16.0, 10.0, 9.0, 8.0, 7.0, 0.0, 6.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(0.0, 6.0, 0.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+        // Ghost upper counter cutout
+        push_line(32.0, 59.0, 32.0, 35.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(32.0, 35.0, 32.0, 23.0, 40.0, 15.0, 51.0, 15.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(51.0, 15.0, 62.0, 15.0, 70.0, 23.0, 70.0, 35.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(70.0, 35.0, 70.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(70.0, 59.0, 60.5, 52.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(60.5, 52.0, 51.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(51.0, 59.0, 41.5, 52.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(41.5, 52.0, 32.0, 59.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+        // Ghost elliptical eyes
+        push_ellipse_arc(44.0, 35.0, 4.2, 7.5, 0.0, 2.0 * pi, 24, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_ellipse_arc(58.0, 35.0, 4.2, 7.5, 0.0, 2.0 * pi, 24, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+        // Blood drop lower counter cutout
+        push_cubic(51.0, 65.0, 54.0, 70.0, 60.0, 75.0, 60.0, 80.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(60.0, 80.0, 60.0, 85.5, 56.0, 89.0, 51.0, 89.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(51.0, 89.0, 46.0, 89.0, 42.0, 85.5, 42.0, 80.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(42.0, 80.0, 42.0, 75.0, 48.0, 70.0, 51.0, 65.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    } else {
+        let vb_x = -7.0
+        let vb_y = -6.0
+        // Optically tuned small Favicon B
+        push_line(0.0, 0.0, 54.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(54.0, 0.0, 76.0, 0.0, 90.0, 9.0, 90.0, 25.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(90.0, 25.0, 90.0, 36.0, 84.0, 43.0, 76.0, 46.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(76.0, 46.0, 90.0, 49.0, 98.0, 58.0, 98.0, 72.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(98.0, 72.0, 98.0, 90.0, 82.0, 100.0, 59.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(59.0, 100.0, 0.0, 100.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(0.0, 100.0, 0.0, 92.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_quad(0.0, 92.0, 8.0, 90.0, 8.0, 83.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(8.0, 83.0, 8.0, 17.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_quad(8.0, 17.0, 8.0, 10.0, 0.0, 8.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(0.0, 8.0, 0.0, 0.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+        push_line(28.0, 58.0, 28.0, 34.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(28.0, 34.0, 28.0, 20.0, 37.0, 12.0, 50.0, 12.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_quad(50.0, 12.0, 72.0, 12.0, 72.0, 34.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(72.0, 34.0, 72.0, 58.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(72.0, 58.0, 61.0, 51.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(61.0, 51.0, 50.0, 58.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(50.0, 58.0, 39.0, 51.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_line(39.0, 51.0, 28.0, 58.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+        push_ellipse_arc(41.5, 34.0, 5.0, 8.5, 0.0, 2.0 * pi, 20, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_ellipse_arc(58.5, 34.0, 5.0, 8.5, 0.0, 2.0 * pi, 20, off_x, off_y, vb_x, vb_y, scale, mut segs)
+
+        push_cubic(50.0, 65.0, 54.0, 70.0, 61.0, 76.0, 61.0, 81.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_ellipse_arc(50.0, 81.0, 11.0, 11.0, 0.0, pi, 18, off_x, off_y, vb_x, vb_y, scale, mut segs)
+        push_cubic(39.0, 81.0, 39.0, 76.0, 46.0, 70.0, 50.0, 65.0, off_x, off_y, vb_x, vb_y, scale, mut segs)
+    }
+
+    segs
+}
+
+priv fn rasterize_evenodd_hits(size: u32, ss: u32, segs: [SegF64]) -> Vec<u32> {
+    let sz = size.to_u64()
+    let hits: Vec<u32> = Vec.filled(sz * sz, 0)
+    let hmut = hits.slice_mut(0, sz * sz)
+    let xs: Vec<f64> = Vec.with_capacity(32)
+
+    for r in 0..size {
+        for sy in 0..ss {
+            let y_s = r.to_f64() + (sy.to_f64() + 0.5) / ss.to_f64()
+            xs.clear()
+            for sg in segs {
+                if sg.y_min <= y_s && y_s < sg.y_max {
+                    xs.push(sg.x_at_min + (y_s - sg.y_min) * sg.slope)
+                }
+            }
+            if xs.len() < 2 { continue }
+            // Insertion sort on small scanline intersection array (typically 2..8 crossings)
+            for i in 1..xs.len() {
+                let key = xs[i]
+                let j = i
+                while j > 0 && xs[j - 1] > key {
+                    xs[j] = xs[j - 1]
+                    j -= 1
+                }
+                xs[j] = key
+            }
+            let pairs = xs.len() / 2
+            let row_off = r.to_u64() * sz
+            for p in 0..pairs {
+                let xa = xs[p * 2]
+                let xb = xs[p * 2 + 1]
+                let c0_f = std.f64.max(0.0, std.f64.floor(xa))
+                let c1_f = std.f64.min((size - 1).to_f64(), std.f64.ceil(xb))
+                if c0_f <= c1_f {
+                    let c0 = c0_f.to_u32()
+                    let c1 = c1_f.to_u32()
+                    for c in c0..=c1 {
+                        for sx in 0..ss {
+                            let x_s = c.to_f64() + (sx.to_f64() + 0.5) / ss.to_f64()
+                            if xa <= x_s && x_s < xb {
+                                hmut[row_off + c.to_u64()] += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+priv fn rounded_rect_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64) -> f64 {
+    let cx = (x0 + x1) * 0.5
+    let cy = (y0 + y1) * 0.5
+    let hx = (x1 - x0) * 0.5 - radius
+    let hy = (y1 - y0) * 0.5 - radius
+    let ax = std.f64.abs(px - cx) - hx
+    let ay = std.f64.abs(py - cy) - hy
+    let dx = std.f64.max(ax, 0.0)
+    let dy = std.f64.max(ay, 0.0)
+    let outside = std.f64.sqrt(dx * dx + dy * dy)
+    let inside = std.f64.min(std.f64.max(ax, ay), 0.0)
+    outside + inside - radius
+}
+
+/// Renders a crisp transparent-background `#FF4561` brand mark RGBA bitmap for the native GUI topbar.
+pub fn render_topbar_mark_rgba(size: u32) -> (u32, u32, Vec<u8>) {
+    let eff = if size < 16 { 16u32 } else { size }
+    let segs = build_mark_segments(0.0, 0.0, eff.to_f64(), eff <= 32)
+    let ss: u32 = 4
+    let hits = rasterize_evenodd_hits(eff, ss, segs)
+    let denom = (ss * ss).to_f64()
+    let total = (eff.to_u64() * eff.to_u64()) * 4
+    let rgba: Vec<u8> = Vec.filled(total, 0)
+    let out = rgba.slice_mut(0, total)
+
+    for i in 0..(eff.to_u64() * eff.to_u64()) {
+        let h = hits[i]
+        if h > 0 {
+            let cov = h.to_f64() / denom
+            let a = std.f64.min(255.0, std.f64.round(cov * 255.0)).to_u8()
+            let base = i * 4
+            out[base] = 0xFF
+            out[base + 1] = 0x45
+            out[base + 2] = 0x61
+            out[base + 3] = a
+        }
+    }
+    (eff, eff, move rgba)
+}
+
+/// Renders the `#201922` rounded-square app icon tile (`#FF4561` mark) into an in-memory PNG
+/// for runtime OS window/Dock/taskbar icon assignment (`NSApp` / Win32 `WM_SETICON`).
+pub fn render_app_tile_png(size: u32, optical_small: bool) -> Vec<u8> {
+    let eff = if size < 16 { 16u32 } else { size }
+    let sz_f = eff.to_f64()
+    let margin = sz_f * 0.035
+    let t0 = margin
+    let t1 = sz_f - margin
+    let tile_span = t1 - t0
+    let radius = tile_span * 0.225
+    let pad = tile_span * (if optical_small { 0.115 } else { 0.145 })
+    let segs = build_mark_segments(t0 + pad, t0 + pad, tile_span - 2.0 * pad, optical_small)
+    let ss: u32 = 4
+    let hits = rasterize_evenodd_hits(eff, ss, segs)
+    let inv_ss2 = 1.0 / (ss * ss).to_f64()
+    let border_w = std.f64.max(1.0, sz_f * 0.014)
+
+    let sz64 = eff.to_u64()
+    let pixels: Vec<u8> = Vec.filled(sz64 * sz64 * 4, 0)
+    let out = pixels.slice_mut(0, sz64 * sz64 * 4)
+
+    for r in 0..eff {
+        let py = r.to_f64() + 0.5
+        let row_off = r.to_u64() * sz64
+        for c in 0..eff {
+            let px = c.to_f64() + 0.5
+            let d = rounded_rect_sdf(px, py, t0, t0, t1, t1, radius)
+            let tile_cov = std.f64.max(0.0, std.f64.min(1.0, 0.5 - d))
+            if tile_cov <= 0.0 { continue }
+
+            let rim_t = if eff >= 32 {
+                std.f64.max(0.0, std.f64.min(1.0, 1.0 - std.f64.abs(d + border_w * 0.5) / (border_w * 0.75))) * 0.75
+            } else {
+                0.0
+            }
+
+            let base_r = 32.0 * (1.0 - rim_t) + 70.0 * rim_t
+            let base_g = 25.0 * (1.0 - rim_t) + 54.0 * rim_t
+            let base_b = 34.0 * (1.0 - rim_t) + 74.0 * rim_t
+
+            let m_cov = hits[row_off + c.to_u64()].to_f64() * inv_ss2
+            let fin_r = std.f64.min(255.0, std.f64.max(0.0, std.f64.round(base_r * (1.0 - m_cov) + 255.0 * m_cov))).to_u8()
+            let fin_g = std.f64.min(255.0, std.f64.max(0.0, std.f64.round(base_g * (1.0 - m_cov) + 69.0 * m_cov))).to_u8()
+            let fin_b = std.f64.min(255.0, std.f64.max(0.0, std.f64.round(base_b * (1.0 - m_cov) + 97.0 * m_cov))).to_u8()
+            let fin_a = std.f64.min(255.0, std.f64.max(0.0, std.f64.round(tile_cov * 255.0))).to_u8()
+
+            let idx = (row_off + c.to_u64()) * 4
+            out[idx] = fin_r
+            out[idx + 1] = fin_g
+            out[idx + 2] = fin_b
+            out[idx + 3] = fin_a
+        }
+    }
+
+    let img = image.Image { w: eff, h: eff, pixels: move pixels }
+    (try image.png_encode(img)).ok() ?? []
+}

@@ -1381,4 +1381,81 @@ int32_t bglyph_copy_clipboard_utf8(const uint8_t *ptr, size_t len) {
 #endif
 }
 
+#ifdef _WIN32
+typedef struct {
+    HICON hBig;
+    HICON hSmall;
+    int count;
+} BglyphWinIconCtx;
+
+static HICON g_bglyph_win_hicon_big = NULL;
+static HICON g_bglyph_win_hicon_small = NULL;
+
+static BOOL CALLBACK bglyph_win_set_icon_enum_cb(HWND hwnd, LPARAM lParam) {
+    BglyphWinIconCtx *ctx = (BglyphWinIconCtx *)lParam;
+    if (IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == NULL) {
+        if (ctx->hBig != NULL) {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ctx->hBig);
+        }
+        if (ctx->hSmall != NULL) {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ctx->hSmall);
+        }
+        ctx->count += 1;
+    }
+    return TRUE;
+}
+#endif
+
+int32_t bglyph_set_app_icon_png(
+    const uint8_t *big_ptr,
+    size_t big_len,
+    const uint8_t *small_ptr,
+    size_t small_len
+) {
+#ifdef _WIN32
+    if (!big_ptr || big_len == 0) {
+        return 0;
+    }
+    if (g_bglyph_win_hicon_big == NULL) {
+        g_bglyph_win_hicon_big = CreateIconFromResourceEx(
+            (PBYTE)big_ptr,
+            (DWORD)big_len,
+            TRUE,
+            0x00030000,
+            64,
+            64,
+            LR_DEFAULTCOLOR
+        );
+    }
+    if (g_bglyph_win_hicon_small == NULL) {
+        const uint8_t *sp = (small_ptr && small_len > 0) ? small_ptr : big_ptr;
+        size_t sl = (small_ptr && small_len > 0) ? small_len : big_len;
+        g_bglyph_win_hicon_small = CreateIconFromResourceEx(
+            (PBYTE)sp,
+            (DWORD)sl,
+            TRUE,
+            0x00030000,
+            16,
+            16,
+            LR_DEFAULTCOLOR
+        );
+    }
+    if (g_bglyph_win_hicon_big == NULL && g_bglyph_win_hicon_small == NULL) {
+        return 0;
+    }
+    BglyphWinIconCtx ctx;
+    ctx.hBig = g_bglyph_win_hicon_big;
+    ctx.hSmall = g_bglyph_win_hicon_small;
+    ctx.count = 0;
+    EnumThreadWindows(GetCurrentThreadId(), bglyph_win_set_icon_enum_cb, (LPARAM)&ctx);
+    return ctx.count > 0 ? 1 : 0;
+#else
+    (void)big_ptr;
+    (void)big_len;
+    (void)small_ptr;
+    (void)small_len;
+    return 1;
+#endif
+}
+
 #endif /* !__APPLE__ */

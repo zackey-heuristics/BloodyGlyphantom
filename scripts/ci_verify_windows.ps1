@@ -416,6 +416,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $PkgRoot "licenses") | Out-Null
 
     Copy-Item -LiteralPath $BglyphExe -Destination (Join-Path $PkgRoot "bglyph.exe")
+    Copy-Item -LiteralPath (Join-Path $RootDir "assets\icons\bglyph.ico") -Destination (Join-Path $PkgRoot "bglyph.ico")
     Copy-Item -LiteralPath (Join-Path $RootDir "assets\sample\BIZUDGothic-Regular.ttf") -Destination (Join-Path $PkgRoot "assets\sample\")
     Copy-Item -LiteralPath (Join-Path $RootDir "assets\sample\OFL.txt") -Destination (Join-Path $PkgRoot "assets\sample\")
     Copy-Item -LiteralPath (Join-Path $RootDir "LICENSE") -Destination (Join-Path $PkgRoot "LICENSE")
@@ -424,13 +425,16 @@ try {
     Copy-Item -LiteralPath (Join-Path $RootDir "third_party\libsodium\LICENSE") -Destination (Join-Path $PkgRoot "licenses\libsodium-ISC-LICENSE.txt")
     Copy-Item -LiteralPath (Join-Path $RootDir "README.md") -Destination (Join-Path $PkgRoot "README.md")
     Copy-Item -LiteralPath (Join-Path $RootDir "README.ja.md") -Destination (Join-Path $PkgRoot "README.ja.md")
+    $PkgLogoDir = Join-Path $PkgRoot "BloodyGlyphantom-Logo-Kit"
+    New-Item -ItemType Directory -Force -Path $PkgLogoDir | Out-Null
+    Copy-Item -Path (Join-Path $RootDir "BloodyGlyphantom-Logo-Kit\*.svg") -Destination $PkgLogoDir
     $PkgDocsDir = Join-Path $PkgRoot "docs"
     New-Item -ItemType Directory -Force -Path $PkgDocsDir | Out-Null
     Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.md")
     Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.ja.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.ja.md")
     $PkgBrowserDir = Join-Path $PkgRoot "examples\browser-unlocker"
     New-Item -ItemType Directory -Force -Path $PkgBrowserDir | Out-Null
-    foreach ($Bf in @("bgat-unlocker.js", "bglyph-shaper.js", "tokens.css", "styles.css", "index.html", "README.md")) {
+    foreach ($Bf in @("bgat-unlocker.js", "bglyph-shaper.js", "favicon.svg", "tokens.css", "styles.css", "index.html", "README.md")) {
         Copy-Item -LiteralPath (Join-Path $RootDir "examples\browser-unlocker\$Bf") -Destination (Join-Path $PkgBrowserDir $Bf)
     }
 

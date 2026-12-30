@@ -85,11 +85,25 @@ a:focus-visible,
 .topbar {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-md);
   padding-bottom: var(--space-md);
   border-bottom: var(--rule-bar) solid var(--color-ink);
+}
+
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 2.5rem;
+  height: 2.5rem;
+  flex: 0 0 auto;
+  color: var(--color-accent);
 }
 
 .topbar-title-group {

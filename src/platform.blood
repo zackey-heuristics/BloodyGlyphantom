@@ -19,6 +19,7 @@ pub shareable extern service PlatformSys {
         mut out_buf: [u8],
     ) -> i32 = "bglyph_dialog_save_path"
     fn copy_clipboard_utf8(text: [u8]) -> i32 = "bglyph_copy_clipboard_utf8"
+    fn set_app_icon_png(big_png: [u8], small_png: [u8]) -> i32 = "bglyph_set_app_icon_png"
     fn path_is_symlink_or_reparse(path: [u8]) -> i32 = "bglyph_path_is_symlink_or_reparse"
     fn crypto_init() -> i32 = "bglyph_crypto_init"
     fn crypto_version(mut out_buf: [u8]) -> i32 = "bglyph_crypto_version"
@@ -99,6 +100,11 @@ pub enum PlatformError {
 
 pub fn has_coretext() -> bool needs { PlatformSys } {
     PlatformSys.has_coretext() == 1
+}
+
+pub fn set_process_app_icon_png(big_png: [u8], small_png: [u8]) -> bool needs { PlatformSys } {
+    if big_png.is_empty() { return false }
+    PlatformSys.set_app_icon_png(big_png, small_png) == 1
 }
 
 /// Returns true when an in-process native shaper + rasterizer is compiled in

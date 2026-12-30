@@ -33,6 +33,9 @@ fi
 if [ -f "assets/sample/OFL.txt" ]; then
     cp "assets/sample/OFL.txt" "$APP_DIR/Contents/Resources/assets/sample/"
 fi
+if [ -f "assets/icons/AppIcon.icns" ]; then
+    cp "assets/icons/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 cat << 'EOF' > "$APP_DIR/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -50,6 +53,10 @@ cat << 'EOF' > "$APP_DIR/Contents/Info.plist"
     <string>BloodyGlyphantom</string>
     <key>CFBundleExecutable</key>
     <string>BloodyGlyphantom</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.bloodyglyphantom.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -9,10 +9,10 @@
   --color-muted: oklch(38% 0.016 245);
   --color-rule: oklch(73% 0.013 240);
   --color-rule-2: oklch(32% 0.018 240);
-  --color-accent: oklch(45% 0.180 350);
-  --color-accent-2: oklch(37% 0.160 350);
+  --color-accent: oklch(49% 0.202 16);
+  --color-accent-2: oklch(41% 0.182 16);
   --color-accent-ink: oklch(97% 0.006 245);
-  --color-focus: oklch(46% 0.190 350);
+  --color-focus: oklch(49% 0.202 16);
   --color-ok-ink: oklch(29% 0.095 155);
   --color-ok-bg: oklch(90% 0.028 155);
   --color-err-ink: oklch(34% 0.145 25);

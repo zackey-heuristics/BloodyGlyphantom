@@ -548,14 +548,21 @@ cp "$BGLYPH_BIN" "$PKG_ROOT/bglyph"
 chmod +x "$PKG_ROOT/bglyph"
 
 if [ "$OS_NAME" = "Darwin" ] && [ -d "$STAGE_BUILD/BloodyGlyphantom.app" ]; then
+    test -f "$STAGE_BUILD/BloodyGlyphantom.app/Contents/Resources/AppIcon.icns"
     cp -R "$STAGE_BUILD/BloodyGlyphantom.app" "$PKG_ROOT/"
     chmod +x "$PKG_ROOT/BloodyGlyphantom.app/Contents/MacOS/BloodyGlyphantom"
     chmod +x "$PKG_ROOT/BloodyGlyphantom.app/Contents/MacOS/bglyph-bin"
 fi
 
-if [ "$OS_NAME" = "Linux" ] && [ -n "${WGPU_NATIVE_PREFIX:-}" ] && [ -f "$WGPU_NATIVE_PREFIX/lib/libwgpu_native.so" ]; then
-    mkdir -p "$PKG_ROOT/lib"
-    cp "$WGPU_NATIVE_PREFIX/lib/libwgpu_native.so" "$PKG_ROOT/lib/"
+if [ "$OS_NAME" = "Linux" ]; then
+    mkdir -p "$PKG_ROOT/share/icons/hicolor/256x256/apps" "$PKG_ROOT/share/icons/hicolor/scalable/apps" "$PKG_ROOT/share/applications"
+    cp "$ROOT_DIR/assets/icons/bglyph-icon-256.png" "$PKG_ROOT/share/icons/hicolor/256x256/apps/bglyph.png"
+    cp "$ROOT_DIR/BloodyGlyphantom-Logo-Kit/BloodyGlyphantom-Mark.svg" "$PKG_ROOT/share/icons/hicolor/scalable/apps/bglyph.svg"
+    cp "$ROOT_DIR/assets/icons/BloodyGlyphantom.desktop" "$PKG_ROOT/share/applications/"
+    if [ -n "${WGPU_NATIVE_PREFIX:-}" ] && [ -f "$WGPU_NATIVE_PREFIX/lib/libwgpu_native.so" ]; then
+        mkdir -p "$PKG_ROOT/lib"
+        cp "$WGPU_NATIVE_PREFIX/lib/libwgpu_native.so" "$PKG_ROOT/lib/"
+    fi
 fi
 
 cp "$ROOT_DIR/assets/sample/BIZUDGothic-Regular.ttf" "$PKG_ROOT/assets/sample/"
@@ -566,12 +573,15 @@ cp "$ROOT_DIR/third_party/quirc/LICENSE" "$PKG_ROOT/licenses/quirc-ISC-LICENSE.t
 cp "$ROOT_DIR/third_party/libsodium/LICENSE" "$PKG_ROOT/licenses/libsodium-ISC-LICENSE.txt"
 cp "$ROOT_DIR/README.md" "$PKG_ROOT/README.md"
 cp "$ROOT_DIR/README.ja.md" "$PKG_ROOT/README.ja.md"
+mkdir -p "$PKG_ROOT/BloodyGlyphantom-Logo-Kit"
+cp "$ROOT_DIR"/BloodyGlyphantom-Logo-Kit/*.svg "$PKG_ROOT/BloodyGlyphantom-Logo-Kit/"
 mkdir -p "$PKG_ROOT/docs"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.md" "$PKG_ROOT/docs/"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.ja.md" "$PKG_ROOT/docs/"
 mkdir -p "$PKG_ROOT/examples/browser-unlocker"
 cp "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$PKG_ROOT/examples/browser-unlocker/"
+cp "$ROOT_DIR/examples/browser-unlocker/favicon.svg" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/tokens.css" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/styles.css" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/index.html" "$PKG_ROOT/examples/browser-unlocker/"

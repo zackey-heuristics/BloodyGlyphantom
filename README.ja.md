@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./BloodyGlyphantom-Logo-Kit/BloodyGlyphantom-Dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./BloodyGlyphantom-Logo-Kit/BloodyGlyphantom.svg">
+    <img alt="BloodyGlyphantom" src="./BloodyGlyphantom-Logo-Kit/BloodyGlyphantom.svg" width="640">
+  </picture>
+</p>
+
 # BloodyGlyphantom（ブラッディグリファントム / `bglyph`）
 
 [English README (README.md)](./README.md) | [物語・ARG サイト組み込みマニュアル (docs/STORY_EMBEDDING_GUIDE.ja.md)](./docs/STORY_EMBEDDING_GUIDE.ja.md) | [AI エージェント向け提案ガイド (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [設計・プロファイリング記録 (docs/DESIGN.md)](./docs/DESIGN.md)

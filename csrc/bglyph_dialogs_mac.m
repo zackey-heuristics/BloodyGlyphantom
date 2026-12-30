@@ -212,3 +212,46 @@ int32_t bglyph_copy_clipboard_utf8(const uint8_t *ptr, size_t len) {
         return ok ? 1 : 0;
     }
 }
+
+int32_t bglyph_set_app_icon_png(
+    const uint8_t *big_ptr,
+    size_t big_len,
+    const uint8_t *small_ptr,
+    size_t small_len
+) {
+    (void)small_ptr;
+    (void)small_len;
+    if (!big_ptr || big_len == 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        if (NSApp == nil) {
+            return 0;
+        }
+        /* If running inside BloodyGlyphantom.app with CFBundleIconFile, macOS already owns AppIcon.icns */
+        id bundleIcon = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIconFile"];
+        if (bundleIcon != nil) {
+            return 1;
+        }
+        NSData *pngData = [NSData dataWithBytes:big_ptr length:big_len];
+        if (pngData == nil) {
+            return 0;
+        }
+        __block BOOL applied = NO;
+        dispatch_block_t setBlock = ^{
+            @autoreleasepool {
+                NSImage *img = [[NSImage alloc] initWithData:pngData];
+                if (img != nil && NSApp != nil) {
+                    [NSApp setApplicationIconImage:img];
+                    applied = YES;
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            setBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), setBlock);
+        }
+        return applied ? 1 : 0;
+    }
+}

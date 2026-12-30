@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./BloodyGlyphantom-Logo-Kit/BloodyGlyphantom-Dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./BloodyGlyphantom-Logo-Kit/BloodyGlyphantom.svg">
+    <img alt="BloodyGlyphantom" src="./BloodyGlyphantom-Logo-Kit/BloodyGlyphantom.svg" width="640">
+  </picture>
+</p>
+
 # BloodyGlyphantom (`bglyph`)
 
 [日本語の説明書はこちら (README.ja.md)](./README.ja.md) | [Story & ARG Web Embedding Manual (docs/STORY_EMBEDDING_GUIDE.md)](./docs/STORY_EMBEDDING_GUIDE.md) | [AI Agent Proposal Guide (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [Architecture & Profiling Log (docs/DESIGN.md)](./docs/DESIGN.md)

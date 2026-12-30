@@ -556,3 +556,20 @@ test "instant_segments switches output kind on primary Mouse-Down without double
         assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, extra_json: [] }
     }
 }
+
+test "rasterizes brand mark RGBA and PNG app icons from Logo Kit geometry" {
+    let (mw, mh, mrgba) = bglyph.brand_icon.render_topbar_mark_rgba(56)
+    assert mw == 56 && mh == 56 && mrgba.len() == 56 * 56 * 4
+    let non_transparent: u64 = 0
+    for i in 0..(56u64 * 56u64) {
+        if mrgba[i * 4 + 3] > 0 {
+            non_transparent += 1
+        }
+    }
+    assert non_transparent > 600 && non_transparent < 2600
+
+    let png128 = bglyph.brand_icon.render_app_tile_png(128, false)
+    let png32 = bglyph.brand_icon.render_app_tile_png(32, true)
+    assert png128.len() > 200 && png128[0] == 0x89 && png128[1] == 0x50 && png128[2] == 0x4E && png128[3] == 0x47
+    assert png32.len() > 100 && png32[0] == 0x89 && png32[1] == 0x50 && png32[2] == 0x4E && png32[3] == 0x47
+}

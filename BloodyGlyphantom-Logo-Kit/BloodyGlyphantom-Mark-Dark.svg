@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="-8 -6 112 112" role="img" aria-label="BloodyGlyphantom">
+  <title>BloodyGlyphantom</title>
+  <desc>A capital B with a ghost in its upper counter and a drop in its lower counter.</desc>
+  <path d="M0 0H54C76 0 89 9 89 25C89 36 83 43 74 46C88 49 96 58 96 72C96 90 81 100 59 100H0V94C8 93 10 91 10 84V16C10 9 8 7 0 6ZM32 59V35C32 23 40 15 51 15C62 15 70 23 70 35V59L60.5 52L51 59L41.5 52ZM44 27.5a4.2 7.5 0 1 0 0 15a4.2 7.5 0 1 0 0 -15Z M58 27.5a4.2 7.5 0 1 0 0 15a4.2 7.5 0 1 0 0 -15ZM51 65C54 70 60 75 60 80C60 85.5 56 89 51 89C46 89 42 85.5 42 80C42 75 48 70 51 65Z" fill="#FF4561" fill-rule="evenodd"/>
+</svg>
