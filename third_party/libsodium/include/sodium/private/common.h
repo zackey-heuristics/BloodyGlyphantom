@@ -232,20 +232,22 @@ xor_buf(unsigned char *out, const unsigned char *in, size_t n)
 #  include <intrin.h>
 
 #  define HAVE_INTRIN_H    1
-#  define HAVE_MMINTRIN_H  1
-#  define HAVE_EMMINTRIN_H 1
-#  define HAVE_PMMINTRIN_H 1
-#  define HAVE_TMMINTRIN_H 1
-#  define HAVE_SMMINTRIN_H 1
-#  define HAVE_AVXINTRIN_H 1
-#  if _MSC_VER >= 1600
-#   define HAVE_WMMINTRIN_H 1
-#  endif
-#  if _MSC_VER >= 1700 && defined(_M_X64)
-#   define HAVE_AVX2INTRIN_H 1
-#  endif
-#  if _MSC_VER >= 1910 && defined(_M_X64)
-#   define HAVE_AVX512FINTRIN_H 1
+#  if !defined(SODIUM_PORTABLE_REF_ONLY)
+#   define HAVE_MMINTRIN_H  1
+#   define HAVE_EMMINTRIN_H 1
+#   define HAVE_PMMINTRIN_H 1
+#   define HAVE_TMMINTRIN_H 1
+#   define HAVE_SMMINTRIN_H 1
+#   define HAVE_AVXINTRIN_H 1
+#   if _MSC_VER >= 1600
+#    define HAVE_WMMINTRIN_H 1
+#   endif
+#   if _MSC_VER >= 1700 && defined(_M_X64)
+#    define HAVE_AVX2INTRIN_H 1
+#   endif
+#   if _MSC_VER >= 1910 && defined(_M_X64)
+#    define HAVE_AVX512FINTRIN_H 1
+#   endif
 #  endif
 
 # elif defined(_M_ARM64)
@@ -256,7 +258,9 @@ xor_buf(unsigned char *out, const unsigned char *in, size_t n)
 #  ifndef __ARM_NEON
 #   define __ARM_NEON 1
 #  endif
-#  define HAVE_ARMCRYPTO 1
+#  if !defined(SODIUM_PORTABLE_REF_ONLY)
+#   define HAVE_ARMCRYPTO 1
+#  endif
 
 # endif /* _MSC_VER */
 

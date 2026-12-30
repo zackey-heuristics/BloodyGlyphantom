@@ -71,7 +71,7 @@ run_logged "$BLOOD_CMD" check
 CURRENT_STAGE="1/6 blood lint"
 run_logged "$BLOOD_CMD" lint
 CURRENT_STAGE="1/6 blood test"
-run_logged "$BLOOD_CMD" test
+run_logged "$BLOOD_CMD" test --timeout 120
 cp "$STAGE_LOG" "$ARTIFACT_OUT_DIR/test-$ARTIFACT_ID.log"
 
 # 2. Build native binary (and macOS .app bundle on Darwin)

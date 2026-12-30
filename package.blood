@@ -92,8 +92,10 @@ Package {
                 "third_party/libsodium/include/sodium"
             ]
             c_flags: [
+                "-O2"
                 "-DSODIUM_STATIC=1"
                 "-DCONFIGURED=1"
+                "-DSODIUM_PORTABLE_REF_ONLY=1"
             ]
         }
         macos: Link {

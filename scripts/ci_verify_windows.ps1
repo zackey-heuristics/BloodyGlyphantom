@@ -91,7 +91,7 @@ try {
     Write-Host $Chk.StdOut
     $Lnt = Invoke-Native -Exe $BloodResolved -ArgList @("lint")
     Write-Host "blood lint passed (0 warnings/errors)"
-    $Tst = Invoke-Native -Exe $BloodResolved -ArgList @("test")
+    $Tst = Invoke-Native -Exe $BloodResolved -ArgList @("test", "--timeout", "120")
     $TestCombined = ($Tst.StdOut + "`n" + $Tst.StdErr).Trim()
     Set-Content -LiteralPath (Join-Path $ArtifactOutDir "test-$ArtifactId.log") -Value $TestCombined -Encoding utf8NoBOM
     Write-Host $Tst.StdOut
