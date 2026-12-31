@@ -820,10 +820,12 @@ pub fn split_partition(
 /// Places both layers on the same grid lines. Both glyphs keep a positive advance width; the second one
 /// is drawn to the left of its own origin by the advance of the first, so that two separately shaped
 /// words land exactly on top of each other. Without `width_em` the drawing is `default_height_em` high.
+/// It is centred on the line, except that `below_share` of its height (further lines of text) hangs below.
 pub fn place_overlay_layers(
     move layers: OverlayLayers,
     width_em_opt: Option<f64>,
     default_height_em: f64,
+    below_share: f64,
     upem: u16,
     ascent: i16,
     descent: i16,
@@ -853,7 +855,8 @@ pub fn place_overlay_layers(
     let total_adv = seg_adv_i64 * 2
     let origin0: i64 = (total_adv - pat_w) / 2
     let origin1: i64 = origin0 - seg_adv_i64
-    let y_top: i64 = desc + (box_h + pat_h) / 2
+    let on_line_h = pat_h - std.f64.round(pat_h.to_f64() * below_share).to_i64()
+    let y_top: i64 = desc + (box_h + on_line_h) / 2
     check_box(origin0, y_top, pat_w, pat_h)?
     check_box(origin1, y_top, pat_w, pat_h)?
 

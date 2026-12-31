@@ -192,7 +192,7 @@ test "02-overlay: 2x2 subcell visual cryptography invariant (2-of-4 per plane, 2
             217015u32,
             true, // light-on-dark
         ) else { assert false; return }
-        let ov_res = match try bglyph.contour.place_overlay_layers(move layers, .Some(1.875), 0.85, 2048, 1802, -246) {
+        let ov_res = match try bglyph.contour.place_overlay_layers(move layers, .Some(1.875), 0.85, 0.0, 2048, 1802, -246) {
             .Ok(r) => r,
             .Err(_) => { assert false; return },
         }

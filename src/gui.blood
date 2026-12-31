@@ -461,6 +461,15 @@ pub enum Msg {
     SetRuleInput { text: str }
     SetRuleOutputKind { kind_idx: u64 }
     SetRuleTextValue { text: str }
+    EditTextLine { line: u64, change: ui.FieldChange }
+    /// Enter: starts a new line at the caret.
+    BreakTextLine { line: u64 }
+    /// Joins a line to the one before it.
+    JoinTextLine { line: u64 }
+    AddTextLine
+    RemoveTextLine { line: u64 }
+    /// Moves the caret to another line, keeping its place in the line.
+    FocusTextLine { from: u64, to: u64 }
     SetRuleImagePath { text: str }
     PickRuleImageDialog
     SetRuleThreshold { val: f32 }
@@ -1118,6 +1127,8 @@ pub struct GuiState {
     pub preview_mode: u64 // 0 = Try Phrase, 1 = Paste Manuscript
     pub preview_word: str
     pub manuscript_lines: Vec<str>
+    /// The text of the selected word as it is being edited, line by line.
+    pub text_lines: TextLinesEditor
     pub preview_run_mode: u64 // 0 = Natural, 1 = Split Segments, 2 = Isolated Segment, 3 = Near-Miss / Custom
     pub preview_isolated_idx: u64
     pub preview_custom_segments: Vec<str>
@@ -1264,6 +1275,79 @@ pub fn default_empty_project() -> bglyph.model.Project {
         attachments: [],
         extra_json: [],
     }
+}
+
+/// The input fields of a text output: one per line, each with its own caret. Fields of the UI library
+/// hold a single line, so Enter, Backspace, and the arrow keys move between them like in a text box.
+pub struct TextLinesEditor {
+    pub fields: Vec<ui.TextField>
+    /// Where the caret really is. The UI library reports it with an edit only, not when the arrow keys
+    /// or the mouse move it, so the main loop looks it up (see `note_text_caret`).
+    pub caret: Option<TextCaret>
+    /// Never used twice, so that an edit made for replaced fields cannot reach the new ones.
+    priv next_rev: u64
+}
+
+/// The caret or selection in the field with the id `field`, in bytes.
+@derive(Eq, Show, Copy)
+pub struct TextCaret {
+    pub field: ui.Id
+    pub anchor: u64
+    pub at: u64
+}
+
+pub fn TextLinesEditor.new() -> TextLinesEditor {
+    TextLinesEditor { fields: [], caret: .None, next_rev: 1 }
+}
+
+pub fn TextLinesEditor.text(e: view TextLinesEditor) -> str {
+    let out = ""
+    for i in 0..e.fields.len() {
+        if i > 0 { out.push("\n") }
+        out.push(e.fields[i].value)
+    }
+    out
+}
+
+priv fn TextLinesEditor.new_field(mut e: TextLinesEditor, line: str, caret: u64) -> ui.TextField {
+    let f = ui.TextField { rev: e.next_rev }
+    e.next_rev += 1_000_000
+    f.set(line.clone())
+    f.select(caret, caret)
+    f
+}
+
+/// Shows `text`. Fields that already do keep their carets.
+priv fn TextLinesEditor.show(mut e: TextLinesEditor, text: str) {
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    if !e.fields.is_empty() && e.text() == clean { return }
+    let fields: Vec<ui.TextField> = []
+    for line in clean.split("\n") { fields.push(e.new_field(line, line.len())) }
+    e.fields = move fields
+}
+
+/// Starts a new line at the caret of `line`. Returns whether there was such a line.
+priv fn TextLinesEditor.break_line(mut e: TextLinesEditor, line: u64) -> bool {
+    if line >= e.fields.len() { return false }
+    let text = e.fields[line].value.clone()
+    let sel = e.fields[line].selection
+    let head: str = text[0..sel.start()]
+    let tail: str = text[sel.end()..text.len()]
+    e.fields[line] = e.new_field(head, head.len())
+    let next = e.new_field(tail, 0)
+    let _ = try e.fields.insert(line + 1, move next)
+    true
+}
+
+/// Appends `line` to the one before it, with the caret where they meet.
+priv fn TextLinesEditor.join_line(mut e: TextLinesEditor, line: u64) -> bool {
+    if line == 0 || line >= e.fields.len() { return false }
+    let head = e.fields[line - 1].value.clone()
+    let at = head.len()
+    head.push(e.fields[line].value)
+    e.fields[line - 1] = e.new_field(head, at)
+    let _ = try e.fields.remove(line)
+    true
 }
 
 pub fn sample_manuscript_lines() -> Vec<str> {
@@ -1529,6 +1613,7 @@ pub fn init_gui_state(
         preview_mode: 0,
         preview_word: "旧市庁舎 / warehouse / 第七倉庫",
         manuscript_lines: sample_manuscript_lines(),
+        text_lines: TextLinesEditor.new(),
         preview_run_mode: 0,
         preview_isolated_idx: 0,
         preview_custom_segments: [],
@@ -5318,6 +5403,61 @@ pub fn gui_update(
     std.sys.Fs,
     bglyph.platform.PlatformSys,
 } {
+    apply_msg(mut s, move msg, mut cmds)
+    show_selected_text(mut s)
+}
+
+/// Brings the line fields up to date with the selected word, whatever changed it.
+priv fn show_selected_text(mut s: GuiState) {
+    if s.selected_rule_idx < s.project.rules.len() {
+        if s.project.rules[s.selected_rule_idx].output is .Text { value, .. } {
+            s.text_lines.show(value)
+        }
+    }
+}
+
+priv fn text_line_id(s: view GuiState, line: u64) -> ui.Id {
+    let body_key = if s.viewport_w >= WIDE_LAYOUT_MIN_W { "wide_body" } else { "compact_body" }
+    ui.key("root").child(body_key).child("center_scroll").child("text_lines").child("line_$line").child("f")
+}
+
+/// Moves the keyboard to a line, with the caret where its field has it.
+priv fn focus_text_line(mut s: GuiState, line: u64, mut cmds: ui.Cmds<Msg>) {
+    s.text_lines.caret = .None
+    cmds.focus(text_line_id(s, line))
+}
+
+/// Remembers where the caret of the focused field is.
+pub fn note_text_caret(mut s: GuiState, scene: view ui.Scene<Msg>) {
+    s.text_lines.caret = if scene.eph.selection is .Some(sel) {
+        .Some(TextCaret { field: sel.field, anchor: sel.anchor.to_u64(), at: sel.head.to_u64() })
+    } else if scene.eph.caret is .Some(c) {
+        .Some(TextCaret { field: c.field, anchor: c.at.to_u64(), at: c.at.to_u64() })
+    } else {
+        .None
+    }
+}
+
+/// Moves the caret of a line's field to where it is on the screen.
+priv fn take_text_caret(mut s: GuiState, line: u64) {
+    let id = text_line_id(s, line)
+    if s.text_lines.caret is .Some(c) {
+        if c.field == id && line < s.text_lines.fields.len() {
+            let len = s.text_lines.fields[line].value.len()
+            s.text_lines.fields[line].select(std.num.min<u64>(c.anchor, len), std.num.min<u64>(c.at, len))
+        }
+    }
+}
+
+priv fn apply_msg(
+    mut s: GuiState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    bglyph.platform.PlatformSys,
+} {
     match move msg {
         .NoOp => {},
         .Quit => guard_unsaved_then(mut s, .Quit, mut cmds),
@@ -5911,7 +6051,7 @@ pub fn gui_update(
                 let cur_http_url: Option<str> = match cur_out {
                     .Url { value, .. } => if !value.is_empty() { .Some(value.clone()) } else { .None },
                     .Qr { value, .. } => if value.starts_with("https://") || value.starts_with("http://") { .Some(value.clone()) } else { .None },
-                    .Text { value, .. } => if value.starts_with("https://") || value.starts_with("http://") { .Some(value.clone()) } else { .None },
+                    .Text { value, .. } => if (value.starts_with("https://") || value.starts_with("http://")) && !value.contains("\n") { .Some(value.clone()) } else { .None },
                     _ => .None,
                 }
                 let new_content: bglyph.model.RuleOutput = match target_kind {
@@ -5983,6 +6123,77 @@ pub fn gui_update(
                     },
                     _ => {},
                 }
+            }
+        },
+        .EditTextLine { line, change } => {
+            show_selected_text(mut s)
+            if line < s.text_lines.fields.len() {
+                let op = change.operation
+                let sel = change.selection
+                let len = s.text_lines.fields[line].value.len()
+                // Deleting past the edge of a line joins it to its neighbor
+                if sel.is_empty() && op is .Backspace && sel.caret == 0 && line > 0 {
+                    apply_msg(mut s, .JoinTextLine { line }, mut cmds)
+                    return
+                }
+                if sel.is_empty() && op is .ForwardDelete && sel.caret == len && line + 1 < s.text_lines.fields.len() {
+                    apply_msg(mut s, .JoinTextLine { line: line + 1 }, mut cmds)
+                    return
+                }
+                let changed = s.text_lines.fields[line].apply_change(change) is .Changed
+                if changed {
+                    apply_msg(mut s, .SetRuleTextValue { text: s.text_lines.text() }, mut cmds)
+                } else if op is .Undo {
+                    // Nothing left to undo inside this line, so take back the last step of the project
+                    apply_msg(mut s, .UndoEdit, mut cmds)
+                } else if op is .Redo {
+                    apply_msg(mut s, .RedoEdit, mut cmds)
+                }
+            }
+        },
+        .BreakTextLine { line } => {
+            show_selected_text(mut s)
+            take_text_caret(mut s, line)
+            if s.text_lines.break_line(line) {
+                s.undo_group_tag = "" // every line break is a step of its own
+                apply_msg(mut s, .SetRuleTextValue { text: s.text_lines.text() }, mut cmds)
+                focus_text_line(mut s, line + 1, mut cmds)
+            }
+        },
+        .JoinTextLine { line } => {
+            show_selected_text(mut s)
+            if s.text_lines.join_line(line) {
+                s.undo_group_tag = ""
+                apply_msg(mut s, .SetRuleTextValue { text: s.text_lines.text() }, mut cmds)
+                focus_text_line(mut s, line - 1, mut cmds)
+            }
+        },
+        .AddTextLine => {
+            show_selected_text(mut s)
+            let n = s.text_lines.fields.len()
+            if n > 0 {
+                s.text_lines.caret = .None
+                let end = s.text_lines.fields[n - 1].value.len()
+                s.text_lines.fields[n - 1].select(end, end)
+                apply_msg(mut s, .BreakTextLine { line: n - 1 }, mut cmds)
+            }
+        },
+        .RemoveTextLine { line } => {
+            show_selected_text(mut s)
+            if s.text_lines.fields.len() > 1 && line < s.text_lines.fields.len() {
+                let _ = try s.text_lines.fields.remove(line)
+                s.undo_group_tag = ""
+                apply_msg(mut s, .SetRuleTextValue { text: s.text_lines.text() }, mut cmds)
+                focus_text_line(mut s, std.num.min<u64>(line, s.text_lines.fields.len() - 1), mut cmds)
+            }
+        },
+        .FocusTextLine { from, to } => {
+            show_selected_text(mut s)
+            take_text_caret(mut s, from)
+            if from < s.text_lines.fields.len() && to < s.text_lines.fields.len() {
+                let at = std.num.min<u64>(s.text_lines.fields[from].selection.caret, s.text_lines.fields[to].value.len())
+                s.text_lines.fields[to].select(at, at)
+                focus_text_line(mut s, to, mut cmds)
             }
         },
         .SetRuleImagePath { text } => {
@@ -8129,6 +8340,65 @@ priv fn format_byte_size(bytes: u64) -> str {
     }
 }
 
+/// Height of a line in an input field, in em of its font.
+const FIELD_LINE_EM: f32 = 1.5
+
+/// Measuring every start of a text costs its length squared. Beyond this many bytes, the characters
+/// are measured one by one instead.
+const MAX_MEASURED_PREFIX_BYTES: u64 = 24_000
+
+/// Where the characters of `value` begin and end, in points from the start of the line.
+priv fn character_stops(mut v: ui.View<Msg>, value: str, font: ui.Font) -> Vec<ui.authority.GlyphStop> {
+    let ends: Vec<u64> = []
+    let prefix_bytes: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        at = value.next_grapheme(at)
+        ends.push(at)
+        prefix_bytes += at
+    }
+    let stops: Vec<ui.authority.GlyphStop> = Vec.with_capacity(ends.len() + 1)
+    stops.push(ui.authority.GlyphStop { byte: 0, x: 0.0 })
+    if prefix_bytes <= MAX_MEASURED_PREFIX_BYTES {
+        for end in ends { stops.push(ui.authority.GlyphStop { byte: end, x: v.measure_text(value[0..end], font) }) }
+        return stops
+    }
+    let x: f32 = 0.0
+    let start: u64 = 0
+    for end in ends {
+        x += v.measure_text(value[start..end], font)
+        stops.push(ui.authority.GlyphStop { byte: end, x })
+        start = end
+    }
+    // Set together, characters can be slightly closer than one by one
+    let whole = v.measure_text(value, font)
+    if x > 0.0 && whole > 0.0 {
+        for i in 0..stops.len() { stops[i].x = stops[i].x * whole / x }
+    }
+    stops
+}
+
+/// Tells the field just declared where its characters are. Without this, the UI library takes them all
+/// for equally wide, and the caret, the selection and clicks are off in any text that mixes widths.
+priv fn place_characters(mut v: ui.View<Msg>, value: str, spec: ui.FieldSpec) {
+    if v.is_probe || v.request_consumed || v.request is .Some(_) || v.drag_request is .Some(_) || v.input_request is .Some(_) || v.reply is .Some(_) { return }
+    let n = v.fields.len()
+    if n == 0 || value.is_empty() { return }
+    let .Some(font) = spec.font else { return }
+    if v.fields[n - 1].id != v.last_id() || v.fields[n - 1].stop_count != 0 || v.fields[n - 1].value_len.to_u64() != value.len() { return }
+    let stops = character_stops(mut v, value, font)
+    v.fields[n - 1].first_stop = v.field_stops.len().to_u32()
+    v.fields[n - 1].stop_count = stops.len().to_u32()
+    for st in stops { v.field_stops.push(st) }
+}
+
+/// A single-line input field. Use this instead of `v.field`, which misplaces the caret.
+@inline
+priv fn input_field(mut v: ui.View<Msg>, key: str, label: str, value: str, spec: ui.FieldSpec, send: |move str| -> Msg) {
+    v.field(key, label, value, spec, send)
+    place_characters(mut v, value, spec)
+}
+
 priv fn themed_field_spec(
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
@@ -8140,6 +8410,7 @@ priv fn themed_field_spec(
 ) -> ui.FieldSpec {
     let bcol = if accent_border { th.crimson } else { th.border_strong }
     let bw: f32 = if accent_border { 1.4 } else { 1.0 }
+    let pad_y = std.f32.max(0.0, (h_pt - font_pt * FIELD_LINE_EM) * 0.5)
     let st = v.style(ui.Style {
         bg: .Some(th.input_bg),
         hover_bg: .Some(th.input_bg),
@@ -8151,7 +8422,8 @@ priv fn themed_field_spec(
         color: .Some(if filled { th.text } else { th.muted }),
         caret_ink: .Some(th.crimson),
         font: ui.Font.sized(font_pt, face),
-        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true },
+        // The caret and the selection fill what the padding leaves, so this makes them one line tall
+        pad: ui.Insets { left: 12.0, top: pad_y, right: 12.0, bottom: pad_y, specified: true },
     })
     ui.FieldSpec {
         w: .Fill,
@@ -8575,11 +8847,12 @@ priv fn gui_diag_message(s: view GuiState, diag: view bglyph.model.Diagnostic) -
         "OVERLAY_OVERHANG_NOTICE" => "gui.diag.overlay_wide",
         "REVEAL_SMALL_STENCIL_HINT" => "gui.diag.reveal_small",
         "IMAGE_ASSET_NOT_FOUND" => "gui.diag.image_missing",
+        "TEXT_LINES_BELOW" => "gui.diag.text_lines",
         _ => return diag.message.clone(),
     }
     for r in s.project.rules {
         if r.id == diag.rule_id {
-            return bglyph.i18n.fmt(s.lang, key, [truncate_display(r.input.clone(), 32)])
+            return bglyph.i18n.fmt(s.lang, key, [truncate_display(r.input.clone(), 32), "${blank_lines_under_word(s, r)}"])
         }
     }
     diag.message.clone()
@@ -8588,6 +8861,9 @@ priv fn gui_diag_message(s: view GuiState, diag: view bglyph.model.Diagnostic) -
 priv fn friendly_diag_title(code: str, lang: bglyph.i18n.Lang) -> str {
     if code == "KANJI_KANA_BLINK_RUN_HINT" || code == "MIXED_SCRIPT_RUN_WARNING" || code == "SEGMENT_INTERNAL_RUN_SPLIT_WARNING" {
         return if lang == .Ja { "反応しない環境があります" } else { "Does not work everywhere" }
+    }
+    if code == "TEXT_LINES_BELOW" {
+        return if lang == .Ja { "下の行を空けておいてください" } else { "Leave room below" }
     }
     if code == "SINGLE_CHAR_SEGMENT_COLLATERAL" || code == "OVERLAY_OVERHANG_NOTICE" || code == "REVEAL_INK_COLOR_NOTICE" || code == "REVEAL_SMALL_STENCIL_HINT" {
         return if lang == .Ja { "見え方についての注意" } else { "About how this looks" }
@@ -9548,7 +9824,8 @@ priv fn draw_step1_base_typeface(
                 v.col("s1_fam_grp", ui.Box { gap: 6.0 }) { mut v =>
                     v.text("s1_fam_lbl", bglyph.i18n.tr(lang, "gui.step1.family_label"), lbl_st)
                     let f_spec = themed_field_spec(mut v, th, 40.0, 14.0, ui.FACE_SEMIBOLD, false, !s.project.font.family.is_empty())
-                    v.field(
+                    input_field(
+                        mut v,
                         "family_f",
                         "Archive Seven",
                         s.project.font.family,
@@ -9774,7 +10051,7 @@ priv fn draw_rules_column(
         // Search only earns its space once the list is long (or a filter is active)
         if s.project.rules.len() > 8 || !s.search_query.is_empty() {
             let s_spec = themed_field_spec(mut v, th, 34.0, 12.5, 0u8, false, !s.search_query.is_empty())
-            v.field("search_f", bglyph.i18n.tr(lang, "gui.rules.search"), s.search_query, s_spec, { move q => .SetSearchQuery { text: move q } })
+            input_field(mut v, "search_f", bglyph.i18n.tr(lang, "gui.rules.search"), s.search_query, s_spec, { move q => .SetSearchQuery { text: move q } })
         }
 
         if total_filtered > VISIBLE_RULE_ROWS {
@@ -9885,7 +10162,7 @@ priv fn slider_with_field(
     let num_spec = ui.FieldSpec { w: .Fixed { pt: 104.0 }, h: base.h, font: base.font, style: base.style }
     let g = v.open_row("${key}_row", ui.Box { align: .End, gap: 10.0 })
     labeled_slider(mut v, key, label, "", value, spec, th, on_slide)
-    v.field("${key}_f", label, field_text, num_spec, on_text)
+    input_field(mut v, "${key}_f", label, field_text, num_spec, on_text)
     v.end(move g)
 }
 
@@ -10069,13 +10346,86 @@ priv fn shown_overlay_width_em(s: view GuiState, r: view bglyph.model.Rule) -> f
     }
     let .Some(lb) = s.light_base else { return 1.0 }
     let units: u64 = 0
-    for ch in value.chars() {
-        let u: u32 = ch
-        if (try lb.cmap.get(u)).ok() is .Some(gid) {
-            if gid.to_u64() < lb.h_advances.len() { units += lb.h_advances[gid.to_u64()].to_u64() }
+    for line in bglyph.drawing.text_lines(value) {
+        let line_units: u64 = 0
+        for ch in line.chars() {
+            let u: u32 = ch
+            if (try lb.cmap.get(u)).ok() is .Some(gid) {
+                if gid.to_u64() < lb.h_advances.len() { line_units += lb.h_advances[gid.to_u64()].to_u64() }
+            }
         }
+        units = std.num.max<u64>(units, line_units)
     }
     if units == 0 || lb.upem == 0 { 1.0 } else { units.to_f64() / lb.upem.to_f64() }
+}
+
+/// Empty lines the page needs under the word, as far as its text has several lines.
+pub fn blank_lines_under_word(s: view GuiState, r: view bglyph.model.Rule) -> u32 {
+    let .Text { value, composition, .. } = r.output else { return 0 }
+    let lines = bglyph.drawing.text_lines(value).len()
+    match composition {
+        .Some(.Reveal { .. }) => 0, // stays inside the characters it is hidden in
+        .Some(.Overlay { width_em: .Some(w), .. }) => {
+            bglyph.compiler.blank_lines_needed(lines, w.val() / std.f64.max(0.01, shown_overlay_width_em(s, r)))
+        },
+        _ => bglyph.compiler.blank_lines_needed(lines, 1.0),
+    }
+}
+
+/// The text a word turns into, one field per line.
+priv fn draw_text_lines_editor(s: view GuiState, mut v: ui.View<Msg>, th: GuiBrandTheme, muted_st: ui.StyleId) {
+    let lang = s.lang
+    let n = s.text_lines.fields.len()
+    v.col("text_lines", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..n {
+            let .Some(f) = s.text_lines.fields.get_view(i) else { continue }
+            let only = n == 1
+            let hint = if only { bglyph.i18n.tr(lang, "gui.editor.text_val") } else { bglyph.i18n.fmt(lang, "gui.text.line", ["${i + 1}"]) }
+            let spec = themed_field_spec(mut v, th, 42.0, 14.0, 0u8, false, !f.value.is_empty())
+            v.row("line_$i", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text_field("f", hint, f, spec, { move change => .EditTextLine { line: i, change: move change } })
+                place_characters(mut v, f.value, spec)
+                v.on_key(.Enter, ui.Mods {}, .BreakTextLine { line: i })
+                if i > 0 { v.on_key(.Up, ui.Mods {}, .FocusTextLine { from: i, to: i - 1 }) }
+                if i + 1 < n { v.on_key(.Down, ui.Mods {}, .FocusTextLine { from: i, to: i + 1 }) }
+                if !only {
+                    kit_btn(mut v, "del", bglyph.i18n.tr(lang, "gui.text.remove_line"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .RemoveTextLine { line: i })
+                }
+            }
+        }
+    }
+    v.row("text_lines_tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        kit_btn(mut v, "add", bglyph.i18n.tr(lang, "gui.text.add_line"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .AddTextLine)
+        v.text("hint", bglyph.i18n.tr(lang, "gui.text.enter_hint"), muted_st)
+    }
+}
+
+/// Tells that the lines after the first need free space below the word, with an example of both cases.
+priv fn draw_blank_lines_notice(s: view GuiState, r: view bglyph.model.Rule, mut v: ui.View<Msg>, th: GuiBrandTheme) {
+    let needed = blank_lines_under_word(s, r)
+    if needed == 0 { return }
+    let lang = s.lang
+    let (box_st, title_st, body_st) = alert_styles(mut v, false, th)
+    let good_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(th.ok) })
+    let bad_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(th.crimson) })
+    let word = truncate_display(r.input.clone(), 24)
+    v.col("blank_lines_box", ui.Box { gap: 5.0, style: box_st }) { mut v =>
+        v.text("t", "⚠ ${bglyph.i18n.fmt(lang, if needed == 1 { "gui.text.leave_one" } else { "gui.text.leave_more" }, ["$needed"])}", title_st)
+        v.text("why", bglyph.i18n.tr(lang, "gui.text.leave_why"), body_st)
+        v.row("examples", ui.Box { align: .Start, gap: 12.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("ok", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("hd", "✓ ${bglyph.i18n.tr(lang, "gui.text.example_ok")}", good_st)
+                v.text("a", word, body_st)
+                v.text("b", bglyph.i18n.fmt(lang, if needed == 1 { "gui.text.example_blank" } else { "gui.text.example_blanks" }, ["$needed"]), good_st)
+                v.text("c", bglyph.i18n.tr(lang, "gui.text.example_next"), body_st)
+            }
+            v.col("ng", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("hd", "✕ ${bglyph.i18n.tr(lang, "gui.text.example_ng")}", bad_st)
+                v.text("a", word, body_st)
+                v.text("c", bglyph.i18n.tr(lang, "gui.text.example_next"), body_st)
+            }
+        }
+    }
 }
 
 /// How the output appears, whatever it is: the drawing mode, where the word is split, and the
@@ -10389,7 +10739,7 @@ priv fn draw_composition_editor(
                 color_chip(mut v, "rv_ink_w", "#FFFFFF", 0xFFFFFF, ink_rgb == .Some(0xFFFFFF), th, .SetRuleRevealInkColor { text: "#FFFFFF" })
                 color_chip(mut v, "rv_ink_p", "#FAF7F2", 0xFAF7F2, ink_rgb == .Some(0xFAF7F2), th, .SetRuleRevealInkColor { text: "#FAF7F2" })
                 color_chip(mut v, "rv_ink_d", "#181A1F", 0x181A1F, ink_rgb == .Some(0x181A1F), th, .SetRuleRevealInkColor { text: "#181A1F" })
-                v.field("rv_ink_f", "#FFFFFF", ink_color, hex_spec, { move txt => .SetRuleRevealInkColor { text: move txt } })
+                input_field(mut v, "rv_ink_f", "#FFFFFF", ink_color, hex_spec, { move txt => .SetRuleRevealInkColor { text: move txt } })
             }
             v.text("rv_ink_hint", bglyph.i18n.tr(lang, "gui.comp.reveal_ink_hint"), muted_st)
         },
@@ -10441,7 +10791,7 @@ priv fn draw_rule_advanced_settings(
                         v.text("lbl", "「$seg_lbl」 $pct%", muted_st)
                         v.row("ctl", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                             kit_btn(mut v, "wm", "−", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 5.0 }, th, .AdjustRuleSliceWeight { seg_idx: si, delta: -2.0 })
-                            v.field("wf", bglyph.i18n.tr(lang, "gui.comp.weights_hd"), format_clean_em(w_val), num_spec, { move txt => .SetRuleSliceWeightText { seg_idx: si, text: move txt } })
+                            input_field(mut v, "wf", bglyph.i18n.tr(lang, "gui.comp.weights_hd"), format_clean_em(w_val), num_spec, { move txt => .SetRuleSliceWeightText { seg_idx: si, text: move txt } })
                             kit_btn(mut v, "wp", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 5.0 }, th, .AdjustRuleSliceWeight { seg_idx: si, delta: 2.0 })
                         }
                     }
@@ -10451,7 +10801,7 @@ priv fn draw_rule_advanced_settings(
             .Overlay { seed, .. } => {
                 v.row("ov_seed_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.text("l", bglyph.i18n.tr(lang, "gui.comp.overlay_seed"), sec_bold_st)
-                    v.field("ov_seed_f", "seed", "$seed", num_spec, { move txt => .SetRuleOverlaySeedText { text: move txt } })
+                    input_field(mut v, "ov_seed_f", "seed", "$seed", num_spec, { move txt => .SetRuleOverlaySeedText { text: move txt } })
                 }
                 kit_divider(mut v, "adv_div_ov", th)
             },
@@ -10494,7 +10844,7 @@ priv fn draw_rule_advanced_settings(
     v.row("id_meta_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
         v.text("id_lbl", bglyph.i18n.tr(lang, "gui.editor.id"), sec_bold_st)
         let id_spec = ui.FieldSpec { w: .Fixed { pt: 180.0 }, h: num_base.h, font: num_base.font, style: num_base.style }
-        v.field("rule_id_f", "rule_id", r.id, id_spec, { move txt => .SetRuleId { text: move txt } })
+        input_field(mut v, "rule_id_f", "rule_id", r.id, id_spec, { move txt => .SetRuleId { text: move txt } })
     }
     outline_button(mut v, "btn_load_prop_inline", bglyph.i18n.tr(lang, "gui.proposals.load"), th, 30.0, 12.0, .LoadProposalDialog)
 }
@@ -10737,7 +11087,8 @@ priv fn draw_preview_try_tools(
     if s.preview_mode != 0 {
         for li in 0..s.manuscript_lines.len() {
             let line_spec = themed_field_spec(mut v, th, 34.0, 12.5, 0u8, false, !s.manuscript_lines[li].is_empty())
-            v.field(
+            input_field(
+                mut v,
                 "ms_line_$li",
                 if lang == .Ja { "${li + 1}行目" } else { "Line ${li + 1}" },
                 s.manuscript_lines[li].clone(),
@@ -10747,7 +11098,7 @@ priv fn draw_preview_try_tools(
         }
     } else {
         let pv_spec = themed_field_spec(mut v, th, 36.0, 13.0, 0u8, false, !s.preview_word.is_empty())
-        v.field("pv_word_f", bglyph.i18n.tr(lang, "gui.preview.word_hint"), s.preview_word, pv_spec, { move txt => .SetPreviewWord { text: move txt } })
+        input_field(mut v, "pv_word_f", bglyph.i18n.tr(lang, "gui.preview.word_hint"), s.preview_word, pv_spec, { move txt => .SetPreviewWord { text: move txt } })
     }
 
     if s.preview_mode == 0 && (has_comp_rule || s.preview_run_mode != 0) {
@@ -10807,7 +11158,7 @@ priv fn draw_preview_try_tools(
                 }
             }
             let seg_spec = themed_field_spec(mut v, th, 34.0, 12.5, 0u8, false, !s.preview_custom_segments_input.is_empty())
-            v.field("pv_custom_segs_f", bglyph.i18n.tr(lang, "gui.preview.custom_segs"), s.preview_custom_segments_input, seg_spec, { move txt => .SetPreviewCustomSegmentsInput { text: move txt } })
+            input_field(mut v, "pv_custom_segs_f", bglyph.i18n.tr(lang, "gui.preview.custom_segs"), s.preview_custom_segments_input, seg_spec, { move txt => .SetPreviewCustomSegmentsInput { text: move txt } })
         }
         if !s.shaped_gid_summary.is_empty() {
             v.text("gid_s", truncate_chars(s.shaped_gid_summary.clone(), 54), muted_st)
@@ -10831,7 +11182,7 @@ priv fn draw_preview_try_tools(
         v.text("l", bglyph.i18n.tr(lang, "gui.preview.bg_custom"), muted_st)
         let hex_base = themed_field_spec(mut v, th, 30.0, 12.0, 0u8, false, !s.preview_bg_hex_input.is_empty())
         let hex_spec = ui.FieldSpec { w: .Fixed { pt: 96.0 }, h: hex_base.h, font: hex_base.font, style: hex_base.style }
-        v.field("bg_hex_f", "#RRGGBB", s.preview_bg_hex_input, hex_spec, { move txt => .SetPreviewBgCustomHex { text: move txt } })
+        input_field(mut v, "bg_hex_f", "#RRGGBB", s.preview_bg_hex_input, hex_spec, { move txt => .SetPreviewBgCustomHex { text: move txt } })
     }
 }
 
@@ -10888,7 +11239,7 @@ priv fn draw_editor_column(
             }
         }
         let trig_spec = themed_field_spec(mut v, th, 42.0, 15.0, ui.FACE_BOLD, true, !r.input.is_empty())
-        v.field("rule_in_f", bglyph.i18n.tr(lang, "gui.editor.trigger"), r.input, trig_spec, { move txt => .SetRuleInput { text: move txt } })
+        input_field(mut v, "rule_in_f", bglyph.i18n.tr(lang, "gui.editor.trigger"), r.input, trig_spec, { move txt => .SetRuleInput { text: move txt } })
         draw_rule_compat_strip(r, lang, mut v, th)
 
         // 2. What it turns into
@@ -10924,16 +11275,17 @@ priv fn draw_editor_column(
         }
         let val_spec = themed_field_spec(mut v, th, 42.0, 14.0, 0u8, false, val_filled)
         match r.output {
-            .Text { value, .. } => {
-                v.field("rule_txt_f", bglyph.i18n.tr(lang, "gui.editor.text_val"), value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
+            .Text { .. } => {
+                draw_text_lines_editor(s, mut v, th, muted_st)
+                draw_blank_lines_notice(s, r, mut v, th)
             },
             .Url { value, .. } => {
-                v.field("rule_url_f", "https://...", value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
+                input_field(mut v, "rule_url_f", "https://...", value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
                 v.text("rule_url_hint", bglyph.i18n.tr(lang, "gui.editor.url_hint"), muted_st)
             },
             .Image { path, threshold, .. } => {
                 v.row("img_pick_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.field("rule_img_f", bglyph.i18n.tr(lang, "gui.editor.img_path"), path, val_spec, { move txt => .SetRuleImagePath { text: move txt } })
+                    input_field(mut v, "rule_img_f", bglyph.i18n.tr(lang, "gui.editor.img_path"), path, val_spec, { move txt => .SetRuleImagePath { text: move txt } })
                     outline_button(mut v, "btn_pick_img", bglyph.i18n.tr(lang, "gui.editor.pick_asset"), th, 40.0, 14.0, .PickRuleImageDialog)
                 }
                 if s.stand_in_image_paths.contains(path) {
@@ -10956,7 +11308,7 @@ priv fn draw_editor_column(
                 )
             },
             .Qr { value, .. } => {
-                v.field("rule_qr_f", bglyph.i18n.tr(lang, "gui.editor.qr_val"), value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
+                input_field(mut v, "rule_qr_f", bglyph.i18n.tr(lang, "gui.editor.qr_val"), value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
             },
         }
 
@@ -10977,6 +11329,7 @@ priv fn draw_editor_column(
                 && diag.code != "SEGMENT_INTERNAL_RUN_SPLIT_WARNING"
                 && diag.code != "SEGMENT_KANJI_KANA_RUN_HINT"
                 && diag.code != "SEGMENT_SHARED"
+                && diag.code != "TEXT_LINES_BELOW"
                 && diag.code != "REVEAL_INK_COLOR_NOTICE" {
                 v.col("r_inline_hint_$di", ui.Box { style: hint_box_st }) { mut v =>
                     v.text("t", gui_diag_message(s, diag), muted_st)
@@ -11175,12 +11528,12 @@ priv fn draw_step3_sealed_attachments(
                             v.row("pa_fields_row", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
                                 v.col("pa_f_name", ui.Box { gap: 4.0 }) { mut v =>
                                     v.text("l", bglyph.i18n.tr(lang, "gui.att.name"), muted_st)
-                                    v.field("pa_name_f", "record.wav", att.name, themed_field_spec(mut v, th, 36.0, 13.0, 0u8, false, !att.name.is_empty()), { move txt => .SetSelectedProjectAttachmentName { text: move txt } })
+                                    input_field(mut v, "pa_name_f", "record.wav", att.name, themed_field_spec(mut v, th, 36.0, 13.0, 0u8, false, !att.name.is_empty()), { move txt => .SetSelectedProjectAttachmentName { text: move txt } })
                                 }
                                 v.col("pa_f_id", ui.Box { gap: 4.0 }) { mut v =>
                                     v.text("l", bglyph.i18n.tr(lang, "gui.att.id"), muted_st)
                                     v.row("id_r", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                                        v.field("pa_id_f", "item-01", att.id, f_spec, { move txt => .SetSelectedProjectAttachmentId { text: move txt } })
+                                        input_field(mut v, "pa_id_f", "item-01", att.id, f_spec, { move txt => .SetSelectedProjectAttachmentId { text: move txt } })
                                         if att.protection == .Passphrase && !is_neutral_item_id(att.id) {
                                             let sug = next_neutral_proj_attachment_id(s.project.attachments)
                                             outline_button(
@@ -11826,12 +12179,12 @@ priv fn draw_standalone_passphrase_modal(
 
         if m.action is .ReplaceProtectedSingle { replacement_file_path, name_override, .. } {
             v.text("sa_m_rep_src", if lang == .Ja { "新しいファイル：$replacement_file_path" } else { "New file: $replacement_file_path" }, muted_st)
-            v.field("sa_m_rep_name_f", if lang == .Ja { "取り出したときのファイル名（変える場合だけ）" } else { "New file name (optional)" }, name_override, themed_field_spec(mut v, th, 36.0, 13.0, 0u8, false, !name_override.is_empty()), { move txt => .SetStandaloneModalReplaceNameInput { text: move txt } })
+            input_field(mut v, "sa_m_rep_name_f", if lang == .Ja { "取り出したときのファイル名（変える場合だけ）" } else { "New file name (optional)" }, name_override, themed_field_spec(mut v, th, 36.0, 13.0, 0u8, false, !name_override.is_empty()), { move txt => .SetStandaloneModalReplaceNameInput { text: move txt } })
         }
 
         if needs_out_font {
             v.row("sa_m_out_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.field("sa_m_out_f", "output_font.ttf", m.out_font_path_input, out_spec, { move txt => .SetStandaloneModalOutFontInput { text: move txt } })
+                input_field(mut v, "sa_m_out_f", "output_font.ttf", m.out_font_path_input, out_spec, { move txt => .SetStandaloneModalOutFontInput { text: move txt } })
                 outline_button(mut v, "sa_m_pick_out", bglyph.i18n.tr(lang, "gui.att.pick_out"), th, 36.0, 12.0, .PickStandaloneModalOutFontDialog)
             }
         }
@@ -12072,7 +12425,7 @@ priv fn draw_standalone_detail_and_actions_pane(
 
     kit_heading(mut v, "sa_ext_hd", bglyph.i18n.tr(lang, "gui.sa.extract_hd"), th)
     v.row("sa_ext_dir_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        v.field("sa_ext_dir_f", "extracted_files", s.standalone_extract_dir_input, f_spec, { move txt => .SetStandaloneExtractDirInput { text: move txt } })
+        input_field(mut v, "sa_ext_dir_f", "extracted_files", s.standalone_extract_dir_input, f_spec, { move txt => .SetStandaloneExtractDirInput { text: move txt } })
         outline_button(mut v, "sa_pick_ext_dir", bglyph.i18n.tr(lang, "gui.att.pick_dir"), th, 36.0, 12.0, .PickStandaloneExtractDirDialog)
     }
     v.row("sa_ext_plan_btns", ui.Box { gap: 8.0 }) { mut v =>
@@ -12853,6 +13206,14 @@ priv fn run_desktop_gui_with_tasks(
                     "GUI_SMOKE_OK window=open preview_px=${state.preview_img_w}x${state.preview_img_h} ttf_builds=${state.perf_stats.ttf_builds} woff2_builds=${state.perf_stats.woff2_builds} renders=${state.perf_stats.preview_renders} standalone_entries=${state.standalone_entries.len()}\n",
                 ))
                 break
+            }
+
+            if runner.find_slot(.Main) is .Some(slot) {
+                let leased = runner.take_slot(slot)
+                if move leased is .Some(win) {
+                    note_text_caret(mut state, win.session.scene)
+                    runner.restore_slot(slot, move win)
+                }
             }
 
             let win_h: u64 = 0

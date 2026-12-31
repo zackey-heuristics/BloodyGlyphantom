@@ -42,6 +42,8 @@ pub struct PlannedLogicalRuleSummary {
     pub qr_modules: Option<u32>
     /// Side of one module in font units. Readers need a few pixels per module.
     pub qr_module_units: Option<f64>
+    /// Empty lines the page needs under this one, because a text of several lines hangs below it.
+    pub blank_lines_needed: u32
     pub segments: Vec<PlannedSegmentSummary>
 }
 
@@ -114,6 +116,7 @@ pub fn write_planned_rule_summary_json(mut w: std.json.Writer, s: view PlannedLo
             w.key("qrModuleUnits")
             bglyph.model.write_clean_json_num(mut w, bglyph.model.FiniteF64.from_f64(std.f64.round(mu * 1000.0) / 1000.0))
         }
+        if s.blank_lines_needed > 0 { w.field_u64("blankLinesNeeded", s.blank_lines_needed.to_u64()) }
         w.key("segments")
         w.array { mut w =>
             for seg in s.segments {
@@ -1061,6 +1064,8 @@ priv enum SubstActionSpec {
     LightOpaque { token: str }
     ReplaceWithOutline { outline: bglyph.contour.GlyphOutline }
     ExpandToBaseGids { dst_gids: Vec<u16> }
+    /// Several drawings set one after the other.
+    ExpandToOutlines { outlines: Vec<bglyph.contour.GlyphOutline> }
     RevealAdjustLast { last_base_gid: u16, adjusted_last_adv: u16 }
     RevealPrependStencil { stencil_outline: bglyph.contour.GlyphOutline, ink_rgb: u32 }
 }
@@ -1477,6 +1482,34 @@ priv fn register_and_allocate_unit(
                     }
                 }
             },
+            .ExpandToOutlines { outlines } => {
+                let parts: Vec<u16> = Vec.with_capacity(outlines.len())
+                for o in outlines {
+                    if alloc_appended_gid(
+                        mut reg.appended_glyphs, mut reg.next_gid, .SimpleOutline { outline: o.clone() },
+                        rule_id, field_path, mut diags,
+                    ) is .Some(gid) {
+                        rule_appended_ids.push(gid)
+                        parts.push(gid)
+                    }
+                }
+                if parts.len() == outlines.len() {
+                    if alloc_appended_gid(
+                        mut reg.appended_glyphs, mut reg.next_gid,
+                        .SimpleOutline { outline: bglyph.contour.empty_outline(reg.upem) },
+                        rule_id.clone(), field_path.clone(), mut diags,
+                    ) is .Some(mid_gid) {
+                        rule_appended_ids.push(mid_gid)
+                        if seg_gids.len() >= 2 {
+                            reg.multi_ligs.push(bglyph.ttf_minimal.LigRule { trigger_gids: seg_gids.clone(), target_gid: mid_gid })
+                        } else {
+                            reg.single_triggers.push((seg_gids[0], mid_gid))
+                        }
+                        target_gids = parts.clone()
+                        reg.multi_expansions.push(bglyph.ttf_minimal.ExpandRule { src_gid: mid_gid, dst_gids: move parts })
+                    }
+                }
+            },
             .RevealAdjustLast { last_base_gid, adjusted_last_adv } => {
                 if alloc_appended_gid(
                     mut reg.appended_glyphs,
@@ -1835,7 +1868,7 @@ priv fn output_signature(output: view bglyph.model.RuleOutput) -> str {
 
 priv fn output_label(output: view bglyph.model.RuleOutput) -> str {
     match output {
-        .Text { value, .. } => "text('$value')",
+        .Text { value, .. } => "text('${std.text.join(bglyph.drawing.text_lines(value), " / ")}')",
         .Url { value, .. } => "url('$value')",
         .Image { path, .. } => "image('$path')",
         .Qr { value, .. } => "qr('$value')",
@@ -1846,8 +1879,8 @@ priv fn output_label(output: view bglyph.model.RuleOutput) -> str {
 priv struct OutputContent {
     /// Whether the content can be drawn.
     usable: bool
-    /// The glyphs of a text or URL.
-    line_gids: Vec<u16>
+    /// The glyphs of a text or URL, line by line.
+    lines: Vec<Vec<u16>>
 }
 
 priv fn check_output_content(
@@ -1866,12 +1899,12 @@ priv fn check_output_content(
                 bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
             )
         }
-        return OutputContent { usable: safe, line_gids: [] }
+        return OutputContent { usable: safe, lines: [] }
     }
 
     let value_field = "$field_base.output.value"
     let value = match rule.output {
-        .Text { value, .. } => value.clone(),
+        .Text { value, .. } => std.text.join(bglyph.drawing.text_lines(value), "\n"),
         .Url { value, .. } => value.clone(),
         .Qr { value, .. } => value.clone(),
         .Image { .. } => "",
@@ -1882,10 +1915,10 @@ priv fn check_output_content(
             bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
             "",
         )
-        return OutputContent { usable: false, line_gids: [] }
+        return OutputContent { usable: false, lines: [] }
     }
     if rule.output is .Qr { .. } {
-        return OutputContent { usable: true, line_gids: [] }
+        return OutputContent { usable: true, lines: [] }
     }
     if rule.output is .Url { .. } && !value.starts_with("https://") && !value.starts_with("http://") {
         note(
@@ -1894,19 +1927,61 @@ priv fn check_output_content(
             "",
         )
     }
+    if rule.output is .Url { .. } && (value.contains("\n") || value.contains("\r")) {
+        note(
+            mut diags, .Error, "URL_HAS_LINE_BREAK", rule.id, value_field,
+            bglyph.i18n.fmt(lang, "diag.url_line_break", [rule.id.clone()]),
+            bglyph.i18n.tr(lang, "diag.url_line_break.fix"),
+        )
+        return OutputContent { usable: false, lines: [] }
+    }
     if cmap_opt is .Some(cm) {
-        if map_string_gids_with_cmap(cm, value, rule.id, value_field, false, lang, mut diags) is .Some(gids) {
-            if gids.len() <= MAX_EXPANSION_GLYPHS {
-                return OutputContent { usable: true, line_gids: gids }
+        let lines: Vec<Vec<u16>> = []
+        let total: u64 = 0
+        let complete = true
+        for line in value.split("\n") {
+            if map_string_gids_with_cmap(cm, line, rule.id, value_field, false, lang, mut diags) is .Some(gids) {
+                total += gids.len()
+                lines.push(move gids)
+            } else {
+                complete = false
             }
+        }
+        if complete && total <= MAX_EXPANSION_GLYPHS {
+            return OutputContent { usable: true, lines }
+        }
+        if complete {
             note(
                 mut diags, .Error, "OUTPUT_TEXT_TOO_LONG", rule.id, value_field,
-                bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${gids.len()}", "$MAX_EXPANSION_GLYPHS"]),
+                bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "$total", "$MAX_EXPANSION_GLYPHS"]),
                 bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
             )
         }
     }
-    OutputContent { usable: false, line_gids: [] }
+    OutputContent { usable: false, lines: [] }
+}
+
+/// Empty lines the page needs under a text of `lines` lines drawn `scale` times as large as it is set.
+pub fn blank_lines_needed(lines: u64, scale: f64) -> u32 {
+    if lines < 2 { return 0 }
+    // A scale slightly above 1 comes from rounding and still fits
+    std.f64.max(1.0, std.f64.ceil((lines - 1).to_f64() * scale - 0.1)).to_u32()
+}
+
+priv fn note_blank_lines(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    lines: u64,
+    needed: u32,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if needed == 0 { return }
+    note(
+        mut diags, .Info, "TEXT_LINES_BELOW", rule.id, "$field_base.output.value",
+        bglyph.i18n.fmt(lang, "diag.text_lines_below", [rule.id.clone(), "$lines", "$needed"]),
+        bglyph.i18n.fmt(lang, "diag.text_lines_below.fix", ["$needed"]),
+    )
 }
 
 priv fn empty_rule_summary(rule: view bglyph.model.Rule) -> PlannedLogicalRuleSummary {
@@ -1933,6 +2008,7 @@ priv fn empty_rule_summary(rule: view bglyph.model.Rule) -> PlannedLogicalRuleSu
         reveal_ink_color: .None,
         qr_modules: .None,
         qr_module_units: .None,
+        blank_lines_needed: 0,
         segments: [],
     }
 }
@@ -1955,7 +2031,7 @@ priv fn register_standard_rule(
     let appended_ids: Vec<u16> = []
     let base_gids: Vec<u16> = if input_gids is .Some(ig) { ig.clone() } else { [] }
     let orig_adv = sum_gids_advance(base_gids, h_advances, reg.upem)
-    let action_kind = if action is .ExpandToBaseGids { .. } { "text_expand" } else { "single_ligature" }
+    let action_kind = if action is .ExpandToBaseGids { .. } || action is .ExpandToOutlines { .. } { "text_expand" } else { "single_ligature" }
     let target_gids = register_and_allocate_unit(
         mut reg, allocate, rule_idx, rule.id, "$field_base.input", false,
         rule.input, input_gids, output_label(rule.output), move action,
@@ -2422,16 +2498,16 @@ priv fn load_image_cells(
     }
 }
 
-/// The line of a text or URL output, set in the base font.
+/// The text of a text or URL output, set in the base font.
 priv fn draw_output_line(
     base: view bglyph.ttf_core.ParsedBaseFont,
     rule: view bglyph.model.Rule,
     field_base: str,
-    line_gids: [u16],
+    lines: [Vec<u16>],
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> bglyph.drawing.LineDrawing {
-    let line = bglyph.drawing.draw_glyph_line(base, bglyph.drawing.with_font_advances(base, line_gids))
+    let line = bglyph.drawing.draw_text_block(base, lines)
     let field = "$field_base.output.value"
     if line.is_blank() {
         note(mut diags, .Warning, "DRAWING_BLANK", rule.id, field, bglyph.i18n.fmt(lang, "diag.drawing_blank", [rule.id.clone()]), "")
@@ -2461,6 +2537,7 @@ priv struct DrawnComposition {
     reveal_size: Option<[i32; 2]>
     /// Modules per side and the side of one module, for a QR code.
     qr_scale: Option<(u32, f64)>
+    blank_lines_needed: u32
 }
 
 /// Modules per side of a normally drawn QR code and the side of one module, from its outline: the ink
@@ -2489,7 +2566,7 @@ priv fn draw_composition(
     field_base: str,
     comp: view bglyph.model.Composition,
     frame: view CompositionFrame,
-    line_gids: [u16],
+    lines: [Vec<u16>],
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> Option<DrawnComposition> needs { std.sys.Fs } fails { bglyph.contour.ContourError } {
@@ -2504,7 +2581,7 @@ priv fn draw_composition(
             let is_line = rule.output is .Text { .. } || rule.output is .Url { .. }
             let qr_scale: Option<(u32, f64)> = .None
             let (parts, cuts) = if is_line {
-                let line = draw_output_line(base, rule, field_base, line_gids, lang, mut diags)
+                let line = draw_output_line(base, rule, field_base, lines, lang, mut diags)
                 let cuts = bglyph.contour.slice_cuts(line.width, shares, .None)?
                 (bglyph.contour.slice_polygons(bglyph.drawing.line_polygons(line), cuts)?, cuts)
             } else {
@@ -2540,11 +2617,13 @@ priv fn draw_composition(
                 overlay_bounds: .None,
                 reveal_size: .None,
                 qr_scale,
+                blank_lines_needed: blank_lines_needed(lines.len(), 1.0),
             })
         },
         .Overlay { seed, polarity, width_em, .. } => {
             let partition = rule.output.overlay_algorithm() == .Some(.Partition)
             let height_em: f64 = 0.85
+            let below_share: f64 = 0.0
             let matrix: Option<bglyph.qr.QrMatrix> = .None
             let cells = match rule.output {
                 .Image { .. } => {
@@ -2565,7 +2644,7 @@ priv fn draw_composition(
                     c
                 },
                 _ => {
-                    let line = draw_output_line(base, rule, field_base, line_gids, lang, mut diags)
+                    let line = draw_output_line(base, rule, field_base, lines, lang, mut diags)
                     let set_width_em = std.f64.max(1.0, line.width.to_f64()) / base.upem.to_f64()
                     let scale = if width_em is .Some(w) { w.val() / set_width_em } else { 1.0 }
                     let drawn = if partition {
@@ -2581,6 +2660,7 @@ priv fn draw_composition(
                         )
                     }
                     height_em = drawn.height_em
+                    below_share = drawn.below_share
                     drawn.cells
                 },
             }
@@ -2590,7 +2670,7 @@ priv fn draw_composition(
                 bglyph.contour.split_halftone(cells.dark, cells.grid_w, cells.grid_h, seed, polarity == .Some(.LightOnDark))?
             }
             let width: Option<f64> = if width_em is .Some(w) { .Some(w.val()) } else { .None }
-            let ov = bglyph.contour.place_overlay_layers(move layers, width, height_em, base.upem, base.ascent, base.descent)?
+            let ov = bglyph.contour.place_overlay_layers(move layers, width, height_em, below_share, base.upem, base.ascent, base.descent)?
             let advs = [ov.plane0.advance_width.to_i32(), ov.plane1.advance_width.to_i32()]
             let x0 = ov.origin0_x
             let x1 = ov.origin0_x + ov.pattern_w_units
@@ -2608,6 +2688,7 @@ priv fn draw_composition(
                 overlay_bounds: .Some([x0, ov.y_top - ov.pattern_h_units, x1, ov.y_top]),
                 reveal_size: .None,
                 qr_scale: if matrix is .Some(m) { qr_scale_of_width(m, ov.pattern_w_units) } else { .None },
+                blank_lines_needed: blank_lines_needed(lines.len(), ov.pattern_h_units.to_f64() / (height_em * base.upem.to_f64())),
             })
         },
         .Reveal { .. } => {
@@ -2652,7 +2733,7 @@ priv fn draw_composition(
                     painted
                 },
                 _ => {
-                    let line = draw_output_line(base, rule, field_base, line_gids, lang, mut diags)
+                    let line = draw_output_line(base, rule, field_base, lines, lang, mut diags)
                     h = bglyph.drawing.scaled_line_height(line, w)
                     let outline = bglyph.drawing.scale_line_into_glyph(line, rf.local_center[0], rf.local_center[1], w)?
                     check_reveal_ground(base, rule, field_base, frame, rf, .Line(line), h, lang, mut diags)
@@ -2680,6 +2761,7 @@ priv fn draw_composition(
                 overlay_bounds: .None,
                 reveal_size: .Some([w, h]),
                 qr_scale,
+                blank_lines_needed: 0, // stays inside the characters it is hidden in
             })
         },
     }
@@ -2855,10 +2937,29 @@ priv fn plan_standard_rule(
         )
         return
     }
-    if !content.line_gids.is_empty() {
-        let adv = sum_gids_advance(content.line_gids, base.h_advances, base.upem)
+    if content.lines.len() > 1 {
+        match try bglyph.drawing.text_block_glyphs(base, content.lines) {
+            .Ok(outlines) => {
+                let adv: i32 = 0
+                for o in outlines { adv += o.advance_width.to_i32() }
+                let needed = blank_lines_needed(content.lines.len(), 1.0)
+                let summaries_before = reg.rule_summaries.len()
+                register_standard_rule(
+                    mut reg, true, rule_idx, rule, field_base, input_gids, .ExpandToOutlines { outlines }, adv,
+                    base.h_advances, lang, mut diags,
+                )
+                if reg.rule_summaries.len() > summaries_before { reg.rule_summaries[summaries_before].blank_lines_needed = needed }
+                note_blank_lines(rule, field_base, content.lines.len(), needed, lang, mut diags)
+            },
+            .Err(e) => report_contour_error(e, rule.id, field_base, [], lang, mut diags),
+        }
+        return
+    }
+    if content.lines.len() == 1 {
+        let line_gids = content.lines[0].clone()
+        let adv = sum_gids_advance(line_gids, base.h_advances, base.upem)
         register_standard_rule(
-            mut reg, true, rule_idx, rule, field_base, input_gids, .ExpandToBaseGids { dst_gids: content.line_gids.clone() }, adv,
+            mut reg, true, rule_idx, rule, field_base, input_gids, .ExpandToBaseGids { dst_gids: line_gids }, adv,
             base.h_advances, lang, mut diags,
         )
         return
@@ -2908,7 +3009,7 @@ priv fn plan_composed_rule(
         return
     }
     let drawn = match try draw_composition(
-        mut cache, use_cache, project_dir, base, rule, field_base, comp, frame, content.line_gids, lang, mut diags,
+        mut cache, use_cache, project_dir, base, rule, field_base, comp, frame, content.lines, lang, mut diags,
     ) {
         .Ok(.Some(d)) => d,
         .Ok(.None) => return,
@@ -2954,6 +3055,8 @@ priv fn plan_composed_rule(
     summary.appended_glyph_ids = move appended_ids
     summary.slice_cuts_units = drawn.slice_cuts
     set_qr_scale(mut summary, drawn.qr_scale)
+    summary.blank_lines_needed = drawn.blank_lines_needed
+    note_blank_lines(rule, field_base, content.lines.len(), drawn.blank_lines_needed, lang, mut diags)
     if comp is .Overlay { seed, polarity, .. } {
         summary.overlay_seed = .Some(seed)
         summary.overlay_polarity = if polarity is .Some(p) { .Some(p.as_str()) } else { .None }
@@ -2998,10 +3101,10 @@ priv fn register_rule_undrawn(
         return
     }
     let input_gids = map_rule_input(rule, field_base, cmap_opt, lang, mut diags)
-    let action: SubstActionSpec = if content.line_gids.is_empty() {
-        .LightOpaque { token: output_signature(rule.output) }
+    let action: SubstActionSpec = if content.lines.len() == 1 {
+        .ExpandToBaseGids { dst_gids: content.lines[0].clone() }
     } else {
-        .ExpandToBaseGids { dst_gids: content.line_gids }
+        .LightOpaque { token: output_signature(rule.output) }
     }
     register_standard_rule(mut reg, false, rule_idx, rule, field_base, input_gids, move action, 0, h_advances, lang, mut diags)
 }

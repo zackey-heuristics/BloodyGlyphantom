@@ -341,6 +341,26 @@ pub fn catalog() -> Vec<Entry> {
             ja: "出力文を {0} 文字以内に収めるか、長文は URL や QR ルールの利用を検討してください。",
         },
         Entry {
+            key: "diag.url_line_break",
+            en: "The URL of rule '{0}' has a line break in it.",
+            ja: "ルール '{0}' の URL に改行が入っています。",
+        },
+        Entry {
+            key: "diag.url_line_break.fix",
+            en: "Write the URL on one line. Only text can have several lines.",
+            ja: "URL は1行で書いてください。改行できるのは文章だけです。",
+        },
+        Entry {
+            key: "diag.text_lines_below",
+            en: "The text of rule '{0}' has {1} lines. The first one replaces the word; the others hang below it, over whatever is there ({2} line(s)).",
+            ja: "ルール '{0}' の文章は {1} 行あります。1行目は言葉のあった行に、残りはその下に、下の文章に重ねて表示されます（{2} 行分）。",
+        },
+        Entry {
+            key: "diag.text_lines_below.fix",
+            en: "Leave {0} empty line(s) under the word.",
+            ja: "言葉の下を {0} 行空けておいてください。",
+        },
+        Entry {
             key: "diag.url_scheme",
             en: "URL output '{0}' in rule '{1}' does not start with 'https://' or 'http://'. Remember URL outputs render visual glyphs only and do not create clickable links.",
             ja: "ルール '{1}' の URL 出力 '{0}' が 'https://' または 'http://' で始まっていません。URL 出力は表示用の字形列であり、自動リンクにはなりません。",
@@ -1094,6 +1114,71 @@ pub fn catalog() -> Vec<Entry> {
             key: "gui.editor.type",
             en: "Output Kind",
             ja: "出力の種類",
+        },
+        Entry {
+            key: "gui.text.line",
+            en: "Line {0}",
+            ja: "{0}行目",
+        },
+        Entry {
+            key: "gui.text.add_line",
+            en: "+ Add a line",
+            ja: "＋ 行を増やす",
+        },
+        Entry {
+            key: "gui.text.remove_line",
+            en: "Remove",
+            ja: "削除",
+        },
+        Entry {
+            key: "gui.text.enter_hint",
+            en: "Enter also starts a new line",
+            ja: "Enterキーでも改行できます",
+        },
+        Entry {
+            key: "gui.text.leave_one",
+            en: "Leave one empty line below this word",
+            ja: "この言葉の下を1行空けておいてください",
+        },
+        Entry {
+            key: "gui.text.leave_more",
+            en: "Leave {0} empty lines below this word",
+            ja: "この言葉の下を{0}行空けておいてください",
+        },
+        Entry {
+            key: "gui.text.leave_why",
+            en: "From the second line on, the text hangs below the word. If something is written there, the two overlap and neither can be read.",
+            ja: "2行目からは、言葉の下に伸びて表示されます。そこに文章があると、重なってどちらも読めなくなります。",
+        },
+        Entry {
+            key: "gui.text.example_ok",
+            en: "Can be read",
+            ja: "読める",
+        },
+        Entry {
+            key: "gui.text.example_ng",
+            en: "Overlaps",
+            ja: "重なって読めない",
+        },
+        Entry {
+            key: "gui.text.example_blank",
+            en: "(empty line)",
+            ja: "（空の行）",
+        },
+        Entry {
+            key: "gui.text.example_blanks",
+            en: "({0} empty lines)",
+            ja: "（空の行を{0}行）",
+        },
+        Entry {
+            key: "gui.text.example_next",
+            en: "The text that follows",
+            ja: "続きの文章",
+        },
+        Entry {
+            key: "gui.diag.text_lines",
+            en: "The text for '{0}' has several lines. Leave {1} empty line(s) below the word, or it overlaps what is written there.",
+            ja: "「{0}」の文章は2行以上あります。言葉の下を{1}行空けておかないと、下の文章と重なります。",
         },
         Entry {
             key: "gui.editor.text_val",
@@ -2042,8 +2127,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.drawing_too_large.fix",
-            en: "Shorten the text, or make the drawing narrower (widthEm).",
-            ja: "文字列を短くするか、図形の幅（widthEm）を小さくしてください。",
+            en: "Shorten the text, use fewer lines, or make the drawing narrower (widthEm).",
+            ja: "文章を短くするか、行数を減らすか、図形の幅（widthEm）を小さくしてください。",
         },
         Entry {
             key: "diag.drawing_failed",

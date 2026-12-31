@@ -496,6 +496,10 @@ int32_t bglyph_render_prepare_rgba(
     size_t line_count = 0;
     size_t seg_start = 0;
     CGFloat max_width = (CGFloat)font_px;
+    /* A drawing that hangs below its line covers the next ones, as in every application: it makes the
+       picture taller, but does not move the lines apart. */
+    CGFloat text_top = 0.0;
+    CGFloat text_bottom = 0.0;
     for (size_t i = 0; i <= text_len && line_count < max_lines; i++) {
         if (i == text_len || text_ptr[i] == '\n') {
             size_t seg_len = i - seg_start;
@@ -541,15 +545,15 @@ int32_t bglyph_render_prepare_rgba(
             }
             if (la < ascent) la = ascent;
             if (ld < descent) ld = descent;
-            if (-img_b.origin.y > ld) {
-                ld = -img_b.origin.y;
-            }
             if (img_b.origin.y + img_b.size.height > la) {
                 la = img_b.origin.y + img_b.size.height;
             }
             lines[line_count] = ct_line;
             line_ascent[line_count] = ceil(la);
             line_descent[line_count] = ceil(ld);
+            CGFloat reach = -img_b.origin.y > ld ? ceil(-img_b.origin.y) : ceil(ld);
+            if (text_top + ceil(la) + reach > text_bottom) text_bottom = text_top + ceil(la) + reach;
+            text_top += ceil(la) + ceil(ld) + ceil((CGFloat)font_px * 0.2);
             line_left_overhang[line_count] = left_oh;
             line_count++;
             seg_start = i + 1;
@@ -558,13 +562,7 @@ int32_t bglyph_render_prepare_rgba(
 
     int32_t pad = font_px / 4;
     if (pad < 16) pad = 16;
-    CGFloat total_h_f = (CGFloat)(pad * 2);
-    for (size_t k = 0; k < line_count; k++) {
-        total_h_f += line_ascent[k] + line_descent[k];
-        if (k + 1 < line_count) {
-            total_h_f += ceil((CGFloat)font_px * 0.2);
-        }
-    }
+    CGFloat total_h_f = (CGFloat)(pad * 2) + text_bottom;
 
     int32_t w = (int32_t)ceil(max_width) + pad * 2;
     int32_t h = (int32_t)ceil(total_h_f);
@@ -737,7 +735,8 @@ int32_t bglyph_render_prepare_rgba(
     if (max_lines > 512) max_lines = 512;
 
     hb_buffer_t **bufs = (hb_buffer_t **)calloc(max_lines, sizeof(hb_buffer_t *));
-    int32_t *line_left_oh = (int32_t *)calloc(max_lines, sizeof(int32_t));
+    /* Left overhang of every line, followed by the ascent of every line */
+    int32_t *line_left_oh = (int32_t *)calloc(max_lines * 2, sizeof(int32_t));
     if (!bufs || !line_left_oh) {
         free(bufs);
         free(line_left_oh);
@@ -753,9 +752,15 @@ int32_t bglyph_render_prepare_rgba(
     feat.start = HB_FEATURE_GLOBAL_START;
     feat.end = HB_FEATURE_GLOBAL_END;
 
+    int32_t *line_asc = line_left_oh + max_lines;
+
     size_t line_count = 0;
     size_t seg_start = 0;
     int32_t max_line_w = font_px;
+    /* A drawing that hangs below its line covers the next ones, as in every application: it makes the
+       picture taller, but does not move the lines apart. */
+    int32_t text_top = 0;
+    int32_t text_bottom = 0;
 
     for (size_t i = 0; i <= text_len && line_count < max_lines; i++) {
         if (i == text_len || text_ptr[i] == '\n') {
@@ -774,6 +779,8 @@ int32_t bglyph_render_prepare_rgba(
             int32_t pen_x = 0;
             int32_t min_left = 0;
             int32_t max_right = 0;
+            int32_t rise = asc_px;
+            int32_t reach = desc_px;
             for (unsigned int g = 0; g < gc; g++) {
                 int32_t adv = (int32_t)((pos[g].x_advance + 32) >> 6);
                 int32_t xo = (int32_t)((pos[g].x_offset + 32) >> 6);
@@ -784,14 +791,17 @@ int32_t bglyph_render_prepare_rgba(
                     if (right > max_right) max_right = right;
                     int32_t top = (int32_t)((ft_face->glyph->metrics.horiBearingY + 63) >> 6);
                     int32_t bot = (int32_t)((ft_face->glyph->metrics.height - ft_face->glyph->metrics.horiBearingY + 63) >> 6);
-                    if (top > asc_px) asc_px = top;
-                    if (bot > desc_px) desc_px = bot;
+                    if (top > rise) rise = top;
+                    if (bot > reach) reach = bot;
                 }
                 pen_x += adv;
             }
             if (pen_x > max_right) max_right = pen_x;
             int32_t loh = min_left < 0 ? -min_left : 0;
             line_left_oh[line_count] = loh;
+            line_asc[line_count] = rise;
+            if (text_top + rise + reach > text_bottom) text_bottom = text_top + rise + reach;
+            text_top += rise + desc_px + line_gap;
             if (loh + max_right > max_line_w) max_line_w = loh + max_right;
             bufs[line_count++] = b;
             seg_start = i + 1;
@@ -799,7 +809,7 @@ int32_t bglyph_render_prepare_rgba(
     }
 
     int32_t w = max_line_w + pad * 2;
-    int32_t h = pad * 2 + (int32_t)line_count * (asc_px + desc_px) + ((int32_t)line_count - 1) * line_gap;
+    int32_t h = pad * 2 + text_bottom;
     if (w < font_px + pad * 2) w = font_px + pad * 2;
     if (h < font_px + pad * 2) h = font_px + pad * 2;
     if (w > 4096) w = 4096;
@@ -833,7 +843,7 @@ int32_t bglyph_render_prepare_rgba(
 
     int32_t cur_top = pad;
     for (size_t k = 0; k < line_count; k++) {
-        int32_t baseline_y = cur_top + asc_px;
+        int32_t baseline_y = cur_top + line_asc[k];
         int32_t pen_x = pad + line_left_oh[k];
         unsigned int gc = 0;
         hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(bufs[k], &gc);
@@ -934,7 +944,7 @@ int32_t bglyph_render_prepare_rgba(
             pen_x += (int32_t)((pos[g].x_advance + 32) >> 6);
         }
         hb_buffer_destroy(bufs[k]);
-        cur_top += asc_px + desc_px + line_gap;
+        cur_top += line_asc[k] + desc_px + line_gap;
     }
 
     free(bufs);

@@ -231,7 +231,7 @@ test "sharing out dark cells gives every one of them to exactly one layer" {
                     assert !(l.layer0[i] && l.layer1[i])
                 }
                 // Both layers sit on the same grid lines, the second one shifted by the first advance
-                let placed = bglyph.contour.place_overlay_layers(move l, .Some(1.3), 1.0, 2048, 1802, -246)?
+                let placed = bglyph.contour.place_overlay_layers(move l, .Some(1.3), 1.0, 0.0, 2048, 1802, -246)?
                 assert placed.origin0_x - placed.origin1_x == placed.plane0.advance_width.to_i32()
                 assert placed.plane0.advance_width > 0 && placed.plane1.advance_width > 0
             }
@@ -690,5 +690,166 @@ test "compositions work with another base font and beside attached files" {
         assert rep.ok && rep.attachments_verified && rep.attachments_count == 1
         assert rep.qr_checks.len() == 3 && rep.composition_checks.len() == 4
         for q in rep.qr_checks { assert q.status == "readable" && q.px_256 }
+    }
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Rows of ink from the first to the last, and the first one.
+priv fn ink_rows(b: view bglyph.platform.RenderedBitmap) -> (u64, u64) {
+    let w = b.width.to_u64()
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for y in 0..b.height.to_u64() {
+        for x in 0..w {
+            if b.rgba[(y * w + x) * 4] < 128 {
+                if first.is_none() { first = .Some(y) }
+                last = y
+                break
+            }
+        }
+    }
+    let top = first ?? 0
+    (last - top + 1, top)
+}
+
+priv fn built(output: str, input: str) -> Option<bglyph.compiler.CompiledTtf> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    match bglyph.compiler.compile_project_ttf("examples", parsed(one_rule_json(4, input, output)), .En) {
+        .Ok(c) => .Some(move c),
+        .Err(d) => {
+            assert codes_of(d) == ["a font"]
+            .None
+        },
+    }
+}
+
+test "every kind of line break starts a line, and empty lines at the end do not count" {
+    assert bglyph.drawing.text_lines("one") == ["one"]
+    assert bglyph.drawing.text_lines("a\nb\r\nc\rd\u{2028}e") == ["a", "b", "c", "d", "e"]
+    assert bglyph.drawing.text_lines("a\n\nb\n \n") == ["a", "", "b"]
+    assert bglyph.drawing.text_lines("\n\n") == [""]
+    assert bglyph.drawing.text_lines(" ") == [" "]
+    // One empty line per extra line, more when an overlay enlarges the text, never none
+    assert bglyph.compiler.blank_lines_needed(1, 4.0) == 0
+    assert bglyph.compiler.blank_lines_needed(2, 1.0) == 1
+    assert bglyph.compiler.blank_lines_needed(2, 1.05) == 1
+    assert bglyph.compiler.blank_lines_needed(2, 0.4) == 1
+    assert bglyph.compiler.blank_lines_needed(3, 1.6) == 4
+}
+
+test "further lines of a text keep its size and hang below the word in every drawing mode" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let px: u32 = 100
+        let pitch: u64 = 100 // the line height of BIZ UDGothic is 1 em
+        let modes: [(str, str, [str; 2]); 4] = [
+            ("第七倉庫", "", ["第七", "倉庫"]),
+            ("第七倉庫", ",\"composition\":{\"mode\":\"slices\",\"segments\":[\"第七\",\"倉庫\"]}", ["第七", "倉庫"]),
+            ("第七倉庫", ",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"第七\",\"倉庫\"],\"seed\":7,\"algorithm\":\"partition\"}", ["第七", "倉庫"]),
+            ("■SCAN", ",\"composition\":{\"mode\":\"reveal\",\"segments\":[\"■\",\"SCAN\"],\"advanceAdjustEm\":[0,0],\"centerEm\":[0.5,0.38],\"widthEm\":0.7,\"inkColor\":\"#FFFFFF\"}", ["■", "SCAN"]),
+        ]
+        for i in 0u64..4 {
+            let (input, comp, parts) = modes[i].clone()
+            let .Some(one) = built("{\"type\":\"text\",\"value\":\"北門の鍵\"$comp}", input) else { assert false; return }
+            let .Some(two) = built("{\"type\":\"text\",\"value\":\"北門の鍵\\n北門の鍵\"$comp}", input) else { assert false; return }
+            let .Some(open_end) = built("{\"type\":\"text\",\"value\":\"北門の鍵\\n\\n\"$comp}", input) else { assert false; return }
+            assert open_end.ttf_bytes == one.ttf_bytes
+            let hint = codes_of(two.diagnostics).contains("TEXT_LINES_BELOW")
+            let a = drawn(one.ttf_bytes, [input.clone()], px)
+            let b = drawn(two.ttf_bytes, [input.clone()], px)
+            assert has_clear_border(b) && apart(b.width.to_u64(), a.width.to_u64()) <= 2
+            let (rows_a, top_a) = ink_rows(a)
+            let (rows_b, top_b) = ink_rows(b)
+            if i == 3 {
+                // Hidden text stays inside the character, so nothing below has to be free
+                assert !hint && two.rule_plans[0].blank_lines_needed == 0
+                assert rows_b == rows_a && b != a
+                continue
+            }
+            assert hint && two.rule_plans[0].blank_lines_needed == 1
+            assert !codes_of(one.diagnostics).contains("TEXT_LINES_BELOW")
+            // The first line stays where the only line was
+            assert apart(top_a, top_b) <= 1
+            assert apart(rows_b, rows_a + pitch) <= 2
+            if i > 0 { assert has_clear_border(drawn(two.ttf_bytes, [parts[0].clone(), parts[1].clone()], px)) }
+        }
+
+        // Lines below cover what is written there; they do not push it away
+        let doc = "第七倉庫\n\n次の文"
+        let .Some(short) = built("{\"type\":\"text\",\"value\":\"北門の鍵\"}", "第七倉庫") else { assert false; return }
+        let .Some(long) = built("{\"type\":\"text\",\"value\":\"北門の鍵\\n北門の鍵\"}", "第七倉庫") else { assert false; return }
+        let .Ok(short_doc) = bglyph.verify_font.render_font_any_rgba(short.ttf_bytes, doc, 60, true, 0xFFFFFF, 0) else { assert false; return }
+        let .Ok(long_doc) = bglyph.verify_font.render_font_any_rgba(long.ttf_bytes, doc, 60, true, 0xFFFFFF, 0) else { assert false; return }
+        assert short_doc.height == long_doc.height && short_doc != long_doc
+
+        // One empty line is enough even at the tightest usual line spacing: a row without ink is left
+        // between the last line of the text and what follows
+        let .Ok(full) = bglyph.verify_font.render_font_any_rgba(long.ttf_bytes, "第七倉庫\n\n警備員が鍵を管理", 100, true, 0xFFFFFF, 0) else { assert false; return }
+        let bands: u64 = 0
+        let inside = false
+        for y in 0..full.height.to_u64() {
+            let ink = false
+            for x in 0..full.width.to_u64() {
+                if full.rgba[(y * full.width.to_u64() + x) * 4] < 128 { ink = true; break }
+            }
+            if ink && !inside { bands += 1 }
+            inside = ink
+        }
+        assert bands == 3
+    }
+}
+
+test "long lines are shared between glyphs without cutting characters, and mistakes are explained" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let long = "一行目はとても長い文章なので一つの字形には収まらず三つに分かれます"
+        let .Some(c) = built("{\"type\":\"text\",\"value\":\"$long\\n短い\"}", "長文") else { assert false; return }
+        let plan = c.rule_plans[0].clone()
+        assert plan.segments[0].target_gids.len() == 3
+        let units: u64 = 0
+        for _ in long.chars() { units += 2048 }
+        assert plan.total_effective_advance_units.to_u64() == units
+        let base = std.sys.Fs.read("examples/assets/BIZUDGothic-Regular.ttf")?
+        // The first line looks the same as when the font itself sets it
+        let whole = drawn(c.ttf_bytes, ["長文"], 64)
+        let set = drawn(base, [long], 64)
+        assert whole.width == set.width
+        let differing: u64 = 0
+        let w = set.width.to_u64()
+        for y in 0..(set.height.to_u64() - 16) {
+            for x in 0..w {
+                let at = (y * w + x) * 4
+                if apart(set.rgba[at].to_u64(), whole.rgba[at].to_u64()) > 96 { differing += 1 }
+            }
+        }
+        assert differing * 500 < w * set.height.to_u64()
+
+        assert findings("第七倉庫", "{\"type\":\"url\",\"value\":\"https://ex.test/7\\nx\"}").contains("URL_HAS_LINE_BREAK")
+        assert findings("第七倉庫", "{\"type\":\"text\",\"value\":\"\\n\\n\"}").contains("EMPTY_OUTPUT_VALUE")
+        let many = std.text.join(Vec.filled(40, "鍵"), "\\n")
+        assert findings("第七倉庫", "{\"type\":\"text\",\"value\":\"$many\"}").contains("DRAWING_TOO_LARGE")
+        let much = std.text.join(Vec.filled(5, std.text.join(Vec.filled(60, "鍵"), "")), "\\n")
+        assert findings("第七倉庫", "{\"type\":\"text\",\"value\":\"$much\"}").contains("OUTPUT_TEXT_TOO_LONG")
+    }
+}
+
+test "fonts with texts of several lines pass the full check as TTF and WOFF2" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let value = "\"type\":\"text\",\"value\":\"地下二階を調べろ。\\n鍵は北門にある。\\n急げ。\""
+        let rules: Vec<str> = [
+            "{\"id\":\"plain\",\"enabled\":true,\"input\":\"第七倉庫\",\"output\":{$value}}",
+            "{\"id\":\"cut\",\"enabled\":true,\"input\":\"旧市庁舎\",\"output\":{$value,\"composition\":{\"mode\":\"slices\",\"segments\":[\"旧市\",\"庁舎\"]}}}",
+            "{\"id\":\"over\",\"enabled\":true,\"input\":\"最後通報\",\"output\":{$value,\"composition\":{\"mode\":\"overlay\",\"segments\":[\"最後\",\"通報\"],\"seed\":7,\"polarity\":\"dark-on-light\"}}}",
+            "{\"id\":\"hide\",\"enabled\":true,\"input\":\"■SCAN\",\"output\":{$value,\"composition\":{\"mode\":\"reveal\",\"segments\":[\"■\",\"SCAN\"],\"advanceAdjustEm\":[0,0],\"centerEm\":[0.5,0.38],\"widthEm\":0.7,\"inkColor\":\"#FFFFFF\"}}}",
+        ]
+        let proj = parsed("{\"schemaVersion\":4,\"font\":{\"family\":\"Lines\",\"base\":\"assets/BIZUDGothic-Regular.ttf\"},\"rules\":[${std.text.join(rules, ",")}]}")
+        let dist = tmp.join("dist")?
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        let none = bglyph.attachments.PassphraseMap.empty()
+        assert bglyph.compiler.export_project_distribution_with_passphrases("examples", proj, none, dist.clone(), true, true, limits, .Ja).is_ok()
+        let rep = bglyph.verify_font.verify_built_fonts_with_passphrases("examples", proj, dist, none, .Ja)
+        for d in rep.diagnostics { assert d.severity != .Error || d.message == "" }
+        assert rep.ok && rep.ttf_woff2_shaping_equal && rep.rules_verified_count == 4
+        for c in rep.composition_checks { assert c.liga_off_restores_base && c.rendered_effect_verified }
     }
 }

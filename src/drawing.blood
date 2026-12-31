@@ -33,11 +33,14 @@ pub struct Pt {
     pub y: f64
 }
 
-/// A line of glyphs from the base font, set at the font's own advances with the baseline at `y = 0`.
+/// Text set in the base font at the font's own advances, with the first baseline at `y = 0`. Further
+/// lines start at the same left edge, one line height below each other.
 pub struct LineDrawing {
     pub contours: Vec<Vec<Pt>>
-    /// Sum of the advances.
+    /// Sum of the advances of the widest line.
     pub width: i32
+    /// Baseline of the last line: `0` for a single line, negative below it.
+    pub last_baseline: i32
     pub ink_y_min: f64
     pub ink_y_max: f64
 }
@@ -71,47 +74,143 @@ priv fn table_data(font: view bglyph.ttf_core.ParsedBaseFont, tag: [u8; 4]) -> O
     .None
 }
 
+/// The lines of a text output. Every kind of line break starts a new line; empty lines at the end do not count.
+pub fn text_lines(text: str) -> Vec<str> {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n").split("\n")
+    while lines.len() > 1 && lines[lines.len() - 1].trim().is_empty() {
+        let _ = try lines.pop()
+    }
+    lines
+}
+
+/// Distance between two baselines of one text output: the font's own line height, at least 1 em. Pages
+/// are not set tighter than that by default, so `n` lines always fit on the line of the word and `n - 1`
+/// empty lines below it. A wider distance looks airier but touches the text that follows.
+pub fn line_pitch(font: view bglyph.ttf_core.ParsedBaseFont) -> i32 {
+    let own = font.ascent.to_i32() - font.descent.to_i32() + std.num.max<i32>(0, font.line_gap.to_i32())
+    std.num.max<i32>(own, font.upem.to_i32())
+}
+
 /// Outline of `glyphs` set one after the other at the given advances.
 pub fn draw_glyph_line(
     font: view bglyph.ttf_core.ParsedBaseFont,
     glyphs: [bglyph.platform.ShapedGlyph],
 ) -> LineDrawing {
-    let contours: Vec<Vec<Pt>> = []
+    let raw = new_line_drawing()
     let pen: i32 = 0
-    let y_min = std.f64.INFINITY
-    let y_max = -std.f64.INFINITY
-    if table_data(font, b"glyf") is .Some(glyf) && table_data(font, b"loca") is .Some(loca) {
-        let tolerance = font.upem.to_f64() * FLATNESS_PER_MILLE / 1000.0
-        for g in glyphs {
-            let raw: Vec<Vec<bglyph.glyf_raster.PtFlag>> = []
-            bglyph.glyf_raster.append_glyph_contours(
-                glyf.view_of(),
-                loca.view_of(),
-                font.index_to_loc_format,
-                font.num_glyphs,
-                g.gid,
-                bglyph.glyf_raster.Affine { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, dx: pen.to_f64(), dy: 0.0 },
-                0,
-                mut raw,
-            )
-            for c in raw {
-                let pts = flatten_contour(c, tolerance)
-                if pts.len() < 3 { continue }
-                for p in pts {
-                    y_min = std.f64.min(y_min, p.y)
-                    y_max = std.f64.max(y_max, p.y)
+    for g in glyphs {
+        add_glyph(font, g.gid, pen, 0, mut raw)
+        pen += g.advance
+    }
+    raw.width = pen
+    raw
+}
+
+/// Outline of several lines of glyphs, each at the advances the base font gives them.
+pub fn draw_text_block(font: view bglyph.ttf_core.ParsedBaseFont, lines: [Vec<u16>]) -> LineDrawing {
+    let out = new_line_drawing()
+    let baseline: i32 = 0
+    for i in 0..lines.len() {
+        if i > 0 { baseline -= line_pitch(font) }
+        let pen: i32 = 0
+        for g in with_font_advances(font, lines[i]) {
+            add_glyph(font, g.gid, pen, baseline, mut out)
+            pen += g.advance
+        }
+        out.width = std.num.max<i32>(out.width, pen)
+    }
+    out.last_baseline = baseline
+    out
+}
+
+/// Several lines of text as glyphs to set one after the other: each covers a stretch of the width with
+/// every line in it. Characters are never cut, so the joints cannot show.
+pub fn text_block_glyphs(
+    font: view bglyph.ttf_core.ParsedBaseFont,
+    lines: [Vec<u16>],
+) -> Vec<bglyph.contour.GlyphOutline> fails { bglyph.contour.ContourError } {
+    // One glyph reaches 32,767 units at most, and the last character of a stretch may stick out of it
+    let em = font.upem.to_i32()
+    let stretch = std.num.min<i32>(em * 12, std.num.max<i32>(em / 2, 32767 - em * 2))
+    loop {
+        match try text_block_stretches(font, lines, stretch) {
+            .Ok(glyphs) => return glyphs,
+            .Err(e) => {
+                let dense = match e {
+                    .TooManyContours { .. } | .TooManyPoints { .. } => true,
+                    _ => false,
                 }
-                contours.push(move pts)
-            }
+                if !dense || stretch <= em { fail e }
+                stretch = stretch / 2
+            },
+        }
+    }
+}
+
+priv fn text_block_stretches(
+    font: view bglyph.ttf_core.ParsedBaseFont,
+    lines: [Vec<u16>],
+    stretch: i32,
+) -> Vec<bglyph.contour.GlyphOutline> fails { bglyph.contour.ContourError } {
+    let width: i32 = 1
+    for l in lines {
+        let w: i32 = 0
+        for g in with_font_advances(font, l) { w += g.advance }
+        width = std.num.max<i32>(width, w)
+    }
+    let count = ((width + stretch - 1) / stretch).to_u64()
+    let parts: Vec<LineDrawing> = Vec.with_capacity(count)
+    for _ in 0..count { parts.push(new_line_drawing()) }
+    let baseline: i32 = 0
+    for i in 0..lines.len() {
+        if i > 0 { baseline -= line_pitch(font) }
+        let pen: i32 = 0
+        for g in with_font_advances(font, lines[i]) {
+            let at = std.num.min<u64>((pen / stretch).to_u64(), count - 1)
+            add_glyph(font, g.gid, pen - at.to_i32() * stretch, baseline, mut parts[at])
             pen += g.advance
         }
     }
-    let blank = contours.is_empty()
-    LineDrawing {
-        contours: move contours,
-        width: pen,
-        ink_y_min: if blank { 0.0 } else { y_min },
-        ink_y_max: if blank { 0.0 } else { y_max },
+    let out: Vec<bglyph.contour.GlyphOutline> = Vec.with_capacity(count)
+    for i in 0..count {
+        let advance = if i + 1 < count { stretch } else { width - i.to_i32() * stretch }
+        out.push(outline_of(parts[i].contours, Placement { from_x: 0.0, from_y: 0.0, scale: 1.0, to_x: 0.0, to_y: 0.0 }, advance.to_u16())?)
+    }
+    out
+}
+
+priv fn new_line_drawing() -> LineDrawing {
+    LineDrawing { contours: [], width: 0, last_baseline: 0, ink_y_min: 0.0, ink_y_max: 0.0 }
+}
+
+/// Adds the outline of one glyph with its origin at (`x`, `y`).
+priv fn add_glyph(font: view bglyph.ttf_core.ParsedBaseFont, gid: u16, x: i32, y: i32, mut out: LineDrawing) {
+    let .Some(glyf) = table_data(font, b"glyf") else { return }
+    let .Some(loca) = table_data(font, b"loca") else { return }
+    let raw: Vec<Vec<bglyph.glyf_raster.PtFlag>> = []
+    bglyph.glyf_raster.append_glyph_contours(
+        glyf.view_of(),
+        loca.view_of(),
+        font.index_to_loc_format,
+        font.num_glyphs,
+        gid,
+        bglyph.glyf_raster.Affine { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, dx: x.to_f64(), dy: y.to_f64() },
+        0,
+        mut raw,
+    )
+    let tolerance = font.upem.to_f64() * FLATNESS_PER_MILLE / 1000.0
+    for c in raw {
+        let pts = flatten_contour(c, tolerance)
+        if pts.len() < 3 { continue }
+        if out.contours.is_empty() {
+            out.ink_y_min = pts[0].y
+            out.ink_y_max = pts[0].y
+        }
+        for p in pts {
+            out.ink_y_min = std.f64.min(out.ink_y_min, p.y)
+            out.ink_y_max = std.f64.max(out.ink_y_max, p.y)
+        }
+        out.contours.push(move pts)
     }
 }
 
@@ -186,15 +285,35 @@ pub fn scale_line_into_glyph(
     if line.width <= 0 || width <= 0 {
         fail bglyph.contour.ContourError.InvalidDimensions
     }
-    let k = width.to_f64() / line.width.to_f64()
-    let mid_x = line.width.to_f64() / 2.0
-    let mid_y = (line.ink_y_min + line.ink_y_max) / 2.0
-    let contours: Vec<Vec<bglyph.contour.PtI16>> = Vec.with_capacity(line.contours.len())
-    for c in line.contours {
+    outline_of(line.contours, Placement {
+        from_x: line.width.to_f64() / 2.0,
+        from_y: (line.ink_y_min + line.ink_y_max) / 2.0,
+        scale: width.to_f64() / line.width.to_f64(),
+        to_x: center_x.to_f64(),
+        to_y: center_y.to_f64(),
+    }, 0u16)?
+}
+
+/// Moves the point `from` to `to` and scales everything around it.
+priv struct Placement {
+    from_x: f64
+    from_y: f64
+    scale: f64
+    to_x: f64
+    to_y: f64
+}
+
+priv fn outline_of(
+    contours: [Vec<Pt>],
+    place: Placement,
+    advance: u16,
+) -> bglyph.contour.GlyphOutline fails { bglyph.contour.ContourError } {
+    let out: Vec<Vec<bglyph.contour.PtI16>> = Vec.with_capacity(contours.len())
+    for c in contours {
         let pts: Vec<bglyph.contour.PtI16> = Vec.with_capacity(c.len())
         for p in c {
-            let x = std.f64.round(center_x.to_f64() + (p.x - mid_x) * k)
-            let y = std.f64.round(center_y.to_f64() + (p.y - mid_y) * k)
+            let x = std.f64.round(place.to_x + (p.x - place.from_x) * place.scale)
+            let y = std.f64.round(place.to_y + (p.y - place.from_y) * place.scale)
             if x < -32768.0 || x > 32767.0 || y < -32768.0 || y > 32767.0 {
                 fail bglyph.contour.ContourError.CoordinateOverflow
             }
@@ -204,9 +323,9 @@ pub fn scale_line_into_glyph(
         while pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
             let _ = try pts.pop()
         }
-        if pts.len() >= 3 { contours.push(move pts) }
+        if pts.len() >= 3 { out.push(move pts) }
     }
-    let outline = bglyph.contour.outline_from_polygons(move contours, 0u16)
+    let outline = bglyph.contour.outline_from_polygons(move out, advance)
     bglyph.contour.check_outline_limits(outline)?
     outline
 }
@@ -272,13 +391,15 @@ pub fn ink_coverage(contours: [Vec<Pt>], area: CellBox, grid_w: u32, grid_h: u32
 /// A line of text as cells, with one empty cell around it.
 pub struct LineCells {
     pub cells: CellDrawing
-    /// The line's height including the margin, in em.
+    /// The height of all lines including the margin, in em.
     pub height_em: f64
+    /// Share of that height the lines after the first one take up.
+    pub below_share: f64
     /// Rows a character of normal height is drawn with; too few make the text unreadable.
     pub rows_per_em: f64
 }
 
-/// Draws the line with square cells, `wanted_rows_per_em` high or as many as `max_cells` allows. The font's
+/// Draws the text with square cells, `wanted_rows_per_em` high or as many as `max_cells` allows. The font's
 /// line height is kept around the ink so that text overlays of one font have the same proportions.
 pub fn line_to_cells(
     line: view LineDrawing,
@@ -288,7 +409,7 @@ pub fn line_to_cells(
 ) -> LineCells {
     let em = font.upem.to_f64()
     let top = std.f64.max(font.ascent.to_f64(), line.ink_y_max)
-    let bottom = std.f64.min(font.descent.to_f64(), line.ink_y_min)
+    let bottom = std.f64.min((font.descent.to_i32() + line.last_baseline).to_f64(), line.ink_y_min)
     let line_h = std.f64.max(1.0, top - bottom)
     let line_w = std.f64.max(1.0, line.width.to_f64())
 
@@ -320,6 +441,7 @@ pub fn line_to_cells(
     LineCells {
         cells: CellDrawing { dark: move dark, grid_w, grid_h },
         height_em: area.height / em,
+        below_share: -line.last_baseline.to_f64() / area.height,
         rows_per_em: em / cell,
     }
 }

@@ -1257,3 +1257,194 @@ test "an image word can be tried before its image is chosen, and each image mode
         for d in s.diagnostics { assert d.code != "IMAGE_ASSET_NOT_FOUND" }
     }
 }
+
+test "Enter, Backspace and the arrow keys edit a text of several lines like a text box" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        for size in [(1240.0f32, 800.0f32, "wide_body"), (720.0f32, 640.0f32, "compact_body")] {
+            let (w, h, body) = size
+            let s = init_gui_state(.None, .Some(.Ja))
+            s.splash_active = false
+            let cmds = ui.Cmds.new<Msg>()
+            gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
+            gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+            gui_update(mut s, .AddRule, mut cmds)
+            gui_update(mut s, .SetRuleTextValue { text: "地下を調べろ" }, mut cmds)
+            let ix = s.selected_rule_idx
+
+            let scene = ui.Scene.open<Msg>(256, w, h)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let lines = ui.key("root").child(body).child("center_scroll").child("text_lines")
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+            assert text_of(s, ix) == "地下を調べろ" && blank_lines_under_word(s, s.project.rules[ix]) == 0
+            assert scene.rect_of(ui.key("root").child(body).child("center_scroll").child("blank_lines_box")).is_none()
+
+            // What is typed, the text afterwards, and the empty lines it needs below the word
+            let steps: Vec<(ui.Input, str, u32)> = [
+                (.Focus { id: lines.child("line_0").child("f") }, "地下を調べろ", 0),
+                (.Key { key: .End }, "地下を調べろ", 0),
+                // Words still being converted are not part of the text; Enter afterwards starts a line
+                (.Preedit { text: "まる" }, "地下を調べろ", 0),
+                (.Commit { text: "。", composed: true }, "地下を調べろ。", 0),
+                // Nothing is drawn for an empty last line, so there is nothing to make room for yet
+                (.Key { key: .Enter }, "地下を調べろ。\n", 0),
+                (.Commit { text: "鍵は北門", composed: true }, "地下を調べろ。\n鍵は北門", 1),
+                // Up and Down keep the place in the line; Enter splits there
+                (.Key { key: .Left }, "地下を調べろ。\n鍵は北門", 1),
+                (.Key { key: .Left }, "地下を調べろ。\n鍵は北門", 1),
+                (.Key { key: .Up }, "地下を調べろ。\n鍵は北門", 1),
+                (.Key { key: .Enter }, "地下\nを調べろ。\n鍵は北門", 2),
+                // At the start of a line, Backspace joins it to the one above; elsewhere it deletes
+                (.Key { key: .Backspace }, "地下を調べろ。\n鍵は北門", 1),
+                (.Key { key: .Backspace }, "地を調べろ。\n鍵は北門", 1),
+                (.Key { key: .Down }, "地を調べろ。\n鍵は北門", 1),
+                (.Commit { text: "束" }, "地を調べろ。\n鍵束は北門", 1),
+                // Delete at the end of a line brings up the next one
+                (.Key { key: .Up }, "地を調べろ。\n鍵束は北門", 1),
+                (.Key { key: .End }, "地を調べろ。\n鍵束は北門", 1),
+                (.Key { key: .Delete }, "地を調べろ。鍵束は北門", 0),
+            ]
+            let notice = ui.key("root").child(body).child("center_scroll").child("blank_lines_box")
+            for i in 0..steps.len() {
+                let (ev, want, blank) = steps[i].clone()
+                scene.input_with(
+                    mut s,
+                    ev,
+                    gui_draw,
+                    { mut st, move m, move c =>
+                        gui_update(mut st, move m, mut c)
+                        c
+                    },
+                )
+                let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                note_text_caret(mut s, scene)
+                assert "$i ${text_of(s, ix)}" == "$i $want"
+                assert blank_lines_under_word(s, s.project.rules[ix]) == blank
+                assert scene.rect_of(notice).is_some() == (blank > 0)
+            }
+        }
+    }
+}
+
+test "buttons add and remove lines, undo takes back whole steps, and every word shows its own text" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.None, .Some(.En))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .AddRule, mut cmds)
+        gui_update(mut s, .SetRuleTextValue { text: "one" }, mut cmds)
+        let first = s.selected_rule_idx
+        gui_update(mut s, .AddTextLine, mut cmds)
+        gui_update(mut s, .EditTextLine { line: 1, change: typed("two", 0) }, mut cmds)
+        gui_update(mut s, .AddTextLine, mut cmds)
+        gui_update(mut s, .EditTextLine { line: 2, change: typed("three", 0) }, mut cmds)
+        assert text_of(s, first) == "one\ntwo\nthree"
+        assert blank_lines_under_word(s, s.project.rules[first]) == 2
+        gui_update(mut s, .RemoveTextLine { line: 1 }, mut cmds)
+        assert text_of(s, first) == "one\nthree" && s.text_lines.fields.len() == 2
+        gui_update(mut s, .UndoEdit, mut cmds)
+        assert text_of(s, first) == "one\ntwo\nthree" && s.text_lines.text() == "one\ntwo\nthree"
+        gui_update(mut s, .RedoEdit, mut cmds)
+        assert s.text_lines.text() == "one\nthree"
+
+        // Undo in a line that has nothing to take back goes on with the project
+        gui_update(mut s, .EditTextLine { line: 0, change: ui.FieldChange { operation: .Undo, selection: s.text_lines.fields[0].selection } }, mut cmds)
+        assert text_of(s, first) == "one\ntwo\nthree"
+
+        // Another word brings its own lines, also when both texts have the same number of lines
+        gui_update(mut s, .AddRule, mut cmds)
+        let second = s.selected_rule_idx
+        gui_update(mut s, .SetRuleTextValue { text: "x\ny\nz" }, mut cmds)
+        let stale = s.text_lines.fields[0].rev
+        gui_update(mut s, .SelectRule { index: first }, mut cmds)
+        assert s.text_lines.text() == "one\ntwo\nthree"
+        gui_update(mut s, .EditTextLine { line: 0, change: ui.FieldChange { operation: .Type, selection: s.text_lines.fields[0].selection, text: "!", basis: .Some(stale) } }, mut cmds)
+        assert text_of(s, first) == "one\ntwo\nthree" && text_of(s, second) == "x\ny\nz"
+
+        // Hidden inside a character, a text needs no room below; as a URL it has to be one line
+        gui_update(mut s, .SetRuleInput { text: "■SCAN" }, mut cmds)
+        gui_update(mut s, .SetRuleDrawingMode { mode_idx: 3 }, mut cmds)
+        assert blank_lines_under_word(s, s.project.rules[first]) == 0
+        gui_update(mut s, .SetRuleDrawingMode { mode_idx: 0 }, mut cmds)
+        assert blank_lines_under_word(s, s.project.rules[first]) == 2
+        gui_update(mut s, .SetRuleTextValue { text: "https://ex.test/7\nx" }, mut cmds)
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 1 }, mut cmds)
+        assert s.project.rules[first].output is .Url { value: url, .. } && !url.contains("\n")
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 0 }, mut cmds)
+        assert s.text_lines.text() == "https://ex.test/7\nx"
+    }
+}
+
+priv fn text_of(s: view GuiState, ix: u64) -> str {
+    if s.project.rules[ix].output is .Text { value, .. } { value.clone() } else { "(not a text)" }
+}
+
+priv fn typed(text: str, at: u64) -> ui.FieldChange {
+    let f = ui.TextField {}
+    f.select(at, at)
+    ui.FieldChange { operation: .Type, selection: f.selection, text: text.clone() }
+}
+
+test "the caret of an input field is one line tall, and every field knows where its characters are" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.None, .Some(.Ja))
+        s.splash_active = false
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .ViewportChanged { w: 1240.0, h: 800.0 }, mut cmds)
+        gui_update(mut s, .AddRule, mut cmds)
+        gui_update(mut s, .SetRuleInput { text: "第7倉庫WiB2" }, mut cmds)
+        gui_update(mut s, .ToggleRuleAdvanced, mut cmds)
+        gui_update(mut s, .TogglePreviewOptions, mut cmds)
+        let long = std.text.join(Vec.filled(80, "地下二階を"), "")
+        let scroll = ui.key("root").child("wide_body").child("center_scroll")
+        // Outputs with a field each: a text, a text too long to measure every start of, a URL, a QR code
+        let outputs: [(u64, str); 4] = [(0, "調べて。Will"), (0, long), (1, "https://ex.test/will/7"), (3, "https://ex.test/will/7")]
+        for (kind, value) in outputs {
+            gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+            gui_update(mut s, .SetRuleOutputKind { kind_idx: kind }, mut cmds)
+            gui_update(mut s, .SetRuleTextValue { text: value.clone() }, mut cmds)
+            for step in [1u64, 0] {
+                gui_update(mut s, .SetGuidedStep { step }, mut cmds)
+                let scene = ui.Scene.open<Msg>(256, 1240.0, 800.0)
+                scene.prefer(.Instant)
+                let shell = ui.FakeShell {}
+                let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                assert scene.slab.v.fields.len() >= (if step == 1 { 3 } else { 1 })
+                for f in scene.slab.v.fields {
+                    if f.value_len == 0 { continue }
+                    // A stop before the first character and one after each
+                    assert f.stop_count >= 2
+                    let first = f.first_stop.to_u64()
+                    let last = first + f.stop_count.to_u64() - 1
+                    assert scene.slab.v.field_stops[first].byte == 0 && scene.slab.v.field_stops[first].x == 0.0
+                    assert scene.slab.v.field_stops[last].byte == f.value_len.to_u64()
+                    for i in first..last {
+                        assert scene.slab.v.field_stops[i].x < scene.slab.v.field_stops[i + 1].x
+                    }
+                }
+                if step != 1 { continue }
+                scene.input_with(mut s, .Focus { id: scroll.child("rule_in_f") }, gui_draw, { mut st, move m, move c =>
+                    gui_update(mut st, move m, mut c)
+                    c
+                })
+                let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                let carets: Vec<ui.Rect> = []
+                for p in scene.slab.shown.field_paints { if p.caret_ink { carets.push(p.mark.at) } }
+                assert carets.len() == 1
+                assert carets[0].h >= 18.0 && carets[0].h <= 26.0 && carets[0].y >= 8.0
+            }
+        }
+    }
+}

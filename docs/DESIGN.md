@@ -353,7 +353,8 @@ The output and the drawing mode are independent. `src/drawing.blood` turns every
 | `image` | Traced contours of the thresholded picture | The thresholded picture |
 | `qr` | Module matrix with a light margin of at least 4 modules | The module matrix itself |
 
-- **Standard** bypasses this path, so its output is byte-identical to earlier versions.
+- **Standard** bypasses this path, except for a text of several lines, so its output is byte-identical to earlier versions.
+- **Several lines of text:** `GSUB` can only put glyphs next to each other, so a text with line breaks is one drawing in every mode. The first baseline is that of the trigger; the next ones follow below at the font's own line height (at least 1 em), and the advance is that of the widest line. In standard mode the drawing is cut between characters into glyphs of about 12 em. The font's `ascent`, `descent` and line gap stay as they are: raising them would move the lines of every document apart. That is why the page needs empty lines below the trigger, and why the distance is not wider than the font's own: with 1.1 em, one empty line was not enough at the default line spacing of a browser.
 - **Slices** cut at shared integer coordinates. For a QR code the cuts are moved to module boundaries, so no module is split.
 - **Overlay, `halftone`** is the 2-of-4 dot pattern of 9.2.
 - **Overlay, `partition`** assigns every dark cell of a mask `M` to exactly one layer. The LCG `s = (1664525 * s + 1013904223) mod 2^32` advances once per dark cell in row-major order, and its top bit picks the layer. Therefore `A OR B == M` and `A AND B == 0`. Both layers use the same grid and the same origin. It is the only choice for QR codes, because a halftoned code has no solid modules to read.
