@@ -685,6 +685,45 @@ test "the startup screen types its lines in order, leaves time to read them, end
     }
 }
 
+test "the ghost in the top-left icon blinks briefly now and then without touching the project" {
+    // Short blinks, seconds apart, with one double blink in the cycle
+    let doubles: u64 = 0
+    for turn in 0u64..10 {
+        let wait = mark_blink_wait_ms(turn)
+        if turn % 2 == 1 {
+            assert wait <= 200
+        } else if wait < 1000 {
+            doubles += 1
+        } else {
+            assert wait >= 3000
+        }
+        assert wait == mark_blink_wait_ms(turn + 10)
+    }
+    assert doubles == 1
+
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.None, .Some(.Ja))
+        s.brand_icon_light_id = ui.ImageId { raw: 1 }
+        s.brand_icon_dark_id = ui.ImageId { raw: 1 }
+        let scene = ui.Scene.open<Msg>(256, 1240.0, 800.0)
+        scene.prefer(.Instant)
+        let fake_shell = ui.FakeShell {}
+        let eyes = ui.key("root").child("topbar").child("top_left").child("brand").child("closed_eyes")
+        for closed in [false, true, false] {
+            scene.invalidate()
+            let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+            assert scene.rect_of(eyes).is_some() == closed
+            let cmds = ui.Cmds.new<Msg>()
+            gui_update(mut s, .AdvanceMarkBlink, mut cmds)
+        }
+        assert !s.unsaved
+    }
+}
+
 test "Pattern 06 4-step guided flow, Dark/Light theme switching without font rebuilds, and startup full-logo splash screen" {
     provide {
         std.sys.Host,

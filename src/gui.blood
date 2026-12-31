@@ -3,6 +3,9 @@ namespace bglyph.gui
 pub const VISIBLE_RULE_ROWS: u64 = 20
 pub const MAX_VISIBLE_DIAG_CALLOUTS: u64 = 24
 pub const MAX_UNDO_HISTORY: u64 = 50
+/// Size of the top-left icon in points. Its bitmap has twice as many pixels for high-density screens.
+pub const BRAND_MARK_PT: f32 = 32.0
+pub const BRAND_MARK_PX: u32 = 64
 /// How long the startup screen stays, including its closing fade.
 pub const SPLASH_DURATION_MS: i64 = 6000
 /// A moment when the startup screen has finished moving and shows everything.
@@ -528,6 +531,7 @@ pub enum Msg {
     SetGuidedStep { step: u64 }
     SetTopViewMode { mode: u64 }
     FinishStartupSplash
+    AdvanceMarkBlink
     TestSelectedRuleInPreview
     TogglePreviewOptions
     ToggleRuleAdvanced
@@ -951,6 +955,7 @@ pub struct GuiState {
     pub splash_active: bool
     pub splash_ms: i64       // Time since the startup screen appeared
     pub splash_start_ns: u64 // 0 until the logo is ready to be shown
+    pub mark_blink_turn: u64 // Even while the eyes of the top-left ghost are open, odd while closed
     pub shot_tour_active: bool
     pub viewport_w: f32
     pub viewport_h: f32
@@ -1372,6 +1377,7 @@ pub fn init_gui_state(
         splash_active: false,
         splash_ms: 0,
         splash_start_ns: 0,
+        mark_blink_turn: 0,
         shot_tour_active: false,
         viewport_w: 1280.0,
         viewport_h: 820.0,
@@ -6948,6 +6954,9 @@ pub fn gui_update(
         .FinishStartupSplash => {
             s.splash_active = false
         },
+        .AdvanceMarkBlink => {
+            s.mark_blink_turn += 1
+        },
         .SetGuidedStep { step } => {
             let next_step: u64 = if step >= 3 { 3 } else { step }
             let was_vis = is_preview_visible(s)
@@ -9070,6 +9079,13 @@ priv fn draw_rule_compat_strip(
     }
 }
 
+/// How long the top-left ghost keeps its eyes open or closed. The gaps differ, and one blink is
+/// double, so that it does not look mechanical.
+pub fn mark_blink_wait_ms(turn: u64) -> i64 {
+    let open_ms: [i64; 5] = [4300, 5900, 170, 3700, 6800]
+    if turn % 2 == 1 { 130 } else { open_ms[(turn / 2) % 5] }
+}
+
 priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
     let title_dirty = if s.unsaved { " *" } else { "" }
     let title_base = bglyph.i18n.tr(s.lang, "gui.title")
@@ -9096,6 +9112,8 @@ priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
             sh.every("splash_frame", std.time.millis(16), .NoOp)
             // The run loop ends the startup screen; this only covers a host without a clock.
             sh.every("startup_splash", std.time.millis(SPLASH_DURATION_MS + 2000), .FinishStartupSplash)
+        } else {
+            sh.every("mark_blink", std.time.millis(mark_blink_wait_ms(s.mark_blink_turn)), .AdvanceMarkBlink)
         }
     }
 }
@@ -9210,6 +9228,24 @@ pub fn advance_startup_splash(mut s: GuiState, now_ns: u64) {
     if s.splash_ms >= SPLASH_DURATION_MS { s.splash_active = false }
 }
 
+/// Closes the ghost's eyes on a drawn logo. `k` is points per logo unit, `left` and `top` are where
+/// the B starts in those units, and `paper` is the color seen through the ghost.
+priv fn paint_closed_eyes(mut c: ui.canvas.Ctx, k: f32, left: f32, top: f32, paper: ui.Color, ink: ui.Color) {
+    for eye in [44.0f32, 58.0] {
+        let x = eye + left
+        c.line(
+            ui.canvas.Pt.new(x * k, (top + 31.0) * k),
+            ui.canvas.Pt.new(x * k, (top + 39.0) * k),
+            ui.canvas.StrokeStyle { width: 11.0 * k, ink: paper, caps: ui.CAP_ROUND },
+        )
+        c.line(
+            ui.canvas.Pt.new((x - 3.5) * k, (top + 37.0) * k),
+            ui.canvas.Pt.new((x + 3.5) * k, (top + 37.0) * k),
+            ui.canvas.StrokeStyle { width: std.num.max<f32>(2.6 * k, 0.7), ink, caps: ui.CAP_ROUND },
+        )
+    }
+}
+
 /// The logo, the drop of blood that falls out of its B, and the line the drop turns into.
 priv fn draw_splash_art(
     f: SplashFrame,
@@ -9243,18 +9279,7 @@ priv fn draw_splash_art(
             let drop_x = 60.0 * k
             let hole_y = 92.0 * k
             if has_logo && f.eyes_closed {
-                for ex in [53.0f32, 67.0] {
-                    c.line(
-                        ui.canvas.Pt.new(ex * k, 43.0 * k),
-                        ui.canvas.Pt.new(ex * k, 51.0 * k),
-                        ui.canvas.StrokeStyle { width: 11.0 * k, ink: th.surface, caps: ui.CAP_ROUND },
-                    )
-                    c.line(
-                        ui.canvas.Pt.new((ex - 3.5) * k, 49.0 * k),
-                        ui.canvas.Pt.new((ex + 3.5) * k, 49.0 * k),
-                        ui.canvas.StrokeStyle { width: 2.6 * k, ink: th.crimson, caps: ui.CAP_ROUND },
-                    )
-                }
+                paint_closed_eyes(mut c, k, 9.0, 12.0, th.surface, th.crimson)
             }
             if has_logo && f.drop_shown {
                 let y = hole_y + (line_y - hole_y) * f.drop_fall
@@ -9447,7 +9472,15 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
             v.row("top_left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 let bmark = active_brand_mark_id(s)
                 if !bmark.is_none() {
-                    v.image("brand_mark", ui.Size { w: 22.0, h: 22.0 }, bmark)
+                    v.stack("brand", ui.Box { w: .Fixed { pt: BRAND_MARK_PT }, h: .Fixed { pt: BRAND_MARK_PT } }) { mut v =>
+                        v.image("brand_mark", ui.Size { w: BRAND_MARK_PT, h: BRAND_MARK_PT }, bmark)
+                        if s.mark_blink_turn % 2 == 1 {
+                            // The mark's viewBox is "-8 -6 112 112"
+                            v.canvas("closed_eyes", ui.Size { w: BRAND_MARK_PT, h: BRAND_MARK_PT }) { mut c, _t =>
+                                paint_closed_eyes(mut c, BRAND_MARK_PT / 112.0, 8.0, 6.0, th.bg, th.crimson)
+                            }
+                        }
+                    }
                 }
                 // The name of what is being edited matters more than the app name when space is tight.
                 if s.viewport_w >= 1120.0 {
@@ -12847,8 +12880,8 @@ priv fn run_desktop_gui_with_tasks(
 
         // Pre-rasterize Dark & Light topbar brand marks and full startup wordmark logos in memory (~1.5 ms)
         // while the background worker compiles the initial font concurrently!
-        let (bd_w, bd_h, bd_rgba) = bglyph.brand_icon.render_topbar_mark_rgba(56)
-        let (bl_w, bl_h, bl_rgba) = bglyph.brand_icon.render_topbar_mark_themed_rgba(56, true)
+        let (bd_w, bd_h, bd_rgba) = bglyph.brand_icon.render_topbar_mark_rgba(BRAND_MARK_PX)
+        let (bl_w, bl_h, bl_rgba) = bglyph.brand_icon.render_topbar_mark_themed_rgba(BRAND_MARK_PX, true)
         let (wd_w, wd_h, wd_rgba) = bglyph.brand_icon.render_full_wordmark_rgba(1160, false)
         let (wl_w, wl_h, wl_rgba) = bglyph.brand_icon.render_full_wordmark_rgba(1160, true)
 
