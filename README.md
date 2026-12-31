@@ -6,8 +6,6 @@
   </picture>
 </p>
 
-# BloodyGlyphantom (`bglyph`)
-
 [日本語の説明書はこちら (README.ja.md)](./README.ja.md) | [Story & ARG Web Embedding Manual (docs/STORY_EMBEDDING_GUIDE.md)](./docs/STORY_EMBEDDING_GUIDE.md) | [AI Agent Proposal Guide (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [Architecture & Profiling Log (docs/DESIGN.md)](./docs/DESIGN.md)
 
 **BloodyGlyphantom** (`bglyph`) is a bilingual (English and Japanese) native desktop application and CLI written in **[Blood](https://blood-lang.org/)** for collaboratively authoring static OpenType fonts (`.ttf` and `.woff2`) that react to specific literal words or phrases.
