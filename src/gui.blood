@@ -5377,6 +5377,167 @@ priv fn next_unique_proj_stored_name(
     }
 }
 
+/// Where a project that was never saved keeps the files it takes in.
+priv fn unsaved_files_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(settings) = bglyph.model.user_settings_path() else { return .None }
+    let parent = bglyph.model.host_parent(settings)
+    if parent.is_empty() { .None } else { .Some(bglyph.model.host_join(parent, "unsaved")) }
+}
+
+/// Call this before a file is taken into the project. A project that was never saved starts in the
+/// folder of the bundled sample, which belongs to the app: files put there would be passed on with the
+/// app and lost when it is replaced. False when there is no other place, which the status line tells.
+priv fn leave_sample_folder(mut s: GuiState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if s.project_path.is_some() { return true }
+    if unsaved_files_dir() is .Some(dir) {
+        if s.project_dir == dir { return true }
+        if (try std.sys.Fs.make_dir_all(dir.clone())).is_ok() {
+            carry_project_files(s.project, s.project_dir.clone(), dir.clone())
+            s.project_dir = dir
+            return true
+        }
+    }
+    s.status_banner = bglyph.i18n.tr(s.lang, "gui.unsaved_files.no_place")
+    s.status_is_error = true
+    false
+}
+
+/// Copies an outside file into `assets/` of the project and returns its path from there. A different
+/// file that already has the name is kept, and the new one gets a number.
+priv fn take_into_assets(
+    project_dir: str,
+    chosen: str,
+    wanted_name: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(chosen.clone())).ok() else {
+        return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [chosen.clone(), "read failed"]))
+    }
+    let assets_dir = bglyph.model.host_join(project_dir, "assets")
+    if (try std.sys.Fs.make_dir_all(assets_dir.clone())).is_err() {
+        return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [assets_dir, "mkdir failed"]))
+    }
+    let (stem, ext) = split_stem_and_ext(wanted_name.clone())
+    let name = wanted_name
+    let n: u64 = 1
+    loop {
+        let dst = bglyph.model.host_join(assets_dir, name)
+        if !((try std.sys.Fs.exists(dst.clone())).ok() ?? false) {
+            if (try std.sys.Fs.copy_file(chosen, dst.clone())).is_err() {
+                return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [dst, "copy failed"]))
+            }
+            return .Ok("assets/$name")
+        }
+        if (try std.sys.Fs.read(dst)).ok() is .Some(there) {
+            if there == bytes { return .Ok("assets/$name") }
+        }
+        n += 1
+        name = "${stem}_$n$ext"
+    }
+}
+
+/// The path of a chosen file from the project folder. A file from elsewhere is copied into `assets/`,
+/// as `name` if one is given. `.None` when that failed, which the status line tells.
+priv fn project_path_of_chosen_file(
+    mut s: GuiState,
+    chosen: str,
+    name: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !leave_sample_folder(mut s) { return .None }
+    let rel = normalize_portable_rel_path(bglyph.model.portable_relative_path(s.project_dir.clone(), chosen.clone()))
+    if bglyph.model.is_safe_relative_path(rel.clone()) { return .Some(rel) }
+    let wanted = name ?? file_basename_any_sep(chosen.clone())
+    match take_into_assets(s.project_dir.clone(), chosen, wanted, s.lang) {
+        .Ok(taken) => .Some(taken),
+        .Err(msg) => {
+            s.status_banner = msg
+            s.status_is_error = true
+            .None
+        },
+    }
+}
+
+/// Makes a chosen picture usable in the selected rule and returns its path from the project folder.
+pub fn import_rule_image_in_state(mut s: GuiState, chosen: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    project_path_of_chosen_file(mut s, chosen, .None)
+}
+
+pub fn import_base_font_in_state(mut s: GuiState, chosen: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(rel) = project_path_of_chosen_file(mut s, chosen, .Some("base.ttf")) else { return }
+    push_undo_snapshot(mut s)
+    s.project.font.base = rel
+    s.project_epoch += 1
+    s.light_base_path_key = ""
+    ensure_light_base_loaded(mut s)
+    mark_project_edited_fast(mut s, false)
+}
+
+/// The folder an "open" dialog shows first. A project that was never saved has none worth showing, so
+/// the system decides.
+priv fn open_dialog_dir(s: view GuiState) -> Option<str> {
+    if s.project_path.is_some() { .Some(s.project_dir.clone()) } else { .None }
+}
+
+/// The folder a "save" dialog shows first: that of the project, or else the user's documents.
+pub fn save_dialog_dir(s: view GuiState) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if s.project_path.is_some() { return .Some(s.project_dir.clone()) }
+    let home = (std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "").trim()
+    if home.is_empty() { return .None }
+    let docs = bglyph.model.host_join(home.clone(), "Documents")
+    if (try std.sys.Fs.exists(docs.clone())).ok() ?? false { .Some(docs) } else { .Some(home) }
+}
+
+/// Copies the base font, its licence, the pictures and the hidden files of a project to another folder,
+/// at the same relative paths. Files that are there already stay.
+priv fn carry_project_files(proj: view bglyph.model.Project, from_dir: str, to_dir: str) needs { std.sys.Fs } {
+    let rel_assets_to_copy: Vec<str> = []
+    if bglyph.model.is_safe_relative_path(proj.font.base) {
+        rel_assets_to_copy.push(proj.font.base.clone())
+    }
+    for r in proj.rules {
+        if r.output is .Image { path, .. } {
+            if bglyph.model.is_safe_relative_path(path.clone()) {
+                rel_assets_to_copy.push(path.clone())
+            }
+        }
+    }
+    for att in proj.attachments {
+        if bglyph.model.is_safe_relative_path(att.path.clone()) {
+            rel_assets_to_copy.push(att.path.clone())
+        }
+    }
+
+    for rel in rel_assets_to_copy {
+        let src_full = bglyph.model.resolve_asset_path(from_dir, rel)
+        let dst_full = bglyph.model.resolve_asset_path(to_dir, rel)
+        let src_ex = (try std.sys.Fs.exists(src_full.clone())).ok() ?? false
+        let dst_ex = (try std.sys.Fs.exists(dst_full.clone())).ok() ?? false
+        if src_ex && !dst_ex {
+            let dst_parent = bglyph.model.host_parent(dst_full.clone())
+            if !dst_parent.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(dst_parent)
+            }
+            let _ = try std.sys.Fs.copy_file(src_full, dst_full)
+        }
+    }
+
+    // Also copy sibling OFL/LICENSE next to font.base if present
+    let cur_base_full = bglyph.model.resolve_asset_path(from_dir.clone(), proj.font.base.clone())
+    let cur_base_dir = bglyph.model.host_parent(cur_base_full)
+    let new_base_full = bglyph.model.resolve_asset_path(to_dir.clone(), proj.font.base.clone())
+    let new_base_dir = bglyph.model.host_parent(new_base_full)
+    if !cur_base_dir.is_empty() && !new_base_dir.is_empty() {
+        for lic_cand in ["OFL.txt", "LICENSE.txt", "FONT_LICENSE.txt"] {
+            let lsrc = bglyph.model.host_join(cur_base_dir, lic_cand)
+            let ldst = bglyph.model.host_join(new_base_dir, lic_cand)
+            if ((try std.sys.Fs.exists(lsrc.clone())).ok() ?? false) && !((try std.sys.Fs.exists(ldst.clone())).ok() ?? false) {
+                let _ = try std.sys.Fs.make_dir_all(new_base_dir)
+                let _ = try std.sys.Fs.copy_file(lsrc, ldst)
+            }
+        }
+    }
+}
+
 /// Copies an external file into `assets/attachments/` inside `project_dir` WITHOUT colliding with or
 /// overwriting any existing file, or returns its portable relative path directly if already inside `project_dir`.
 priv fn stage_or_relativize_project_attachment_file(
@@ -5452,7 +5613,8 @@ priv fn stage_or_relativize_project_attachment_file(
 pub fn import_project_attachment_from_path_in_state(
     mut s: GuiState,
     chosen_path: str,
-) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    if !leave_sample_folder(mut s) { return }
     match stage_or_relativize_project_attachment_file(s.project_dir.clone(), chosen_path, s.lang) {
         .Ok(pair) => {
             let rel_path = pair.0
@@ -5501,53 +5663,7 @@ pub fn save_project_as_in_state(mut s: GuiState, dest_path: str) needs { std.sys
     let same_dir = std.path.normalize_in(flavor, dest_dir.clone()) == std.path.normalize_in(flavor, s.project_dir.clone())
 
     if !same_dir {
-        // Copy base font, referenced rule image assets, and referenced attachment files into `dest_dir` preserving relative paths!
-        let rel_assets_to_copy: Vec<str> = []
-        if bglyph.model.is_safe_relative_path(s.project.font.base) {
-            rel_assets_to_copy.push(s.project.font.base.clone())
-        }
-        for r in s.project.rules {
-            if r.output is .Image { path, .. } {
-                if bglyph.model.is_safe_relative_path(path.clone()) {
-                    rel_assets_to_copy.push(path.clone())
-                }
-            }
-        }
-        for att in s.project.attachments {
-            if bglyph.model.is_safe_relative_path(att.path.clone()) {
-                rel_assets_to_copy.push(att.path.clone())
-            }
-        }
-
-        for rel in rel_assets_to_copy {
-            let src_full = bglyph.model.resolve_asset_path(s.project_dir, rel)
-            let dst_full = bglyph.model.resolve_asset_path(dest_dir, rel)
-            let src_ex = (try std.sys.Fs.exists(src_full.clone())).ok() ?? false
-            let dst_ex = (try std.sys.Fs.exists(dst_full.clone())).ok() ?? false
-            if src_ex && !dst_ex {
-                let dst_parent = bglyph.model.host_parent(dst_full.clone())
-                if !dst_parent.is_empty() {
-                    let _ = try std.sys.Fs.make_dir_all(dst_parent)
-                }
-                let _ = try std.sys.Fs.copy_file(src_full, dst_full)
-            }
-        }
-
-        // Also copy sibling OFL/LICENSE next to font.base if present
-        let cur_base_full = bglyph.model.resolve_asset_path(s.project_dir.clone(), s.project.font.base.clone())
-        let cur_base_dir = bglyph.model.host_parent(cur_base_full)
-        let new_base_full = bglyph.model.resolve_asset_path(dest_dir.clone(), s.project.font.base.clone())
-        let new_base_dir = bglyph.model.host_parent(new_base_full)
-        if !cur_base_dir.is_empty() && !new_base_dir.is_empty() {
-            for lic_cand in ["OFL.txt", "LICENSE.txt", "FONT_LICENSE.txt"] {
-                let lsrc = bglyph.model.host_join(cur_base_dir, lic_cand)
-                let ldst = bglyph.model.host_join(new_base_dir, lic_cand)
-                if ((try std.sys.Fs.exists(lsrc.clone())).ok() ?? false) && !((try std.sys.Fs.exists(ldst.clone())).ok() ?? false) {
-                    let _ = try std.sys.Fs.make_dir_all(new_base_dir)
-                    let _ = try std.sys.Fs.copy_file(lsrc, ldst)
-                }
-            }
-        }
+        carry_project_files(s.project, s.project_dir.clone(), dest_dir.clone())
     }
 
     match bglyph.collab.save_project_locked(dest_path.clone(), s.project, .None, s.lang) {
@@ -5677,10 +5793,10 @@ priv fn run_guarded_action(
     }
 }
 
-priv fn save_project_as_dialog_in_state(mut s: GuiState) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+priv fn save_project_as_dialog_in_state(mut s: GuiState) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
     let picked = bglyph.platform.pick_save_path(
         if s.lang == .Ja { "プロジェクトの保存先" } else { "Save project.json As" },
-        .Some(s.project_dir.clone()),
+        save_dialog_dir(s),
         "project.json",
         ["json"],
     )
@@ -5690,7 +5806,7 @@ priv fn save_project_as_dialog_in_state(mut s: GuiState) needs { std.sys.Fs, bgl
 }
 
 /// Saves to the current project file, or asks for a location when the project has never been saved.
-priv fn save_current_project_in_state(mut s: GuiState) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+priv fn save_current_project_in_state(mut s: GuiState) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
     let .Some(pp) = s.project_path.clone() else {
         save_project_as_dialog_in_state(mut s)
         return
@@ -6010,7 +6126,7 @@ priv fn apply_msg(
         .ExportFontsDialog => {
             let picked_dir_opt = bglyph.platform.pick_open_path(
                 "Choose Export Folder for TTF + WOFF2",
-                .Some(s.project_dir.clone()),
+                save_dialog_dir(s),
                 [],
                 true,
             )
@@ -6161,27 +6277,11 @@ priv fn apply_msg(
         .PickBaseFontDialog => {
             let picked = bglyph.platform.pick_open_path(
                 "Select Static TrueType Base Font (.ttf)",
-                .Some(s.project_dir.clone()),
+                open_dialog_dir(s),
                 ["ttf"],
                 false,
             )
-            if picked is .Some(chosen) {
-                let rel = normalize_portable_rel_path(bglyph.model.portable_relative_path(s.project_dir.clone(), chosen.clone()))
-                push_undo_snapshot(mut s)
-                if bglyph.model.is_safe_relative_path(rel.clone()) {
-                    s.project.font.base = rel
-                } else {
-                    let assets_dir = bglyph.model.host_join(s.project_dir.clone(), "assets")
-                    let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
-                    let dst = bglyph.model.host_join(assets_dir, "base.ttf")
-                    let _ = try std.sys.Fs.copy_file(chosen, dst)
-                    s.project.font.base = "assets/base.ttf"
-                }
-                s.project_epoch += 1
-                s.light_base_path_key = ""
-                ensure_light_base_loaded(mut s)
-                mark_project_edited_fast(mut s, false)
-            }
+            if picked is .Some(chosen) { import_base_font_in_state(mut s, chosen) }
         },
         .SetSearchQuery { text } => {
             if s.search_query != text {
@@ -6679,23 +6779,12 @@ priv fn apply_msg(
             if s.selected_rule_idx < s.project.rules.len() {
                 let picked = bglyph.platform.pick_open_path(
                     "Select PNG or JPEG Image",
-                    .Some(s.project_dir.clone()),
+                    open_dialog_dir(s),
                     ["png", "jpg", "jpeg"],
                     false,
                 )
                 if picked is .Some(chosen) {
-                    let rel = normalize_portable_rel_path(bglyph.model.portable_relative_path(s.project_dir.clone(), chosen.clone()))
-                    let final_rel = if bglyph.model.is_safe_relative_path(rel.clone()) {
-                        rel
-                    } else {
-                        let assets_dir = bglyph.model.host_join(s.project_dir.clone(), "assets")
-                        let _ = try std.sys.Fs.make_dir_all(assets_dir.clone())
-                        let fname = file_basename_any_sep(chosen.clone())
-                        let dst = bglyph.model.host_join(assets_dir, fname.clone())
-                        let _ = try std.sys.Fs.copy_file(chosen, dst)
-                        "assets/$fname"
-                    }
-                    cmds.send(.SetRuleImagePath { text: final_rel })
+                    if import_rule_image_in_state(mut s, chosen) is .Some(rel) { cmds.send(.SetRuleImagePath { text: rel }) }
                 }
             }
         },
@@ -7221,7 +7310,7 @@ priv fn apply_msg(
         .LoadProposalDialog => {
             let picked = bglyph.platform.pick_open_path(
                 "Open *.proposal.json",
-                .Some(s.project_dir.clone()),
+                open_dialog_dir(s),
                 ["json"],
                 false,
             )
@@ -7434,7 +7523,7 @@ priv fn apply_msg(
         .PickProjectAttachmentDialog => {
             let picked = bglyph.platform.pick_open_path(
                 "Select File to Attach to Project Font",
-                .Some(s.project_dir.clone()),
+                open_dialog_dir(s),
                 [],
                 false,
             )
@@ -7453,11 +7542,12 @@ priv fn apply_msg(
             if s.selected_proj_att_idx < s.project.attachments.len() {
                 let picked = bglyph.platform.pick_open_path(
                     "Select Replacement Attachment File",
-                    .Some(s.project_dir.clone()),
+                    open_dialog_dir(s),
                     [],
                     false,
                 )
                 if picked is .Some(chosen) {
+                    if !leave_sample_folder(mut s) { return }
                     match stage_or_relativize_project_attachment_file(s.project_dir.clone(), chosen, s.lang) {
                         .Ok(pair) => {
                             let ix = s.selected_proj_att_idx
@@ -7597,7 +7687,7 @@ priv fn apply_msg(
         .PickStandaloneFontDialog => {
             let picked = bglyph.platform.pick_open_path(
                 "Select Font (.ttf or .woff2)",
-                .Some(s.project_dir.clone()),
+                open_dialog_dir(s),
                 ["ttf", "woff2"],
                 false,
             )
@@ -7723,7 +7813,7 @@ priv fn apply_msg(
         .PickStandaloneAddFileDialog => {
             let picked = bglyph.platform.pick_open_path(
                 "Select File to Attach to Standalone Font",
-                .Some(s.project_dir.clone()),
+                open_dialog_dir(s),
                 [],
                 false,
             )
@@ -7822,7 +7912,7 @@ priv fn apply_msg(
             if s.standalone_selected_idx < s.standalone_entries.len() {
                 let picked = bglyph.platform.pick_open_path(
                     "Select Replacement File",
-                    .Some(s.project_dir.clone()),
+                    open_dialog_dir(s),
                     [],
                     false,
                 )
@@ -7915,7 +8005,7 @@ priv fn apply_msg(
                 s.standalone_extract_plan = .None
                 wipe_standalone_pass_modal(mut s)
                 let tail_note = if s.standalone_entries.is_empty() {
-                    if s.lang == .Ja { "（添付はもうありません）" } else { " (no attachments left)" }
+                    if s.lang == .Ja { "（隠しファイルはもうありません）" } else { " (no hidden files left)" }
                 } else {
                     ""
                 }
@@ -8081,7 +8171,7 @@ priv fn apply_msg(
             let start_dir: Option<str> = if !s.standalone_font_path.is_empty() {
                 .Some(bglyph.model.project_dir_of(s.standalone_font_path.clone()))
             } else {
-                .Some(s.project_dir.clone())
+                open_dialog_dir(s)
             }
             if bglyph.platform.pick_open_path("Choose Folder for Attachment Extraction", start_dir, [], true) is .Some(dir) {
                 if s.standalone_extract_dir_input != dir {
@@ -10146,7 +10236,8 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
                     v.text("app_brand_lbl", "BloodyGlyphantom", brand_title_st)
                     v.text("proj_family_lbl", "—  ${truncate_display(s.project.font.family.clone(), 30)}", family_pill_st)
                 } else {
-                    v.text("proj_family_lbl", truncate_display(s.project.font.family.clone(), if s.viewport_w >= 900.0 { 24 } else { 10 }), brand_title_st)
+                    let name_len: u64 = if s.viewport_w >= WIDE_LAYOUT_MIN_W { 24 } else if s.viewport_w >= 900.0 { 18 } else { 10 }
+                    v.text("proj_family_lbl", truncate_display(s.project.font.family.clone(), name_len), brand_title_st)
                 }
                 if s.unsaved {
                     kit_badge(mut v, "save_badge", if lang == .Ja { "未保存" } else { "Unsaved" }, .Warn, th)
@@ -10195,7 +10286,10 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
 
                 // Inside this view the red "back" button already leads out of it
                 if s.top_view_mode != 1 {
-                    outline_button(mut v, "btn_standalone_mode", bglyph.i18n.tr(lang, "gui.top.standalone_btn"), th, 30.0, 11.0, .SetTopViewMode { mode: 1 })
+                    let sa_full = bglyph.i18n.tr(lang, "gui.top.standalone_btn")
+                    let sa_lbl = if s.viewport_w >= WIDE_LAYOUT_MIN_W { sa_full.clone() } else { bglyph.i18n.tr(lang, "gui.top.standalone_btn_short") }
+                    outline_button(mut v, "btn_standalone_mode", sa_lbl, th, 30.0, 11.0, .SetTopViewMode { mode: 1 })
+                    if s.viewport_w < WIDE_LAYOUT_MIN_W { v.describe_label(sa_full) }
                 }
 
                 // Instant Dark / Light Theme Toggle (0 ms Mouse-Down)
@@ -13324,7 +13418,9 @@ priv fn draw_standalone_detail_and_actions_pane(
 ) {
     let lang = s.lang
     if s.standalone_font_path.is_empty() {
+        kit_heading(mut v, "sa_start_hd", bglyph.i18n.tr(lang, "gui.sa.start_hd"), th)
         v.text("sa_start", bglyph.i18n.tr(lang, "gui.sa.start_hint"), muted_st)
+        v.text("sa_start_note", bglyph.i18n.tr(lang, "gui.sa.start_note"), muted_st)
         draw_standalone_diagnostics(s, mut v, th)
         return
     }

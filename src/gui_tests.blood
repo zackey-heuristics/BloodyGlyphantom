@@ -1800,3 +1800,78 @@ test "the recommended split can be used with one click, and says so when there i
         }
     }
 }
+
+test "a project that was never saved keeps the files it takes in outside the app" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-unsaved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("user_cfg")?
+        let home = tmp.join("home")?
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        for dir in [home.clone(), a.clone(), b.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        let picture = bglyph.model.host_join(a.clone(), "plan.png")
+        let namesake = bglyph.model.host_join(b.clone(), "plan.png")
+        std.sys.Fs.write_atomic(picture.clone(), bglyph.image_glyph.generate_sample_plan_png()?)?
+        std.sys.Fs.write_atomic(namesake.clone(), std.sys.Fs.read("examples/assets/keyhole.png")?)?
+        let secret = bglyph.model.host_join(b.clone(), "call.txt")
+        std.sys.Fs.write_atomic(secret.clone(), b"north gate")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg.clone())
+            std.sys.Env.TestControl.set("HOME", home.clone())
+            std.sys.Env.TestControl.set("USERPROFILE", home.clone())
+            let cmds = ui.Cmds.new<Msg>()
+            let s = init_gui_state(.None, .Some(.Ja))
+            let app_dir = s.project_dir.clone()
+            let app_assets = bglyph.model.host_join(app_dir.clone(), "assets")
+            assert !std.sys.Fs.exists(app_assets.clone())?
+
+            // Pictures with the same name do not replace each other, and the same picture is kept once
+            gui_update(mut s, .AddRule, mut cmds)
+            gui_update(mut s, .SetRuleOutputKind { kind_idx: 2 }, mut cmds)
+            assert import_rule_image_in_state(mut s, picture.clone()) == .Some("assets/plan.png")
+            assert import_rule_image_in_state(mut s, namesake) == .Some("assets/plan_2.png")
+            assert import_rule_image_in_state(mut s, picture) == .Some("assets/plan.png")
+            gui_update(mut s, .SetRuleImagePath { text: "assets/plan_2.png" }, mut cmds)
+            import_project_attachment_from_path_in_state(mut s, secret)
+            assert s.project.attachments.len() == 1 && s.project.attachments[0].path == "assets/attachments/call.txt"
+            assert s.project_dir != app_dir && !std.sys.Fs.exists(app_assets.clone())?
+            let kept = bglyph.model.host_join(cfg, "unsaved")
+            assert std.sys.Fs.exists(bglyph.model.host_join(kept.clone(), "assets/plan.png"))?
+            assert std.sys.Fs.exists(bglyph.model.host_join(kept, "assets/plan_2.png"))?
+            // The project still finds its base font and builds
+            refresh_validation_in_state(mut s)
+            assert errors_of(s) == ""
+
+            // The first place offered for saving is the user's, not the app's
+            assert save_dialog_dir(s) == .Some(home.clone())
+            let docs = bglyph.model.host_join(home, "Documents")
+            std.sys.Fs.make_dir_all(docs.clone())?
+            assert save_dialog_dir(s) == .Some(docs.clone())
+
+            // Saving takes along what the project uses
+            let game = bglyph.model.host_join(docs, "game")
+            std.sys.Fs.make_dir_all(game.clone())?
+            save_project_as_in_state(mut s, bglyph.model.host_join(game.clone(), "project.json"))
+            assert !s.status_is_error && !s.unsaved
+            for rel in ["project.json", "BIZUDGothic-Regular.ttf", "OFL.txt", "assets/plan_2.png", "assets/attachments/call.txt"] {
+                assert std.sys.Fs.exists(bglyph.model.host_join(game, rel))? && rel != ""
+            }
+            assert !std.sys.Fs.exists(bglyph.model.host_join(game, "assets/plan.png"))?
+            assert save_dialog_dir(s) == .Some(s.project_dir.clone())
+            refresh_validation_in_state(mut s)
+            assert errors_of(s) == ""
+
+            // Without a place of its own the project asks to be saved first, and changes nothing
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", bglyph.model.host_join(b, "call.txt"))
+            let stuck = init_gui_state(.None, .Some(.Ja))
+            assert import_rule_image_in_state(mut stuck, bglyph.model.host_join(a, "plan.png")) == .None
+            assert stuck.status_is_error && stuck.project_dir == app_dir && !std.sys.Fs.exists(app_assets)?
+        }
+    }
+}

@@ -198,7 +198,7 @@ Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`) and follow th
 3. **Hidden Files (optional):** Put any files inside the font, with or without a passphrase.
 4. **Export:** Check the list, use **Fix →** to jump to anything that needs attention, then export (`Cmd+E`). You can keep editing while it runs.
 
-The top bar has **Undo / Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Open...**, **Save** (`Cmd+S`), **Extract Files** (take files out of a finished font), the light/dark theme and the **EN / 日本語** switch. If you quit, open or create a project with unsaved changes, the app asks whether to save them first. In windows narrower than 1020 pt, **Edit** and **Preview** become tabs.
+The top bar has **Undo / Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Open...**, **Save** (`Cmd+S`), **Extract Hidden Files** (choose an exported font and take out the files hidden in it), the light/dark theme and the **EN / 日本語** switch. If you quit, open or create a project with unsaved changes, the app asks whether to save them first. Pictures, fonts and hidden files added to a project that was never saved are kept in `unsaved/` next to the settings file (on macOS `~/Library/Application Support/BloodyGlyphantom/unsaved/`), and saving copies the ones in use to the place you choose. In windows narrower than 1020 pt, **Edit** and **Preview** become tabs.
 
 The preview compiles the real font in the background (zero WOFF2 compression; only the latest request is kept while you type or drag), and lists of 1,000+ words stay smooth.
 
@@ -477,7 +477,7 @@ In `bglyph gui`, open **3. Hidden Files**, add a file and turn on **Lock with a 
 ./build/bglyph attachments remove relocked.ttf --id item-02 --out trimmed.ttf
 ```
 
-In the desktop GUI, click **Extract Files** in the top bar and choose any `.ttf` or `.woff2`. Protected items open as **Locked** with no prompt up front. For the selected file you can use **Set Passphrase...**, **Change Passphrase...**, **Remove Passphrase...** (which warns that the new font will contain the file unencrypted), **Replace File...** and **Remove**, then **Save Modified Font As...**. Locked files you did not touch are kept as they are, without asking for their passphrases.
+In the desktop GUI, click **Extract Hidden Files** (**Extract Files** in windows narrower than 1020 pt) in the top bar and choose any `.ttf` or `.woff2`. Protected items open as **Locked** with no prompt up front. For the selected file you can use **Set Passphrase...**, **Change Passphrase...**, **Remove Passphrase...** (which warns that the new font will contain the file unencrypted), **Replace File...** and **Remove**, then **Save Modified Font As...**. Locked files you did not touch are kept as they are, without asking for their passphrases.
 
 ### 2. Shortest Guide for Recipients (Font File Only)
 

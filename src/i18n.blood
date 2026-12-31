@@ -926,14 +926,29 @@ pub fn catalog() -> Vec<Entry> {
             ja: "保存せずに新規作成",
         },
         Entry {
+            key: "gui.unsaved_files.no_place",
+            en: "There is no place to keep the file yet. Save the project first, then add it again.",
+            ja: "ファイルを置く場所を作れませんでした。先にプロジェクトを保存してから、もう一度追加してください。",
+        },
+        Entry {
             key: "gui.step3.title_short",
             en: "Hidden Files",
             ja: "隠しファイル",
         },
         Entry {
+            key: "gui.sa.start_hd",
+            en: "Choose an exported font",
+            ja: "書き出したフォントを選んでください",
+        },
+        Entry {
             key: "gui.sa.start_hint",
-            en: "Choose a font to see the files inside it. You can take them out, or add and replace files.",
-            ja: "フォントを選ぶと、中に入っているファイルが表示されます。取り出したり、追加や差し替えをしたりできます。",
+            en: "Files added under \"3 Hidden Files\" are inside the font (.ttf / .woff2) exported by this app. Choose that font to list them and save them as files again.",
+            ja: "「3 隠しファイル」で入れたファイルは、このアプリで書き出したフォント（.ttf / .woff2）の中に入っています。そのフォントを選ぶと、中のファイルが並び、取り出して保存できます。",
+        },
+        Entry {
+            key: "gui.sa.start_note",
+            en: "You can also add and replace files here. The project you are editing does not change.",
+            ja: "ファイルの追加や差し替えもできます。編集中のプロジェクトは変わりません。",
         },
         Entry {
             key: "gui.att.pass_forget",
@@ -1337,8 +1352,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.att.heading_standalone",
-            en: "Files inside a finished font",
-            ja: "できあがったフォントの中のファイル",
+            en: "Extract hidden files from a font",
+            ja: "フォントから隠しファイルを取り出す",
         },
         Entry {
             key: "gui.att.add_file",
@@ -1757,8 +1772,13 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.top.standalone_btn",
+            en: "Extract Hidden Files",
+            ja: "隠しファイルを取り出す",
+        },
+        Entry {
+            key: "gui.top.standalone_btn_short",
             en: "Extract Files",
-            ja: "添付を取り出す",
+            ja: "ファイルを取り出す",
         },
         Entry {
             key: "gui.top.proposals_btn",
