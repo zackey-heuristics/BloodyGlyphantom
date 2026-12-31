@@ -1191,7 +1191,10 @@ test "BGAT v2 mixed 3-item trigger independence, font-only recipient GUI<->CLI r
         assert !std.sys.Fs.exists(dist_v2.clone())?
 
         // Fix confirmation and switch UI language to English before submitting
-        bglyph.gui.gui_update(mut gui_s, .SetLang { idx: 0 }, mut cmds)
+        // An empty test environment keeps this run away from the developer's own settings.json.
+        provide { std.sys.Env.Test } {
+            bglyph.gui.gui_update(mut gui_s, .SetLang { idx: 0 }, mut cmds)
+        }
         let cur_em2 = move gui_s.export_pass_modal
         gui_s.export_pass_modal = .None
         if move cur_em2 is .Some(em) {

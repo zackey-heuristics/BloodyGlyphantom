@@ -193,12 +193,17 @@ cd archive
 
 ### B. Via Desktop GUI (Instant Non-Blocking Live Preview)
 
-Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`):
+Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`) and follow the four steps across the top. You can click any step at any time (`Cmd+1`–`Cmd+4`).
 
-1. **Top bar:** Create a **New Sample**, **Open...** an existing `project.json`, **Save** (`Cmd+S`), **Save As...** (`Cmd+Shift+S`), **Undo/Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Validate**, **Export TTF + WOFF2** (`Cmd+E`, executed asynchronously in the background without blocking ongoing edits), or switch UI language between **English** and **日本語**.
-2. **Left pane:** Search and scroll virtualized rule lists smoothly even at 1,000+ rules, add (`Cmd+N`), duplicate, enable/disable, or delete rules, and see `O(1)` warning/error badges at a glance.
-3. **Center pane:** Edit the literal trigger and rule output (`text`, `url`, `image` with file picker & binarization threshold slider `0..255`, or `qr` with payload & ECC `L`/`M`/`Q`/`H`), inspect & selectively trial-build/apply `*.proposal.json` items, and click any diagnostic card to jump straight to the affected rule.
-4. **Right pane:** Test your font live via background compilation and real font shaping (zero WOFF2 compression during live preview; single-slot latest-wins coalescing during rapid typing or slider drags). Switch between **Try Phrase** and **Paste Manuscript**, toggle `liga` on/off, adjust pixel size (`18..256 px`), switch light/dark background, or compare side-by-side against the unmodified base font.
+1. **Base Font:** Choose the `.ttf` to build on and name your font. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
+2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
+3. **Hidden Files (optional):** Put any files inside the font, with or without a passphrase.
+4. **Export:** Check the list, use **Fix →** to jump to anything that needs attention, then export (`Cmd+E`). You can keep editing while it runs.
+
+The top bar has **Undo / Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Open...**, **Save** (`Cmd+S`), **Extract Files** (take files out of a finished font), the light/dark theme and the **EN / 日本語** switch. If you quit, open or create a project with unsaved changes, the app asks whether to save them first. In windows narrower than 1020 pt, **Edit** and **Preview** become tabs.
+
+The preview compiles the real font in the background (zero WOFF2 compression; only the latest request is kept while you type or drag), and lists of 1,000+ words stay smooth.
+
 
 ### C. Browser Verification (Pure CSS + Local WOFF2, JavaScript Disabled)
 
@@ -212,10 +217,10 @@ Standard OpenType ligatures only fire when the entire trigger stays inside a sin
 
 | GUI Label (Japanese / English) | `composition.mode` | Single Segment Alone | All Segments Together |
 |---|---|---|---|
-| **通常の合字 / Standard ligature** | *(omitted — default)* | Original base-font characters | Replaces the full trigger within one shaping run |
-| **① 画像を分割して並べる / Image slices** | `"slices"` | Displays that segment's image slice | Adjacent slices join seamlessly into one image |
-| **② 模様を重ねる / Pattern overlay** | `"overlay"` | Displays a 50%-coverage dot share plane | Two superimposed planes reveal the image via contrast |
-| **③ 文字の中に絵を浮かべる / In-glyph reveal** | `"reveal"` | Preserves original glyph shape on target background (optional advance tweak) | Final segment projects a background-colored `COLR` v0 stencil onto an earlier glyph's dark stroke |
+| **そのまま / As is** | *(omitted — default)* | Original base-font characters | Replaces the full trigger within one shaping run |
+| **分割 / Split** | `"slices"` | Displays that segment's image slice | Adjacent slices join seamlessly into one image |
+| **重ねる / Overlay** | `"overlay"` | Displays a 50%-coverage dot share plane | Two superimposed planes reveal the image via contrast |
+| **文字に隠す / Hidden in text** | `"reveal"` | Preserves original glyph shape on target background (optional advance tweak) | Final segment projects a background-colored `COLR` v0 stencil onto an earlier glyph's dark stroke |
 
 Sample projects for every mode are included in [`examples/`](./examples/):
 - [`examples/01-slices.json`](./examples/01-slices.json) — `最後の通報` (`["最後", "の", "通報"]`, `weights: [34, 32, 34]`, cassette `assets/tape.png`)
@@ -261,15 +266,15 @@ Projects without `output.composition` remain `schemaVersion: 1` (or `2` when usi
 
 ### 2. Authoring in the Desktop GUI (`bglyph gui`)
 
-1. Select or add an **Image** rule in the center editor and choose one of the **4 composition modes** (`Standard ligature`, `① Image slices`, `② Pattern overlay`, `③ In-glyph reveal`).
-2. **Split segments interactively:** Click boundaries between character clusters directly on the trigger bar (or click **Suggest Run Splits** to preview script-boundary candidates non-destructively before applying).
-3. **Tune mode controls:**
-   - **① `slices`:** Set equal or custom per-segment weights and click quick prose-impact buttons (isolated `"の"` vs `"私の名前"`).
-   - **② `overlay`:** Edit deterministic `seed` (or roll a new seed), toggle `light-on-dark` / `dark-on-light`, adjust `widthEm`, and test single-plane / reversed / wrong-suffix (`旧市庁舎B3`) presets.
-   - **③ `reveal`:** Click **Auto-Place on Thick Stroke** (or click/drag directly inside the **High-DPI Vector Zoom Loupe** at `2048`–`2560 px/em`), fine-tune `centerEm` (`X`, `Y`), `widthEm`, `inkColor` (`#RRGGBB`), and per-segment `advanceAdjustEm` (or click **Reset All Adjustments to 0** when zero prose spacing change is desired). Every `advanceAdjustEm` uses a `liga`-only alternate glyph ID so turning `liga` off restores 100% original glyph shapes and widths.
-4. **Compare runs & backgrounds in the right pane (zero TTF rebuilds):**
-   - Switch between **Natural**, **Split Runs** (shapes each segment in a separate shaper call and advances the pen cumulatively without opaque clearing or overhang clipping), **Isolated**, and **Near-Miss & Collateral** (`最後を通報`, `最初の通報`, `最後 の通報`, `私の名前`, custom `｜`-delimited segments).
-   - Test verification backgrounds (`UI Default`, `#FAF7F2`, `#FFFFFF`, `Mask Color`, `#888888`, `#181A1F`, or custom `#RRGGBB`) **without mutating the font's embedded `inkColor`**.
+1. In **2. Words**, choose **Image** and pick a file, then choose **How the image appears**: **As is**, **Split**, **Overlay** or **Hidden in text**.
+2. **Where to split the word:** Click between characters to add or remove a split, or click **Suggest** to see a split based on script boundaries. Nothing changes until you click **Use This**.
+3. **Adjust it:**
+   - **Split (`slices`):** Set the width of each part, or click **Make Equal**.
+   - **Overlay (`overlay`):** Change the pattern number (`seed`) or click **Try Another Pattern**, set the image tone (`light-on-dark` / `dark-on-light`) and the image width (`widthEm`).
+   - **Hidden in text (`reveal`):** Click **Place Automatically**, or drag inside the magnifier on the right. Fine-tune left/right and down/up (`centerEm`), size (`widthEm`), picture color (`inkColor`) and letter spacing (`advanceAdjustEm`). **Reset to 0** leaves ordinary text spacing untouched. Letter spacing uses `liga`-only alternate glyphs, so turning `liga` off restores the original shapes and widths.
+4. **Check it in the preview (no TTF rebuild):**
+   - Under **Try other inputs**, compare **Whole**, **In parts** (each part shaped separately, as browsers that split the word do), **One part** and **Similar** (near-miss words, or your own `|`-separated test).
+   - Switch the background with the color chips, or type any `#RRGGBB` under **Try other inputs**. This never changes the `inkColor` stored in the font.
 
 ### 3. CLI & AI Agent Commands
 
@@ -373,7 +378,7 @@ cat << 'EOF' | ./build/bglyph verify project.json --out dist --passphrases-stdin
 EOF
 ```
 
-In `bglyph gui`, open **Attachments / 添付ファイル**, toggle **Protect with passphrase / パスフレーズで保護** (separate from **Linked rules**; enabling protection on a newly auto-named item suggests neutral IDs like `item-01` without renaming custom IDs), and click **Export TTF + WOFF2**—an **Export Passphrases** dialog prompts for `New` + `Confirm` per protected ID with live mismatch/limit indicators, builds `BGAT` once across `.ttf` and `.woff2`, reloads both files from disk, and decrypts newly encrypted items to verify exact byte/SHA-256 roundtrip before finishing.
+In `bglyph gui`, open **3. Hidden Files**, add a file and turn on **Lock with a passphrase**. This is separate from the word that shows the image. For a newly auto-named item, the app suggests a neutral public ID such as `item-01`; it never renames an ID you chose. At **4. Export**, click **Set Passphrases and Export**: a dialog asks for each passphrase twice and shows whether they match. The export builds `BGAT` once for both `.ttf` and `.woff2`, reloads both files from disk, and decrypts the new items to check them byte for byte before finishing.
 
 #### Option B: Add, protect, re-key, unprotect, replace, or remove attachments on a standalone `.ttf` or `.woff2`
 
@@ -397,7 +402,7 @@ In `bglyph gui`, open **Attachments / 添付ファイル**, toggle **Protect wit
 ./build/bglyph attachments remove relocked.ttf --id item-02 --out trimmed.ttf
 ```
 
-In the desktop GUI, open **Attachments → Open Font Directly** on any `.ttf` or `.woff2`: protected items open immediately in **Locked** state without upfront prompts, and you can run **Set Passphrase**, **Change Passphrase**, **Remove Protection** (with an explicit plaintext-output warning prior to saving), **Replace**, **Remove**, and **Save Modified Font As...** without re-entering passphrases for untouched locked siblings.
+In the desktop GUI, click **Extract Files** in the top bar and choose any `.ttf` or `.woff2`. Protected items open as **Locked** with no prompt up front. For the selected file you can use **Set Passphrase...**, **Change Passphrase...**, **Remove Passphrase...** (which warns that the new font will contain the file unencrypted), **Replace File...** and **Remove**, then **Save Modified Font As...**. Locked files you did not touch are kept as they are, without asking for their passphrases.
 
 ### 2. Shortest Guide for Recipients (Font File Only)
 
@@ -424,8 +429,8 @@ When extracting multiple IDs or `--all`, `bglyph` authenticates every selected i
 #### Via Native Desktop GUI (no terminal required)
 
 1. Launch `BloodyGlyphantom.app` (or `./bglyph gui ArchiveSeven.ttf` / `./bglyph gui ArchiveSeven.woff2`).
-2. Protected items appear immediately as **Locked** (showing only public ID, protection mode, and ciphertext size—never fake filenames or hashes), alongside **Unprotected**, **Verified**, and **Error** badges.
-3. Select only the item(s) you want (e.g. `item-03` requires no passphrase; selecting `item-01` prompts only for `item-01` in a masked, Japanese-IME-compatible passphrase modal with show/hide toggle), review the destination folder, and confirm extraction. One-off authentication applies strictly to the active operation and is wiped immediately afterward (a **Verified** badge never bypasses passphrase entry on subsequent actions).
+2. Protected items appear immediately as **Locked** (showing only public ID, protection mode, and ciphertext size—never fake filenames or hashes), alongside **No passphrase** and **Checked** badges.
+3. Select only the item(s) you want (e.g. `item-03` requires no passphrase; selecting `item-01` prompts only for `item-01` in a masked, Japanese-IME-compatible passphrase modal with show/hide toggle), review the destination folder, and confirm extraction. One-off authentication applies strictly to the active operation and is wiped immediately afterward (a **Checked** badge never bypasses passphrase entry on subsequent actions).
 
 #### Via Web Browser Only — No App Installation ([`docs/STORY_EMBEDDING_GUIDE.md`](./docs/STORY_EMBEDDING_GUIDE.md) / [`examples/browser-unlocker/`](./examples/browser-unlocker/README.md))
 

@@ -85,7 +85,10 @@ test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache,
         assert !ttf_ja.is_empty()
 
         reset_gui_perf_stats(mut s)
-        gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
+        // An empty test environment keeps this run away from the developer's own settings.json.
+        provide { std.sys.Env.Test } {
+            gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
+        }
         assert s.lang == .En
         assert s.unsaved
         assert s.selected_rule_idx == 1
@@ -653,7 +656,10 @@ test "Pattern 06 4-step guided flow, Dark/Light theme switching without font reb
         assert splash_rect.w > 300.0 && splash_rect.h > 80.0
 
         let cmds = ui.Cmds.new<Msg>()
-        gui_update(mut s, .SetThemeMode { light: true }, mut cmds)
+        // An empty test environment keeps this run away from the developer's own settings.json.
+        provide { std.sys.Env.Test } {
+            gui_update(mut s, .SetThemeMode { light: true }, mut cmds)
+        }
         assert s.light_mode
         scene.invalidate()
         let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
@@ -716,7 +722,9 @@ test "Pattern 06 4-step guided flow, Dark/Light theme switching without font reb
                 },
             )
             // Toggle Light <-> Dark on every step and render full scene
-            gui_update(mut s, .ToggleThemeMode, mut cmds)
+            provide { std.sys.Env.Test } {
+                gui_update(mut s, .ToggleThemeMode, mut cmds)
+            }
             scene.invalidate()
             let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
         }
@@ -798,8 +806,241 @@ test "classifies per-rule OS text editor, browser, and bglyph-shaper.js run comp
         scene.invalidate()
         let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
 
-        gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
+        // An empty test environment keeps this run away from the developer's own settings.json.
+        provide { std.sys.Env.Test } {
+            gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
+        }
         scene.invalidate()
         let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+    }
+}
+
+test "unsaved edits survive quit/open/new until the user decides, and a cancelled prompt changes nothing" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-unsaved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let s = init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        let disk_before = std.sys.Fs.read_text(proj_path)?
+
+        // Nothing to lose: quitting goes straight through
+        let clean_cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .Quit, mut clean_cmds)
+        assert s.unsaved_prompt.is_none()
+        assert clean_cmds.len() == 1
+
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetRuleTextValue { text: "まだ保存していない文章" }, mut cmds)
+        assert s.unsaved
+        for held in [UnsavedAction.Quit, UnsavedAction.OpenProject, UnsavedAction.NewProject] {
+            let msg: Msg = match held {
+                .Quit => .Quit,
+                .OpenProject => .OpenProjectDialog,
+                .NewProject => .NewSampleProject,
+            }
+            gui_update(mut s, move msg, mut cmds)
+            assert s.unsaved_prompt == .Some(held)
+            assert cmds.is_empty()
+
+            let scene = ui.Scene.open<Msg>(128, 1240.0, 800.0)
+            let shell_fake = ui.FakeShell {}
+            let _ = scene.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+            assert scene.rect_of(ui.key("root_unsaved_modal").child("unsaved_card")).is_some()
+
+            gui_update(mut s, .CancelUnsavedPrompt, mut cmds)
+            assert s.unsaved_prompt.is_none()
+            assert s.unsaved
+            assert cmds.is_empty()
+        }
+
+        // Save and continue writes the edit first, then quits
+        gui_update(mut s, .Quit, mut cmds)
+        gui_update(mut s, .SaveThenContinue, mut cmds)
+        assert !s.unsaved
+        assert cmds.len() == 1
+        assert std.sys.Fs.read_text(proj_path)?.contains("まだ保存していない文章")
+
+        // Discard quits without touching the file
+        let disk_saved = std.sys.Fs.read_text(proj_path)?
+        assert disk_saved != disk_before
+        let cmds2 = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetRuleTextValue { text: "捨てる文章" }, mut cmds2)
+        gui_update(mut s, .Quit, mut cmds2)
+        gui_update(mut s, .DiscardThenContinue, mut cmds2)
+        assert cmds2.len() == 1
+        assert std.sys.Fs.read_text(proj_path)? == disk_saved
+    }
+}
+
+test "typing is undone as one step, and the preview keeps showing the word being edited" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-typing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SelectRule { index: 0 }, mut cmds)
+        let original = s.project.rules[0].input.clone()
+        let base_len = s.undo_stack.len()
+        for partial in ["秘", "秘密", "秘密基", "秘密基地"] {
+            gui_update(mut s, .SetRuleInput { text: partial.clone() }, mut cmds)
+            assert s.preview_word == partial
+        }
+        // A slow machine may split the burst, but never into one step per keystroke.
+        assert s.undo_stack.len() - base_len < 4
+
+        // A different field starts its own step
+        let typed_len = s.undo_stack.len()
+        gui_update(mut s, .SetRuleTextValue { text: "別の欄" }, mut cmds)
+        assert s.undo_stack.len() == typed_len + 1
+        gui_update(mut s, .UndoEdit, mut cmds)
+        assert s.project.rules[0].input == "秘密基地"
+        while s.undo_stack.len() > base_len {
+            gui_update(mut s, .UndoEdit, mut cmds)
+        }
+        assert s.project.rules[0].input == original
+        assert s.preview_word == original
+
+        // Adding a word selects it, previews it, and starts from one that works everywhere
+        gui_update(mut s, .AddRule, mut cmds)
+        let added = s.project.rules[s.selected_rule_idx].input.clone()
+        assert s.preview_word == added
+        assert bglyph.compiler.classify_trigger_run_compat(added.clone()) == .UniversalSingleRun
+        gui_update(mut s, .AddRule, mut cmds)
+        assert s.project.rules[s.selected_rule_idx].input != added
+        assert s.preview_word == s.project.rules[s.selected_rule_idx].input
+    }
+}
+
+test "wide Step 2 keeps the preview and Next button on screen beside the editor, and every width lays out" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+        // The longest form there is: a composed image with every section opened
+        gui_update(mut s, .SetRuleInput { text: "最後の通報" }, mut cmds)
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 2 }, mut cmds)
+        gui_update(mut s, .ToggleRuleAdvanced, mut cmds)
+        gui_update(mut s, .TogglePreviewOptions, mut cmds)
+
+        for size in [(1020.0f32, 700.0f32), (1240.0f32, 800.0f32), (1680.0f32, 1000.0f32)] {
+            let (w, h) = size
+            gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
+            let scene = ui.Scene.open<Msg>(256, w, h)
+            let shell_fake = ui.FakeShell {}
+            let body = ui.key("root").child("wide_body")
+            for mode in 0..4u64 {
+                gui_update(mut s, .SetRuleImageCompositionMode { mode_idx: mode }, mut cmds)
+                scene.invalidate()
+                let _ = scene.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+                let .Some(editor) = scene.rect_of(body.child("center_scroll")) else { assert false; return }
+                let .Some(preview) = scene.rect_of(body.child("preview_side").child("right_col")) else { assert false; return }
+                let .Some(next) = scene.rect_of(body.child("preview_side").child("step2_nav_row").child("s2_next_btn")) else { assert false; return }
+                assert editor.w >= 340.0
+                assert preview.x >= editor.x + editor.w
+                assert preview.x + preview.w <= w
+                assert next.y + next.h <= h
+                assert next.x + next.w <= w
+            }
+        }
+
+        gui_update(mut s, .ViewportChanged { w: 720.0, h: 640.0 }, mut cmds)
+        let narrow = ui.Scene.open<Msg>(256, 720.0, 640.0)
+        let shell_fake = ui.FakeShell {}
+        for tab in 0..3u64 {
+            gui_update(mut s, .SetCompactTab { idx: tab }, mut cmds)
+            narrow.invalidate()
+            let _ = narrow.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+            let .Some(next) = narrow.rect_of(ui.key("root").child("step2_nav_row").child("s2_next_btn")) else { assert false; return }
+            assert next.y + next.h <= 640.0
+            assert next.x + next.w <= 720.0
+        }
+    }
+}
+
+test "the files inside a finished font stay listed in a narrow window" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.None, .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetTopViewMode { mode: 1 }, mut cmds)
+        s.standalone_font_path = "archive.ttf"
+        s.standalone_status = .VerifiedOk
+        for n in 0..8u64 {
+            s.standalone_entries.push(StandaloneGuiEntry {
+                id: "item-$n",
+                protection: .None,
+                locked: false,
+                name: "record-$n.wav",
+                length: 12,
+                sha256: "",
+                verified: true,
+                selected_for_extract: true,
+                source: .ExistingInFont,
+            })
+        }
+
+        let shell_fake = ui.FakeShell {}
+        let body = ui.key("root").child("sa_body")
+        for size in [(720.0f32, 640.0f32), (1240.0f32, 800.0f32)] {
+            let (w, h) = size
+            gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
+            let scene = ui.Scene.open<Msg>(256, w, h)
+            let _ = scene.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+            let list = if w < WIDE_LAYOUT_MIN_W {
+                body.child("sa_right").child("sa_entries_col")
+            } else {
+                body.child("sa_left").child("sa_entries_scroll")
+            }
+            let .Some(r) = scene.rect_of(list) else { assert false; return }
+            // Room for all eight rows, not just the space left over by the other controls
+            assert r.h >= 8.0 * 40.0
+            assert r.y + 40.0 <= h
+        }
+    }
+}
+
+test "a project that cannot be opened at startup leaves a usable sample and says why" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.Some("no-such-folder/project.json"), .Some(.Ja))
+        let usual = init_gui_state(.None, .Some(.Ja))
+        assert s.status_is_error
+        assert s.status_banner.contains("no-such-folder/project.json")
+        assert !usual.status_is_error
+        assert s.project.rules.len() > 0
+        assert s.filtered_rule_indices.len() == s.project.rules.len()
+        assert s.project.font.base == usual.project.font.base
+        assert s.preview_word == s.project.rules[0].input
     }
 }

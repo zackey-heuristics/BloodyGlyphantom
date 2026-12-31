@@ -151,7 +151,7 @@ bglyph preview project.json --proposal agent-update.proposal.json --text 'あな
 
 ### Step 4: Dry-run or apply (when authorized)
 
-- If a human is reviewing in `bglyph gui`, stop after writing `*.proposal.json` in the project directory: the user can click **Refresh** in the **AI / CLI Proposals** panel, toggle individual operations, click **Trial-Build Selected**, and click **Apply Selected**.
+- If a human is reviewing in `bglyph gui`, stop after writing `*.proposal.json` in the project directory: the user can click **Check Folder Again** in the **AI / CLI Proposals** panel, toggle individual operations, click **Preview Selected**, and click **Apply Selected**.
 - If asked to apply via CLI, always run `--dry-run` first, then apply (and use `bglyph undo project.json --json` if an immediate rollback is requested):
 
 ```sh
