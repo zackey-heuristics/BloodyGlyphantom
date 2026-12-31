@@ -26,6 +26,9 @@ __asm__(".section .deplibs,\"MS\",@progbits,1\n"
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+/* No hinting: the light auto-hinter moves the edges of dot patterns and QR modules by whole pixels, and it
+   gives up on the large outlines behind them. HarfBuzz measures advances without hinting as well. */
+#define BGLYPH_FT_LOAD_FLAGS (FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING)
 #endif
 #endif
 
@@ -201,6 +204,17 @@ int32_t bglyph_detect_os_locale(uint8_t *out_buf, size_t out_cap) {
     return 0;
 #endif
 }
+
+#ifdef __APPLE__
+/* Typographic bounds joined with the bounds of the drawn outlines: a drawing can be taller than the font's
+   ascent or start left of the pen, and the canvas has to hold all of it. */
+static CGRect line_drawn_bounds(CTLineRef line) {
+    CGRect typo = CTLineGetBoundsWithOptions(line, 0);
+    CGRect ink = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+    if (CGRectIsNull(ink) || CGRectIsInfinite(ink) || CGRectIsEmpty(ink)) return typo;
+    return CGRectUnion(typo, ink);
+}
+#endif
 
 int32_t bglyph_ct_shape(
     const uint8_t *font_ptr,
@@ -516,7 +530,7 @@ int32_t bglyph_render_prepare_rgba(
 
             CGFloat la = ascent, ld = descent, ll = leading;
             double adv_w = CTLineGetTypographicBounds(ct_line, &la, &ld, &ll);
-            CGRect img_b = CTLineGetBoundsWithOptions(ct_line, 0);
+            CGRect img_b = line_drawn_bounds(ct_line);
             CGFloat left_oh = img_b.origin.x < 0.0 ? ceil(-img_b.origin.x) : 0.0;
             CGFloat right_extent = (CGFloat)adv_w;
             if (img_b.origin.x + img_b.size.width > right_extent) {
@@ -763,7 +777,7 @@ int32_t bglyph_render_prepare_rgba(
             for (unsigned int g = 0; g < gc; g++) {
                 int32_t adv = (int32_t)((pos[g].x_advance + 32) >> 6);
                 int32_t xo = (int32_t)((pos[g].x_offset + 32) >> 6);
-                if (FT_Load_Glyph(ft_face, infos[g].codepoint, FT_LOAD_DEFAULT) == 0 && ft_face->glyph->metrics.width > 0) {
+                if (FT_Load_Glyph(ft_face, infos[g].codepoint, BGLYPH_FT_LOAD_FLAGS) == 0 && ft_face->glyph->metrics.width > 0) {
                     int32_t left = pen_x + xo + (int32_t)(ft_face->glyph->metrics.horiBearingX >> 6);
                     int32_t right = pen_x + xo + (int32_t)((ft_face->glyph->metrics.horiBearingX + ft_face->glyph->metrics.width + 63) >> 6);
                     if (left < min_left) min_left = left;
@@ -853,7 +867,7 @@ int32_t bglyph_render_prepare_rgba(
                                 lr = cpal_tbl[crec + 2];
                                 la = cpal_tbl[crec + 3];
                             }
-                            if (la > 0 && FT_Load_Glyph(ft_face, lgid, FT_LOAD_RENDER) == 0) {
+                            if (la > 0 && FT_Load_Glyph(ft_face, lgid, BGLYPH_FT_LOAD_FLAGS | FT_LOAD_RENDER) == 0) {
                                 FT_Bitmap *bm = &ft_face->glyph->bitmap;
                                 int32_t gx0 = pen_x + xo + ft_face->glyph->bitmap_left;
                                 int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
@@ -889,7 +903,7 @@ int32_t bglyph_render_prepare_rgba(
                 }
             }
 
-            if (!matched_colr && FT_Load_Glyph(ft_face, cur_gid, FT_LOAD_RENDER) == 0) {
+            if (!matched_colr && FT_Load_Glyph(ft_face, cur_gid, BGLYPH_FT_LOAD_FLAGS | FT_LOAD_RENDER) == 0) {
                 FT_Bitmap *bm = &ft_face->glyph->bitmap;
                 int32_t gx0 = pen_x + xo + ft_face->glyph->bitmap_left;
                 int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
@@ -1075,7 +1089,7 @@ int32_t bglyph_render_segments_zoom_prepare_rgba(
 
         CGFloat la = ascent, ld = descent, ll = leading;
         double adv_w = CTLineGetTypographicBounds(ctl, &la, &ld, &ll);
-        CGRect img_b = CTLineGetBoundsWithOptions(ctl, 0);
+        CGRect img_b = line_drawn_bounds(ctl);
         CGFloat seg_l = (CGFloat)cum_pen_x + img_b.origin.x;
         CGFloat seg_r = (CGFloat)(cum_pen_x + adv_w);
         if ((CGFloat)cum_pen_x + img_b.origin.x + img_b.size.width > seg_r) {
@@ -1320,7 +1334,7 @@ int32_t bglyph_render_segments_zoom_prepare_rgba(
             hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &gc);
             for (unsigned int g = 0; g < gc; g++) {
                 int32_t px = (int32_t)((pen_26_6 + pos[g].x_offset + 32) >> 6);
-                if (FT_Load_Glyph(ft_face, infos[g].codepoint, FT_LOAD_DEFAULT) == 0 && ft_face->glyph->metrics.width > 0) {
+                if (FT_Load_Glyph(ft_face, infos[g].codepoint, BGLYPH_FT_LOAD_FLAGS) == 0 && ft_face->glyph->metrics.width > 0) {
                     int32_t left = px + (int32_t)(ft_face->glyph->metrics.horiBearingX >> 6);
                     int32_t right = px + (int32_t)((ft_face->glyph->metrics.horiBearingX + ft_face->glyph->metrics.width + 63) >> 6);
                     if (left < min_left) min_left = left;
@@ -1432,7 +1446,7 @@ int32_t bglyph_render_segments_zoom_prepare_rgba(
                                 lr = cpal_tbl[crec + 2];
                                 la = cpal_tbl[crec + 3];
                             }
-                            if (la > 0 && FT_Load_Glyph(ft_face, lgid, FT_LOAD_RENDER) == 0) {
+                            if (la > 0 && FT_Load_Glyph(ft_face, lgid, BGLYPH_FT_LOAD_FLAGS | FT_LOAD_RENDER) == 0) {
                                 FT_Bitmap *bm = &ft_face->glyph->bitmap;
                                 int32_t gx0 = draw_x + ft_face->glyph->bitmap_left;
                                 int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
@@ -1468,7 +1482,7 @@ int32_t bglyph_render_segments_zoom_prepare_rgba(
                 }
             }
 
-            if (!matched_colr && FT_Load_Glyph(ft_face, cur_gid, FT_LOAD_RENDER) == 0) {
+            if (!matched_colr && FT_Load_Glyph(ft_face, cur_gid, BGLYPH_FT_LOAD_FLAGS | FT_LOAD_RENDER) == 0) {
                 FT_Bitmap *bm = &ft_face->glyph->bitmap;
                 int32_t gx0 = draw_x + ft_face->glyph->bitmap_left;
                 int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;

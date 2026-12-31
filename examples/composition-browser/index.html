@@ -13,6 +13,7 @@
      *   bglyph build examples/03-reveal.json --out examples/composition-browser/fonts/reveal
      *   bglyph build examples/04-etch.json --out examples/composition-browser/fonts/etch
      *   bglyph build examples/05-custom-keyhole.json --out examples/composition-browser/fonts/keyhole
+     *   bglyph build examples/06-all-sixteen.json --out examples/composition-browser/fonts/sixteen
      *   bglyph init /tmp/std_cmp && ... (or compare natural vs forced-box spans below)
      */
     @font-face {
@@ -43,6 +44,12 @@
       font-family: "BG-Keyhole";
       src: url("./fonts/keyhole/CompositionKeyholeSuite.woff2") format("woff2"),
            url("./fonts/keyhole/CompositionKeyholeSuite.ttf") format("truetype");
+      font-display: block;
+    }
+    @font-face {
+      font-family: "BG-Sixteen";
+      src: url("./fonts/sixteen/SixteenWays.woff2") format("woff2"),
+           url("./fonts/sixteen/SixteenWays.ttf") format("truetype");
       font-display: block;
     }
     @font-face {
@@ -188,6 +195,27 @@
     .f-etch    { font-family: "BG-Etch", sans-serif; }
     .f-keyhole { font-family: "BG-Keyhole", sans-serif; }
     .f-std     { font-family: "BG-StandardLiga", sans-serif; }
+    .f-sixteen { font-family: "BG-Sixteen", sans-serif; }
+
+    /* Outputs down, drawing modes across. Scrolls sideways inside its own box on narrow screens. */
+    .sixteen-scroll { overflow-x: auto; }
+    .sixteen {
+      display: grid;
+      grid-template-columns: max-content 190px 185px minmax(320px, 1fr) 225px;
+      gap: 10px;
+      align-items: stretch;
+      min-width: 1030px;
+    }
+    .sixteen > strong { align-self: center; font-size: 0.88rem; }
+    .sixteen .specimen { line-height: 1.25; }
+    .sixteen .split-runs { margin-top: 8px; }
+    /* Each part on its own: spaced apart so that the layers cannot meet. */
+    .sixteen .alone { border-top: 1px solid var(--border); padding-top: 8px; }
+    .sixteen .one { margin-right: 0.7em; }
+    /* Overlays can be taller than a line, and the second layer reaches back by the width of the first. */
+    .sixteen .overlay .specimen { line-height: 1.7; }
+    .sixteen .overlay .one { margin-right: calc(var(--width-em) * 1em + 0.4em); }
+    .sixteen .one:last-child, .sixteen .overlay .one:last-child { margin-right: 0; }
 
     /* Pure-CSS Vector High-DPI Zoom Crop Window (1em = 1600px, centered on "最" horizontal stroke!) */
     .zoom-row {
@@ -255,6 +283,112 @@
       <label><input type="radio" name="liga" id="liga-on" checked /> <code>liga=1</code></label>
       <label><input type="radio" name="liga" id="liga-off" /> <code>liga=0</code>（元字形・送り幅復元）</label>
     </div>
+
+    <section class="card">
+      <h2>出力内容 × 描画方式の 16 通り（<code>06-all-sixteen.json</code>）</h2>
+      <p class="desc">1 つのフォントに 16 通りすべてが入っています。各マスは、上が続けて書いた文字列、中が区切りごとに別の箱へ分けた文字列、下が区切りの 1 つずつです。「そのまま」は 1 語を 1 つの箱に書いたときだけ変わります。「重ねる」の QRコードは、2 つの部分がそろったときだけ読み取れます。</p>
+      <div class="sixteen-scroll">
+      <div class="sixteen">
+        <span></span>
+        <strong>そのまま</strong>
+        <strong>分割</strong>
+        <strong>重ねる</strong>
+        <strong>文字に隠す</strong>
+        <strong>文章</strong>
+        <div class="cell" id="s16-text-standard">
+          <span class="cap">灯台</span>
+          <div class="specimen f-sixteen" style="font-size:38px">灯台</div>
+        </div>
+        <div class="cell" id="s16-text-slices">
+          <span class="cap">伝言｜メモ</span>
+          <div class="specimen f-sixteen" style="font-size:30px">伝言メモ</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:30px"><span>伝言</span><span>メモ</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:20px"><span class="one">伝言</span> <span class="one">メモ</span></div>
+        </div>
+        <div class="cell overlay" id="s16-text-overlay" style="--width-em: 1.5">
+          <span class="cap">検索｜A1</span>
+          <div class="specimen f-sixteen" style="font-size:72px">検索A1</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:72px"><span>検索</span><span>A1</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:36px"><span class="one">検索</span> <span class="one">A1</span></div>
+        </div>
+        <div class="cell" id="s16-text-reveal">
+          <span class="cap">■｜TXT</span>
+          <div class="specimen f-sixteen" style="font-size:64px">■TXT</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:64px"><span>■</span><span>TXT</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:32px"><span class="one">■</span> <span class="one">TXT</span></div>
+        </div>
+        <strong>URL</strong>
+        <div class="cell" id="s16-url-standard">
+          <span class="cap">資料</span>
+          <div class="specimen f-sixteen" style="font-size:11px">資料</div>
+        </div>
+        <div class="cell" id="s16-url-slices">
+          <span class="cap">書庫｜WEB</span>
+          <div class="specimen f-sixteen" style="font-size:18px">書庫WEB</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:18px"><span>書庫</span><span>WEB</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:14px"><span class="one">書庫</span> <span class="one">WEB</span></div>
+        </div>
+        <div class="cell overlay" id="s16-url-overlay" style="--width-em: 4">
+          <span class="cap">照会｜U2</span>
+          <div class="specimen f-sixteen" style="font-size:72px">照会U2</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:72px"><span>照会</span><span>U2</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:32px"><span class="one">照会</span> <span class="one">U2</span></div>
+        </div>
+        <div class="cell" id="s16-url-reveal">
+          <span class="cap">■｜URL</span>
+          <div class="specimen f-sixteen" style="font-size:64px">■URL</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:64px"><span>■</span><span>URL</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:32px"><span class="one">■</span> <span class="one">URL</span></div>
+        </div>
+        <strong>画像</strong>
+        <div class="cell" id="s16-image-standard">
+          <span class="cap">再生</span>
+          <div class="specimen f-sixteen" style="font-size:72px">再生</div>
+        </div>
+        <div class="cell" id="s16-image-slices">
+          <span class="cap">最後｜の｜通報</span>
+          <div class="specimen f-sixteen" style="font-size:72px">最後の通報</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:72px"><span>最後</span><span>の</span><span>通報</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:36px"><span class="one">最後</span> <span class="one">の</span> <span class="one">通報</span></div>
+        </div>
+        <div class="cell overlay" id="s16-image-overlay" style="--width-em: 1.875">
+          <span class="cap">地下室｜C3</span>
+          <div class="specimen f-sixteen" style="font-size:80px">地下室C3</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:80px"><span>地下室</span><span>C3</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:40px"><span class="one">地下室</span> <span class="one">C3</span></div>
+        </div>
+        <div class="cell" id="s16-image-reveal">
+          <span class="cap">■｜REC</span>
+          <div class="specimen f-sixteen" style="font-size:64px">■REC</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:64px"><span>■</span><span>REC</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:32px"><span class="one">■</span> <span class="one">REC</span></div>
+        </div>
+        <strong>QRコード</strong>
+        <div class="cell" id="s16-qr-standard">
+          <span class="cap">照合</span>
+          <div class="specimen f-sixteen" style="font-size:96px">照合</div>
+        </div>
+        <div class="cell" id="s16-qr-slices">
+          <span class="cap">北館｜MAP</span>
+          <div class="specimen f-sixteen" style="font-size:96px">北館MAP</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:96px"><span>北館</span><span>MAP</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:48px"><span class="one">北館</span> <span class="one">MAP</span></div>
+        </div>
+        <div class="cell overlay" id="s16-qr-overlay" style="--width-em: 1">
+          <span class="cap">旧市庁舎｜B2</span>
+          <div class="specimen f-sixteen" style="font-size:96px">旧市庁舎B2</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:96px"><span>旧市庁舎</span><span>B2</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:48px"><span class="one">旧市庁舎</span> <span class="one">B2</span></div>
+        </div>
+        <div class="cell" id="s16-qr-reveal">
+          <span class="cap">■｜SCAN</span>
+          <div class="specimen f-sixteen" style="font-size:60px">■SCAN</div>
+          <div class="specimen f-sixteen split-runs" style="font-size:60px"><span>■</span><span>SCAN</span></div>
+          <div class="alone f-sixteen specimen split-runs" style="font-size:30px"><span class="one">■</span> <span class="one">SCAN</span></div>
+        </div>
+      </div>
+      </div>
+    </section>
 
     <section class="card">
       <h2>対照：従来の通常合字（Standard ligature）</h2>

@@ -466,8 +466,9 @@ pub enum Msg {
     SetRuleThreshold { val: f32 }
     SetRuleQrEcc { ecc_idx: u64 }
 
-    // Multi-segment Image Composition authoring actions (4 modes: standard, slices, overlay, reveal)
-    SetRuleImageCompositionMode { mode_idx: u64 }
+    // How the output is drawn across the parts of the input (standard, slices, overlay, reveal)
+    SetRuleDrawingMode { mode_idx: u64 }
+    SetRuleOverlayAlgorithm { alg_idx: u64 }
     ToggleRuleSegmentBoundary { boundary_idx: u64 }
     SuggestRuleSegments
     ApplySuggestedRuleSegments
@@ -838,15 +839,32 @@ pub struct DiskCheckResult {
     pub changed_disk_revision: Option<str>
 }
 
+/// What a rule showed and how, so that switching its output or its drawing mode back and forth does
+/// not lose anything.
 @derive(Eq, Show)
 pub struct RuleOutputDraft {
     pub text_val: Option<str>
     pub url_val: Option<str>
     pub image_path: Option<str>
     pub image_threshold: Option<u8>
-    pub image_composition: Option<bglyph.model.ImageComposition>
     pub qr_val: Option<str>
     pub qr_ecc: Option<bglyph.qr.QrEcc>
+    /// Fields of each output that this version does not know.
+    pub text_extra: Vec<(str, str)>
+    pub url_extra: Vec<(str, str)>
+    pub image_extra: Vec<(str, str)>
+    pub qr_extra: Vec<(str, str)>
+    /// The settings each drawing mode was last used with, whatever was drawn.
+    pub slices: Option<bglyph.model.Composition>
+    pub overlay: Option<bglyph.model.Composition>
+    pub reveal: Option<bglyph.model.Composition>
+    /// The split into more than two parts that the overlay had to join.
+    pub joined_from: Option<Vec<str>>
+    /// Whether a QR overlay names its only algorithm or leaves it out.
+    pub qr_overlay_algorithm: Option<bglyph.model.OverlayAlgorithm>
+    /// Overlay choices a QR code does not have.
+    pub overlay_algorithm: Option<bglyph.model.OverlayAlgorithm>
+    pub overlay_polarity: Option<bglyph.model.OverlayPolarity>
 }
 
 pub fn RuleOutputDraft.empty() -> RuleOutputDraft {
@@ -855,9 +873,19 @@ pub fn RuleOutputDraft.empty() -> RuleOutputDraft {
         url_val: .None,
         image_path: .None,
         image_threshold: .None,
-        image_composition: .None,
         qr_val: .None,
         qr_ecc: .None,
+        text_extra: [],
+        url_extra: [],
+        image_extra: [],
+        qr_extra: [],
+        slices: .None,
+        overlay: .None,
+        reveal: .None,
+        joined_from: .None,
+        qr_overlay_algorithm: .None,
+        overlay_algorithm: .None,
+        overlay_polarity: .None,
     }
 }
 
@@ -899,6 +927,35 @@ pub fn PreviewWorkerCtx.new() -> PreviewWorkerCtx needs { std.sys.Env, std.sys.F
     PreviewWorkerCtx.new_with_cfg(bglyph.verify_font.resolve_shaper_env_config())
 }
 
+/// Asks the worker whether the QR code of one rule can be read in the font it built last.
+pub struct QrReadJob {
+    pub report: QrReadReport
+    /// Position in `QR_READ_STEPS`; the worker does one step at a time so that a new preview never waits long.
+    pub next_step: u64
+}
+
+/// What is known so far about reading the QR code of one rule.
+pub struct QrReadReport {
+    pub project_epoch: u64
+    pub rules_generation: u64
+    pub base_font: str
+    pub rule: bglyph.model.Rule
+    /// Smallest tried size at which the whole word reads, drawn in one go and segment by segment.
+    pub joined_min_px: Option<u32>
+    pub split_min_px: Option<u32>
+    pub reads_other_data: bool
+    /// One half of a code shared out over two segments reads without the other.
+    pub half_reads_alone: bool
+    /// Side of one module in em, to say how large it is on screen.
+    pub module_em: Option<f64>
+    pub done: bool
+    /// The worker has moved on to another font; the answer is worthless.
+    pub outdated: bool
+}
+
+/// Font sizes tried in turn, smallest first. The last step looks at the halves of an overlay.
+pub const QR_READ_STEPS: [u32; 5] = [64, 128, 256, 512, 1024]
+
 pub struct WorkerMailbox {
     pub shutdown: bool
     pub win_handle: u64
@@ -908,6 +965,8 @@ pub struct WorkerMailbox {
     pub completed_exports: Vec<ExportResult>
     pub pending_disk_check: Option<DiskCheckJob>
     pub completed_disk_check: Option<DiskCheckResult>
+    pub pending_qr_read: Option<QrReadJob>
+    pub completed_qr_read: Option<QrReadReport>
     pub pending_att_stat: Option<ProjectAttStatJob>
     pub completed_att_stats: Vec<ProjectAttStatResult>
     pub pending_standalone_jobs: Vec<StandaloneJob>
@@ -925,6 +984,8 @@ pub fn WorkerMailbox.new() -> WorkerMailbox {
         completed_exports: [],
         pending_disk_check: .None,
         completed_disk_check: .None,
+        pending_qr_read: .None,
+        completed_qr_read: .None,
         pending_att_stat: .None,
         completed_att_stats: [],
         pending_standalone_jobs: [],
@@ -1087,6 +1148,9 @@ pub struct GuiState {
     pub step_textures: Vec<ImageStepTexture>
     /// Image paths that the current preview shows with the sample picture because the file is missing.
     pub stand_in_image_paths: Vec<str>
+    /// Build and rule whose QR code was last sent to be read, and the newest answer.
+    pub requested_qr_key: str
+    pub qr_report: Option<QrReadReport>
 
     pub preview_img_id: ui.ImageId
     pub preview_img_w: u32
@@ -1179,21 +1243,21 @@ pub fn default_empty_project() -> bglyph.model.Project {
                 id: "basement",
                 enabled: true,
                 input: "旧市庁舎",
-                output: .Text { value: "地下二階を調べてください。", extra_json: [] },
+                output: .Text { value: "地下二階を調べてください。", composition: .None, extra_json: [] },
                 extra_json: [],
             },
             bglyph.model.Rule {
                 id: "warehouse",
                 enabled: true,
                 input: "warehouse",
-                output: .Text { value: "Check the second basement.", extra_json: [] },
+                output: .Text { value: "Check the second basement.", composition: .None, extra_json: [] },
                 extra_json: [],
             },
             bglyph.model.Rule {
                 id: "door",
                 enabled: true,
                 input: "第七倉庫",
-                output: .Qr { value: "https://example.com/archive/7", ecc: .M, extra_json: [] },
+                output: .Qr { value: "https://example.com/archive/7", ecc: .M, composition: .None, extra_json: [] },
                 extra_json: [],
             },
         ],
@@ -1493,6 +1557,8 @@ pub fn init_gui_state(
         step_owner: "",
         step_textures: [],
         stand_in_image_paths: [],
+        requested_qr_key: "",
+        qr_report: .None,
         preview_img_id: ui.ImageId.none(),
         preview_img_w: 0,
         preview_img_h: 0,
@@ -1743,15 +1809,7 @@ pub fn active_preview_text(s: view GuiState) -> str {
 }
 
 priv fn rule_composition_segments(r: view bglyph.model.Rule) -> Option<Vec<str>> {
-    if r.output is .Image { composition: .Some(comp), .. } {
-        .Some(match comp {
-            .Slices { segments, .. } => segments.clone(),
-            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-            .Reveal { segments, .. } => segments.clone(),
-        })
-    } else {
-        .None
-    }
+    if r.output.composition_view() is .Some(comp) { .Some(comp.segments_view().to_owned()) } else { .None }
 }
 
 priv fn sync_preview_for_rule_selection(mut s: GuiState, rule_idx: u64, on_project_load: bool) {
@@ -1760,12 +1818,8 @@ priv fn sync_preview_for_rule_selection(mut s: GuiState, rule_idx: u64, on_proje
         return
     }
     let r = s.project.rules[rule_idx].clone()
-    if r.output is .Image { composition: .Some(comp), .. } {
-        let segs: Vec<str> = match comp {
-            .Slices { segments, .. } => segments.clone(),
-            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-            .Reveal { segments, .. } => segments.clone(),
-        }
+    if r.output.composition_view() is .Some(comp) {
+        let segs: Vec<str> = comp.segments_view().to_owned()
         s.preview_isolated_idx = 0
         s.preview_custom_segments = segs.clone()
         s.preview_custom_segments_input = std.text.join(segs, "｜")
@@ -1881,14 +1935,7 @@ priv fn active_preview_segments(s: view GuiState, eff_proj: view bglyph.model.Pr
 }
 
 priv fn image_step_owner(r: view bglyph.model.Rule) -> str {
-    let mode = match r.output {
-        .Image { composition: .None, .. } => "std",
-        .Image { composition: .Some(.Slices { .. }), .. } => "slices",
-        .Image { composition: .Some(.Overlay { .. }), .. } => "overlay",
-        .Image { composition: .Some(.Reveal { .. }), .. } => "reveal",
-        _ => "",
-    }
-    "${r.id}:$mode"
+    "${r.id}:${r.output.kind_str()}:${r.output.drawing_mode_str()}"
 }
 
 priv fn step_caption_upto(typed: str, lang: bglyph.i18n.Lang) -> str {
@@ -1903,8 +1950,7 @@ pub fn image_steps_for_rule(r: view bglyph.model.Rule, lang: bglyph.i18n.Lang) -
     if !r.enabled || r.input.is_empty() {
         return steps
     }
-    let .Image { composition, .. } = r.output else { return steps }
-    match composition {
+    match r.output.composition_view() {
         .None => {
             let clusters = bglyph.compiler.split_atomic_clusters(r.input.clone())
             if clusters.len() >= 2 {
@@ -1974,7 +2020,6 @@ priv fn wanted_image_steps(s: view GuiState, eff_proj: view bglyph.model.Project
         return .None
     }
     let .Some(r) = eff_proj.rules.get_view(s.selected_rule_idx) else { return .None }
-    let .Image { .. } = r.output else { return .None }
     let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
     let owner = image_step_owner(r)
     let key = "${s.project_epoch}:${s.rules_generation}:$bg_rgb:$fg_rgb:${s.lang == .Ja}:$owner"
@@ -4219,17 +4264,39 @@ priv fn record_rule_output_draft(
     }
     let d = (try drafts.get(rule_id.clone())).ok() ?? RuleOutputDraft.empty()
     match out {
-        .Text { value, .. } => { d.text_val = .Some(value.clone()) },
-        .Url { value, .. } => { d.url_val = .Some(value.clone()) },
-        .Image { path, threshold, composition, .. } => {
+        .Text { value, extra_json, .. } => {
+            d.text_val = .Some(value.clone())
+            d.text_extra = extra_json.clone()
+        },
+        .Url { value, extra_json, .. } => {
+            d.url_val = .Some(value.clone())
+            d.url_extra = extra_json.clone()
+        },
+        .Image { path, threshold, extra_json, .. } => {
             d.image_path = .Some(path.clone())
             d.image_threshold = .Some(threshold)
-            d.image_composition = composition.clone()
+            d.image_extra = extra_json.clone()
         },
-        .Qr { value, ecc, .. } => {
+        .Qr { value, ecc, extra_json, .. } => {
             d.qr_val = .Some(value.clone())
             d.qr_ecc = .Some(ecc)
+            d.qr_extra = extra_json.clone()
         },
+    }
+    if out.composition_view() is .Some(comp) {
+        match comp {
+            .Slices { .. } => { d.slices = .Some(comp.clone()) },
+            .Overlay { algorithm, polarity, .. } => {
+                d.overlay = .Some(comp.clone())
+                if out is .Qr { .. } {
+                    d.qr_overlay_algorithm = algorithm
+                } else {
+                    d.overlay_algorithm = algorithm
+                    if polarity.is_some() { d.overlay_polarity = polarity }
+                }
+            },
+            .Reveal { .. } => { d.reveal = .Some(comp.clone()) },
+        }
     }
     drafts.insert(rule_id.clone(), move d)
 }
@@ -4366,16 +4433,12 @@ priv fn call_auto_reveal_stroke_placement(
 /// that still land on valid atomic character cluster boundaries, falling back to `suggest_composition_segments`
 /// only when all previous split positions were removed.
 priv fn reconcile_composition_on_input_edit(
-    comp: view bglyph.model.ImageComposition,
+    comp: view bglyph.model.Composition,
     new_input: str,
-) -> bglyph.model.ImageComposition {
+) -> bglyph.model.Composition {
     let clusters = bglyph.compiler.split_atomic_clusters(new_input.clone())
     let mode_str = comp.mode_str()
-    let old_segs: Vec<str> = match comp {
-        .Slices { segments, .. } => segments.clone(),
-        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-        .Reveal { segments, .. } => segments.clone(),
-    }
+    let old_segs: Vec<str> = comp.segments_view().to_owned()
 
     let next_segs: Vec<str> = if clusters.len() < 2 {
         [new_input.clone()]
@@ -4438,17 +4501,10 @@ priv fn reconcile_composition_on_input_edit(
             }
             .Slices { segments: move next_segs, weights: move next_w, extra_json: extra_json.clone() }
         },
-        .Overlay { seed, polarity, width_em, extra_json, .. } => {
+        .Overlay { .. } => {
             let s0 = if next_segs.len() > 0 { next_segs[0].clone() } else { new_input.clone() }
             let s1 = if next_segs.len() > 1 { next_segs[1].clone() } else { "" }
-            let ov_segs: Vec<str> = [s0, s1]
-            .Overlay {
-                segments: move ov_segs,
-                seed,
-                polarity,
-                width_em,
-                extra_json: extra_json.clone(),
-            }
+            with_segments(comp, [s0, s1])
         },
         .Reveal { advance_adjust_em, center_em, width_em, ink_color, extra_json, .. } => {
             let n = next_segs.len()
@@ -4474,63 +4530,263 @@ priv fn reconcile_composition_on_input_edit(
     }
 }
 
-priv fn build_default_composition_for_mode(
-    s: view GuiState,
-    input: str,
-    mode_idx: u64,
-    prev_comp: Option<bglyph.model.ImageComposition>,
-) -> Option<bglyph.model.ImageComposition> {
-    if mode_idx == 0 {
-        return .None
+priv fn drawing_mode_index(out: view bglyph.model.RuleOutput) -> u64 {
+    match out.composition_view() {
+        .None => 0,
+        .Some(.Slices { .. }) => 1,
+        .Some(.Overlay { .. }) => 2,
+        .Some(.Reveal { .. }) => 3,
     }
-    if mode_idx == 1 {
-        if prev_comp is .Some(pc) {
-            if pc is .Slices { .. } {
-                return .Some(reconcile_composition_on_input_edit(pc, input))
-            }
+}
+
+/// An owned copy of the selected rule's composition, so that the state can change while it is used.
+priv fn selected_composition(s: view GuiState) -> Option<bglyph.model.Composition> {
+    if s.selected_rule_idx < s.project.rules.len() {
+        s.project.rules[s.selected_rule_idx].output.composition_view().to_owned()
+    } else {
+        .None
+    }
+}
+
+/// Gives the selected rule another composition. The caller records the undo step first.
+priv fn apply_selected_composition(mut s: GuiState, next: bglyph.model.Composition) {
+    let ix = s.selected_rule_idx
+    s.project.rules[ix].output = s.project.rules[ix].output.with_composition(.Some(next.clone()))
+    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+    mark_project_edited_fast(mut s, false)
+}
+
+priv fn show_segments_in_preview(mut s: GuiState, segs: view Vec<str>) {
+    s.preview_custom_segments = segs.to_owned()
+    s.preview_custom_segments_input = std.text.join(s.preview_custom_segments.clone(), "｜")
+}
+
+/// The same composition over other segments. Settings that belong to single segments carry over as
+/// long as the number of segments stays the same.
+priv fn with_segments(comp: view bglyph.model.Composition, segs: view Vec<str>) -> bglyph.model.Composition {
+    match comp {
+        .Slices { segments, weights, extra_json } => .Slices {
+            segments: segs.to_owned(),
+            weights: if segments.len() == segs.len() { weights.clone() } else { .None },
+            extra_json: extra_json.clone(),
+        },
+        .Overlay { algorithm, seed, polarity, width_em, extra_json, .. } => .Overlay {
+            segments: segs.to_owned(),
+            algorithm,
+            seed,
+            polarity,
+            width_em,
+            extra_json: extra_json.clone(),
+        },
+        .Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json } => .Reveal {
+            segments: segs.to_owned(),
+            advance_adjust_em: if segments.len() == segs.len() { advance_adjust_em.clone() } else { Vec.filled(segs.len(), zero_em()) },
+            center_em,
+            width_em,
+            ink_color: ink_color.clone(),
+            extra_json: extra_json.clone(),
+        },
+    }
+}
+
+/// The overlay with the given settings replaced; `.None` keeps a setting.
+priv fn with_overlay(
+    comp: view bglyph.model.Composition,
+    new_seed: Option<u32>,
+    new_polarity: Option<bglyph.model.OverlayPolarity>,
+    new_width: Option<bglyph.model.FiniteF64>,
+) -> bglyph.model.Composition {
+    let .Overlay { segments, algorithm, seed, polarity, width_em, extra_json } = comp else { return comp.to_owned() }
+    .Overlay {
+        segments: segments.clone(),
+        algorithm,
+        seed: new_seed ?? seed,
+        polarity: if new_polarity.is_some() { new_polarity } else { polarity },
+        width_em: if new_width.is_some() { new_width } else { width_em },
+        extra_json: extra_json.clone(),
+    }
+}
+
+/// The hidden drawing with the given settings replaced; `.None` keeps a setting.
+priv fn with_reveal(
+    comp: view bglyph.model.Composition,
+    new_advances: Option<Vec<bglyph.model.FiniteF64>>,
+    new_center: Option<[bglyph.model.FiniteF64; 2]>,
+    new_width: Option<bglyph.model.FiniteF64>,
+    new_ink: Option<str>,
+) -> bglyph.model.Composition {
+    let .Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json } = comp else { return comp.to_owned() }
+    .Reveal {
+        segments: segments.clone(),
+        advance_adjust_em: if new_advances is .Some(a) { a.clone() } else { advance_adjust_em.clone() },
+        center_em: new_center ?? center_em,
+        width_em: new_width ?? width_em,
+        ink_color: if new_ink is .Some(c) { c.clone() } else { ink_color.clone() },
+        extra_json: extra_json.clone(),
+    }
+}
+
+/// Changes how wide one slice is: to `exact`, or by `delta`. Slices without widths of their own start
+/// from `even`.
+priv fn set_slice_weight(mut s: GuiState, seg_idx: u64, even: f64, exact: Option<f64>, delta: f64) {
+    if selected_composition(s) is .Some(.Slices { segments, weights, extra_json }) {
+        let ws: Vec<bglyph.model.FiniteF64> = weights ?? Vec.filled(segments.len(), bglyph.model.FiniteF64.from_f64(even))
+        if seg_idx >= segments.len() || seg_idx >= ws.len() { return }
+        let next = round_em_6(exact ?? std.f64.clamp(ws[seg_idx].val() + delta, 1.0, 10000.0))
+        if exact.is_some() && ws[seg_idx] == next { return }
+        ws[seg_idx] = next
+        push_undo_snapshot_grouped(mut s, "weight:${s.selected_rule_idx}:$seg_idx")
+        apply_selected_composition(mut s, .Slices { segments, weights: .Some(ws), extra_json })
+    }
+}
+
+priv fn set_overlay_width(mut s: GuiState, next: bglyph.model.FiniteF64) {
+    if selected_composition(s) is .Some(comp) && comp is .Overlay { width_em, .. } {
+        if width_em == .Some(next) { return }
+        push_undo_snapshot_grouped(mut s, "ov_width:${s.selected_rule_idx}")
+        apply_selected_composition(mut s, with_overlay(comp, .None, .None, .Some(next)))
+    }
+}
+
+priv fn set_reveal_center(mut s: GuiState, axis: u64, value: bglyph.model.FiniteF64) {
+    if selected_composition(s) is .Some(comp) && comp is .Reveal { center_em, .. } {
+        let next = if axis == 0 { [value, center_em[1]] } else { [center_em[0], value] }
+        if next == center_em { return }
+        push_undo_snapshot_grouped(mut s, "center:${s.selected_rule_idx}:$axis")
+        s.preview_zoom_cx_em = next[0].val()
+        s.preview_zoom_cy_em = next[1].val()
+        apply_selected_composition(mut s, with_reveal(comp, .None, .Some(next), .None, .None))
+    }
+}
+
+priv fn set_reveal_width(mut s: GuiState, next: bglyph.model.FiniteF64) {
+    if selected_composition(s) is .Some(comp) && comp is .Reveal { width_em, .. } {
+        if width_em == next { return }
+        push_undo_snapshot_grouped(mut s, "rv_width:${s.selected_rule_idx}")
+        apply_selected_composition(mut s, with_reveal(comp, .None, .None, .Some(next), .None))
+    }
+}
+
+priv fn set_reveal_advance(mut s: GuiState, seg_idx: u64, next: bglyph.model.FiniteF64) {
+    if selected_composition(s) is .Some(comp) && comp is .Reveal { segments, advance_adjust_em, .. } {
+        if seg_idx + 1 >= segments.len() || seg_idx >= advance_adjust_em.len() || advance_adjust_em[seg_idx] == next { return }
+        let adj = advance_adjust_em.clone()
+        adj[seg_idx] = next
+        adj[adj.len() - 1] = zero_em()
+        push_undo_snapshot_grouped(mut s, "advance:${s.selected_rule_idx}:$seg_idx")
+        apply_selected_composition(mut s, with_reveal(comp, .Some(adj), .None, .None, .None))
+    }
+}
+
+/// Width an overlay starts with: a picture as before, a QR code one em with its margin, and a line of
+/// text as wide as it is in the font.
+priv fn default_overlay_width(kind: str) -> Option<bglyph.model.FiniteF64> {
+    match kind {
+        "image" => .Some(bglyph.model.FiniteF64.from_f64(1.875)),
+        "qr" => .Some(bglyph.model.FiniteF64.from_f64(1.0)),
+        _ => .None,
+    }
+}
+
+/// Adapts an overlay to another kind of output. A QR code always shares out its cells; other outputs
+/// get back the pattern that was chosen for them before. A width nobody changed follows the kind.
+priv fn fit_composition_to_kind(
+    comp: view bglyph.model.Composition,
+    from_kind: str,
+    to_kind: str,
+    draft: view RuleOutputDraft,
+) -> bglyph.model.Composition {
+    let .Overlay { segments, seed, width_em, extra_json, .. } = comp else { return comp.to_owned() }
+    let algorithm: Option<bglyph.model.OverlayAlgorithm> = if to_kind == "qr" { draft.qr_overlay_algorithm } else { draft.overlay_algorithm }
+    let effective = algorithm ?? bglyph.model.default_overlay_algorithm(to_kind)
+    .Overlay {
+        segments: segments.clone(),
+        algorithm,
+        seed,
+        polarity: if effective == .Halftone { .Some(draft.overlay_polarity ?? bglyph.model.OverlayPolarity.LightOnDark) } else { .None },
+        width_em: if width_em == default_overlay_width(from_kind) { default_overlay_width(to_kind) } else { width_em },
+        extra_json: extra_json.clone(),
+    }
+}
+
+/// Whether `parts` are `finer` with some neighbours joined, and nothing cut elsewhere.
+priv fn only_joins(parts: [str], finer: [str]) -> bool {
+    let i: u64 = 0
+    for part in parts {
+        let joined = ""
+        while i < finer.len() && joined.len() < part.len() {
+            joined.push(finer[i])
+            i += 1
         }
-        let segs = bglyph.compiler.suggest_composition_segments(input, "slices")
-        return .Some(.Slices { segments: move segs, weights: .None, extra_json: [] })
+        if joined != part { return false }
+    }
+    i == finer.len()
+}
+
+/// The composition a rule gets when its drawing mode changes. Settings used in that mode before come
+/// back; the current segments are kept when the mode can use them.
+priv fn composition_for_mode(
+    s: view GuiState,
+    rule: view bglyph.model.Rule,
+    mode_idx: u64,
+) -> Option<bglyph.model.Composition> {
+    if mode_idx == 0 { return .None }
+    let kind = rule.output.kind_str()
+    let input = rule.input.clone()
+    let mode = match mode_idx { 1 => "slices", 2 => "overlay", _ => "reveal" }
+    let draft = (try s.rule_output_drafts.get(rule.id.clone())).ok() ?? RuleOutputDraft.empty()
+    let remembered = match mode_idx {
+        1 => draft.slices.clone(),
+        2 => draft.overlay.clone(),
+        _ => draft.reveal.clone(),
+    }
+    let current: Option<Vec<str>> = if rule_composition_segments(rule) is .Some(p) {
+        // An overlay only has room for two words. Leaving it brings back the finer split it was made from
+        let finer: Vec<str> = if rule.output.composition_view() is .Some(.Overlay { .. }) { draft.joined_from.clone() ?? [] } else { [] }
+        if mode_idx != 2 && only_joins(p, finer) {
+            .Some(finer)
+        } else if p.len() == 2 || (p.len() > 2 && mode_idx != 2) {
+            .Some(p)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if remembered is .Some(prev) {
+        let same_input = reconcile_composition_on_input_edit(prev, input)
+        return .Some(if current is .Some(parts) { with_segments(same_input, parts) } else { same_input })
+    }
+
+    let segs = current ?? bglyph.compiler.suggest_composition_segments(input.clone(), mode)
+    if mode_idx == 1 {
+        return .Some(.Slices { segments: segs, weights: .None, extra_json: [] })
     }
     if mode_idx == 2 {
-        if prev_comp is .Some(pc) {
-            if pc is .Overlay { .. } {
-                return .Some(reconcile_composition_on_input_edit(pc, input))
-            }
-        }
-        let segs = bglyph.compiler.suggest_composition_segments(input.clone(), "overlay")
-        let s0 = if segs.len() > 0 { segs[0].clone() } else { input }
-        let s1 = if segs.len() > 1 { segs[1].clone() } else { "" }
-        let ov_segs: Vec<str> = [s0, s1]
-        return .Some(.Overlay {
-            segments: move ov_segs,
+        let parts: Vec<str> = [if segs.len() > 0 { segs[0].clone() } else { input }, if segs.len() > 1 { segs[1].clone() } else { "" }]
+        let plain: bglyph.model.Composition = .Overlay {
+            segments: parts,
+            algorithm: .None,
             seed: 217015u32,
-            polarity: .LightOnDark,
-            width_em: .Some(bglyph.model.FiniteF64.from_f64(1.875)),
+            polarity: .None,
+            width_em: default_overlay_width(kind),
             extra_json: [],
-        })
-    }
-    // mode_idx == 3 -> Reveal
-    if prev_comp is .Some(pc) {
-        if pc is .Reveal { .. } {
-            return .Some(reconcile_composition_on_input_edit(pc, input))
         }
+        return .Some(fit_composition_to_kind(plain, kind, kind, draft))
     }
-    let segs = bglyph.compiler.suggest_composition_segments(input, "reveal")
-    let n = segs.len()
-    let adj: Vec<bglyph.model.FiniteF64> = Vec.filled(n, zero_em())
+    let adj: Vec<bglyph.model.FiniteF64> = Vec.filled(segs.len(), zero_em())
     let (cx, cy, w_sug): (f64, f64, f64) = if call_auto_reveal_stroke_placement(s, segs, adj) is .Some(res) {
         (res.0[0], res.0[1], res.1)
     } else {
         (0.5, 0.42, 0.0625)
     }
-    let def_ink = if s.light_mode { "#FFFFFF" } else { "#181A1F" }
     .Some(.Reveal {
-        segments: move segs,
-        advance_adjust_em: move adj,
+        segments: segs,
+        advance_adjust_em: adj,
         center_em: [round_em_6(cx), round_em_6(cy)],
         width_em: round_em_6(w_sug),
-        ink_color: def_ink,
+        // QR readers need light squares around dark ones, whatever the app's own theme is
+        ink_color: if s.light_mode || kind == "qr" { "#FFFFFF" } else { "#181A1F" },
         extra_json: [],
     })
 }
@@ -5528,7 +5784,7 @@ pub fn gui_update(
                 id: new_id,
                 enabled: true,
                 input: next_default_trigger(s.project.rules, s.lang),
-                output: .Text { value: if s.lang == .Ja { "ここに現れる文章" } else { "Replacement text" }, extra_json: [] },
+                output: .Text { value: if s.lang == .Ja { "ここに現れる文章" } else { "Replacement text" }, composition: .None, extra_json: [] },
                 extra_json: [],
             })
             s.selected_rule_idx = s.project.rules.len() - 1
@@ -5627,21 +5883,10 @@ pub fn gui_update(
                 push_undo_snapshot_grouped(mut s, "input:${s.selected_rule_idx}")
                 s.project.rules[ix].input = text.clone()
                 s.suggested_segments_preview = .None
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(comp), extra_json } {
+                if selected_composition(s) is .Some(comp) {
                     let next_comp = reconcile_composition_on_input_edit(comp, text.clone())
-                    let next_segs: Vec<str> = match next_comp {
-                        .Slices { segments, .. } => segments.clone(),
-                        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-                        .Reveal { segments, .. } => segments.clone(),
-                    }
-                    s.preview_custom_segments = next_segs.clone()
-                    s.preview_custom_segments_input = std.text.join(next_segs, "｜")
-                    s.project.rules[ix].output = .Image {
-                        path: path.clone(),
-                        threshold,
-                        composition: .Some(move next_comp),
-                        extra_json: extra_json.clone(),
-                    }
+                    show_segments_in_preview(mut s, next_comp.segments_view())
+                    s.project.rules[ix].output = s.project.rules[ix].output.with_composition(.Some(next_comp))
                     record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                 }
                 if s.preview_mode == 0 {
@@ -5669,41 +5914,46 @@ pub fn gui_update(
                     .Text { value, .. } => if value.starts_with("https://") || value.starts_with("http://") { .Some(value.clone()) } else { .None },
                     _ => .None,
                 }
-                let new_out: bglyph.model.RuleOutput = match target_kind {
+                let new_content: bglyph.model.RuleOutput = match target_kind {
                     0 => {
-                        let tv = draft.text_val ?? "テキスト出力"
-                        .Text { value: tv, extra_json: [] }
+                        let tv = draft.text_val.clone() ?? "テキスト出力"
+                        .Text { value: tv, composition: .None, extra_json: draft.text_extra.clone() }
                     },
                     1 => {
                         let uv = if draft.url_val is .Some(v) {
-                            v
+                            v.clone()
                         } else if cur_http_url.clone() is .Some(hu) {
                             hu
                         } else {
                             "https://example.com/archive/7"
                         }
-                        .Url { value: uv, extra_json: [] }
+                        .Url { value: uv, composition: .None, extra_json: draft.url_extra.clone() }
                     },
                     2 => {
-                        let ip = draft.image_path ?? DEFAULT_IMAGE_PATH
+                        let ip = draft.image_path.clone() ?? DEFAULT_IMAGE_PATH
                         let ith = draft.image_threshold ?? 144u8
-                        let icomp = draft.image_composition
-                        .Image { path: ip, threshold: ith, composition: icomp, extra_json: [] }
+                        .Image { path: ip, threshold: ith, composition: .None, extra_json: draft.image_extra.clone() }
                     },
                     _ => {
                         let qv = if draft.qr_val is .Some(v) {
-                            v
+                            v.clone()
                         } else if cur_http_url is .Some(hu) {
                             hu
                         } else {
                             "https://example.com/archive/7"
                         }
                         let qecc = draft.qr_ecc ?? bglyph.qr.QrEcc.M
-                        .Qr { value: qv, ecc: qecc, extra_json: [] }
+                        .Qr { value: qv, ecc: qecc, composition: .None, extra_json: draft.qr_extra.clone() }
                     },
                 }
+                // What is shown and how it is drawn are separate choices, so the drawing mode stays
+                let new_comp: Option<bglyph.model.Composition> = if cur_out.composition_view() is .Some(comp) {
+                    .Some(fit_composition_to_kind(comp, cur_out.kind_str(), new_content.kind_str(), draft))
+                } else {
+                    .None
+                }
                 push_undo_snapshot(mut s)
-                s.project.rules[ix].output = move new_out
+                s.project.rules[ix].output = new_content.with_composition(new_comp)
                 record_rule_output_draft(mut s.rule_output_drafts, rule_id, s.project.rules[ix].output)
                 mark_project_edited_fast(mut s, false)
             }
@@ -5713,21 +5963,21 @@ pub fn gui_update(
                 let ix = s.selected_rule_idx
                 let cur_out = s.project.rules[ix].output.clone()
                 match cur_out {
-                    .Text { value, extra_json } => if value != text {
+                    .Text { value, composition, extra_json } => if value != text {
                         push_undo_snapshot_grouped(mut s, "value:${s.selected_rule_idx}")
-                        s.project.rules[ix].output = .Text { value: text, extra_json }
+                        s.project.rules[ix].output = .Text { value: text, composition, extra_json }
                         record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     },
-                    .Url { value, extra_json } => if value != text {
+                    .Url { value, composition, extra_json } => if value != text {
                         push_undo_snapshot_grouped(mut s, "value:${s.selected_rule_idx}")
-                        s.project.rules[ix].output = .Url { value: text, extra_json }
+                        s.project.rules[ix].output = .Url { value: text, composition, extra_json }
                         record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     },
-                    .Qr { value, ecc, extra_json } => if value != text {
+                    .Qr { value, ecc, composition, extra_json } => if value != text {
                         push_undo_snapshot_grouped(mut s, "value:${s.selected_rule_idx}")
-                        s.project.rules[ix].output = .Qr { value: text, ecc, extra_json }
+                        s.project.rules[ix].output = .Qr { value: text, ecc, composition, extra_json }
                         record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     },
@@ -5801,12 +6051,13 @@ pub fn gui_update(
                     2 => .Q,
                     _ => .H,
                 }
-                if s.project.rules[ix].output is .Qr { value, ecc, extra_json } {
+                if s.project.rules[ix].output is .Qr { value, ecc, composition, extra_json } {
                     if ecc != next_ecc {
                         let v = value.clone()
+                        let comp = composition.clone()
                         let ex = extra_json.clone()
                         push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Qr { value: v, ecc: next_ecc, extra_json: ex }
+                        s.project.rules[ix].output = .Qr { value: v, ecc: next_ecc, composition: comp, extra_json: ex }
                         record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     }
@@ -5814,240 +6065,169 @@ pub fn gui_update(
             }
         },
 
-        // Multi-segment Image Composition authoring actions
-        .SetRuleImageCompositionMode { mode_idx } => {
+        // How the output is drawn across the parts of the input
+        .SetRuleDrawingMode { mode_idx } => {
             if s.selected_rule_idx < s.project.rules.len() {
                 let ix = s.selected_rule_idx
-                let target_mode: u64 = if mode_idx >= 3 { 3 } else { mode_idx }
-                let trig = s.project.rules[ix].input.clone()
-                let rid = s.project.rules[ix].id.clone()
-                if s.project.rules[ix].output is .Image { path, threshold, composition, extra_json } {
-                    let cur_mode: u64 = match composition {
-                        .None => 0,
-                        .Some(.Slices { .. }) => 1,
-                        .Some(.Overlay { .. }) => 2,
-                        .Some(.Reveal { .. }) => 3,
-                    }
-                    if cur_mode != target_mode {
-                        let p = path.clone()
-                        let ex = extra_json.clone()
-                        let prev_draft_comp = if (try s.rule_output_drafts.get(rid.clone())).ok() is .Some(dr) {
-                            dr.image_composition
-                        } else {
-                            composition.clone()
-                        }
-                        let next_comp = build_default_composition_for_mode(s, trig, target_mode, prev_draft_comp)
-                        push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: next_comp,
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, rid, s.project.rules[ix].output)
-                        sync_preview_for_rule_selection(mut s, ix, false)
-                        mark_project_edited_fast(mut s, false)
-                    }
+                let target_mode = std.num.min<u64>(mode_idx, 3)
+                if drawing_mode_index(s.project.rules[ix].output) == target_mode { return }
+                let rule = s.project.rules[ix].clone()
+                record_rule_output_draft(mut s.rule_output_drafts, rule.id.clone(), rule.output)
+                let next_comp = composition_for_mode(s, rule, target_mode)
+                let old_parts: Vec<str> = if rule_composition_segments(rule) is .Some(p) { p } else { [] }
+                push_undo_snapshot(mut s)
+                s.project.rules[ix].output = rule.output.with_composition(next_comp)
+                if target_mode == 2 && old_parts.len() > 2 && rule_composition_segments(s.project.rules[ix]) is .Some(parts) {
+                    s.status_banner = bglyph.i18n.fmt(s.lang, "gui.comp.overlay_two_parts", [std.text.join(parts, "｜")])
+                    s.status_is_error = false
                 }
+                if target_mode == 2 && !old_parts.is_empty() {
+                    let draft = (try s.rule_output_drafts.get(rule.id.clone())).ok() ?? RuleOutputDraft.empty()
+                    draft.joined_from = if old_parts.len() > 2 { .Some(old_parts) } else { .None }
+                    s.rule_output_drafts.insert(rule.id.clone(), move draft)
+                }
+                record_rule_output_draft(mut s.rule_output_drafts, rule.id, s.project.rules[ix].output)
+                sync_preview_for_rule_selection(mut s, ix, false)
+                mark_project_edited_fast(mut s, false)
+            }
+        },
+        .SetRuleOverlayAlgorithm { alg_idx } => {
+            if selected_composition(s) is .Some(comp) && comp is .Overlay { .. } {
+                let out = s.project.rules[s.selected_rule_idx].output.clone()
+                let next_alg: bglyph.model.OverlayAlgorithm = if alg_idx == 0 { .Halftone } else { .Partition }
+                // A QR code has only one readable way, so there is nothing to choose
+                if out is .Qr { .. } || out.overlay_algorithm() == .Some(next_alg) { return }
+                let rid = s.project.rules[s.selected_rule_idx].id.clone()
+                let draft = (try s.rule_output_drafts.get(rid)).ok() ?? RuleOutputDraft.empty()
+                draft.overlay_algorithm = .Some(next_alg)
+                push_undo_snapshot(mut s)
+                apply_selected_composition(mut s, fit_composition_to_kind(comp, out.kind_str(), out.kind_str(), draft))
             }
         },
         .ToggleRuleSegmentBoundary { boundary_idx } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                let trig = s.project.rules[ix].input.clone()
-                let clusters = bglyph.compiler.split_atomic_clusters(trig)
-                if clusters.len() >= 2 && boundary_idx + 1 < clusters.len() {
-                    if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(comp), extra_json } {
-                        let cur_segs: Vec<str> = match comp {
-                            .Slices { segments, .. } => segments.clone(),
-                            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-                            .Reveal { segments, .. } => segments.clone(),
-                        }
-                        let m = clusters.len()
-                        let cut_bytes: Set<u64> = Set.new()
-                        let acc_cur: u64 = 0
-                        for si in 0..(if cur_segs.len() > 0 { cur_segs.len() - 1 } else { 0 }) {
-                            acc_cur += cur_segs[si].len()
-                            let _ = cut_bytes.insert(acc_cur)
-                        }
-                        let is_split: Vec<bool> = Vec.filled(m - 1, false)
-                        let acc_cl: u64 = 0
-                        let active_splits: u64 = 0
-                        for bi in 0..(m - 1) {
-                            acc_cl += clusters[bi].len()
-                            if cut_bytes.contains(acc_cl) {
-                                is_split[bi] = true
-                                active_splits += 1
-                            }
-                        }
+            if selected_composition(s) is .Some(comp) {
+                let clusters = bglyph.compiler.split_atomic_clusters(s.project.rules[s.selected_rule_idx].input.clone())
+                let m = clusters.len()
+                if m < 2 || boundary_idx + 1 >= m { return }
+                if comp is .Overlay { .. } {
+                    // Overlay strictly has 2 segments -> move the single split directly to `boundary_idx`
+                    let s0 = ""
+                    let s1 = ""
+                    for ci in 0..m {
+                        if ci <= boundary_idx { s0.push(clusters[ci]) } else { s1.push(clusters[ci]) }
+                    }
+                    let parts: Vec<str> = [s0, s1]
+                    push_undo_snapshot(mut s)
+                    show_segments_in_preview(mut s, parts)
+                    apply_selected_composition(mut s, with_segments(comp, parts))
+                    return
+                }
 
-                        if comp is .Overlay { seed, polarity, width_em, extra_json: cex, .. } {
-                            // Overlay strictly has 2 segments -> move the single split directly to `boundary_idx`
-                            let s0 = ""
-                            let s1 = ""
-                            for ci in 0..m {
-                                if ci <= boundary_idx { s0.push(clusters[ci]) } else { s1.push(clusters[ci]) }
-                            }
-                            if !s0.is_empty() && !s1.is_empty() {
-                                let p = path.clone()
-                                let ex = extra_json.clone()
-                                let ov_segs: Vec<str> = [s0.clone(), s1.clone()]
-                                let cex_c = cex.clone()
-                                push_undo_snapshot(mut s)
-                                s.project.rules[ix].output = .Image {
-                                    path: p,
-                                    threshold,
-                                    composition: .Some(.Overlay { segments: move ov_segs, seed, polarity, width_em, extra_json: move cex_c }),
-                                    extra_json: ex,
-                                }
-                                s.preview_custom_segments = [s0, s1]
-                                s.preview_custom_segments_input = std.text.join(s.preview_custom_segments.clone(), "｜")
-                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                mark_project_edited_fast(mut s, false)
-                            }
-                        } else {
-                            // Slices or Reveal: N >= 2 segments (>= 1 active split)
-                            if is_split[boundary_idx] && active_splits <= 1 {
-                                s.status_banner = if s.lang == .Ja {
-                                    "最低 2 区間が必要です（外す前に別の文字間を区切ってください）"
-                                } else {
-                                    "At least 2 segments are required (add another split before removing this one)."
-                                }
-                                s.status_is_error = false
-                                return
-                            }
-                            // Determine which segment index `seg_k` contains or precedes `boundary_idx`
-                            let seg_k: u64 = 0
-                            for bi in 0..boundary_idx {
-                                if is_split[bi] { seg_k += 1 }
-                            }
-                            let removing = is_split[boundary_idx]
-                            is_split[boundary_idx] = !removing
-
-                            let next_segs: Vec<str> = []
-                            let buf_s = ""
-                            for ci in 0..m {
-                                buf_s.push(clusters[ci])
-                                if ci + 1 < m && is_split[ci] {
-                                    next_segs.push(buf_s.clone())
-                                    buf_s = ""
-                                }
-                            }
-                            if !buf_s.is_empty() {
-                                next_segs.push(move buf_s)
-                            }
-
-                            let next_comp: bglyph.model.ImageComposition = match comp {
-                                .Slices { weights, extra_json: cex, .. } => {
-                                    let next_w: Option<Vec<bglyph.model.FiniteF64>> = if weights is .Some(ws) {
-                                        let nw: Vec<bglyph.model.FiniteF64> = []
-                                        if removing {
-                                            for wi in 0..ws.len() {
-                                                if wi == seg_k && wi + 1 < ws.len() {
-                                                    nw.push(round_em_6(ws[wi].val() + ws[wi + 1].val()))
-                                                } else if wi == seg_k + 1 {
-                                                    // merged into seg_k
-                                                } else {
-                                                    nw.push(ws[wi])
-                                                }
-                                            }
-                                        } else {
-                                            for wi in 0..ws.len() {
-                                                if wi == seg_k {
-                                                    let half = std.f64.max(1.0, std.f64.round(ws[wi].val() * 0.5))
-                                                    nw.push(bglyph.model.FiniteF64.from_f64(half))
-                                                    nw.push(bglyph.model.FiniteF64.from_f64(half))
-                                                } else {
-                                                    nw.push(ws[wi])
-                                                }
-                                            }
-                                        }
-                                        if nw.len() == next_segs.len() { .Some(move nw) } else { .None }
-                                    } else {
-                                        .None
-                                    }
-                                    .Slices { segments: next_segs.clone(), weights: move next_w, extra_json: cex.clone() }
-                                },
-                                .Reveal { advance_adjust_em, center_em, width_em, ink_color, extra_json: cex, .. } => {
-                                    let nadj: Vec<bglyph.model.FiniteF64> = []
-                                    if removing {
-                                        for ai in 0..advance_adjust_em.len() {
-                                            if ai == seg_k && ai + 1 < advance_adjust_em.len() {
-                                                let is_merged_last = ai + 2 == advance_adjust_em.len()
-                                                if is_merged_last {
-                                                    nadj.push(zero_em())
-                                                } else {
-                                                    nadj.push(round_em_6(advance_adjust_em[ai].val() + advance_adjust_em[ai + 1].val()))
-                                                }
-                                            } else if ai == seg_k + 1 {
-                                                // merged
-                                            } else {
-                                                nadj.push(advance_adjust_em[ai])
-                                            }
-                                        }
-                                    } else {
-                                        for ai in 0..advance_adjust_em.len() {
-                                            if ai == seg_k {
-                                                nadj.push(zero_em())
-                                                nadj.push(advance_adjust_em[ai])
-                                            } else {
-                                                nadj.push(advance_adjust_em[ai])
-                                            }
-                                        }
-                                    }
-                                    while nadj.len() < next_segs.len() {
-                                        nadj.push(zero_em())
-                                    }
-                                    if !nadj.is_empty() {
-                                        nadj[nadj.len() - 1] = zero_em()
-                                    }
-                                    .Reveal {
-                                        segments: next_segs.clone(),
-                                        advance_adjust_em: move nadj,
-                                        center_em,
-                                        width_em,
-                                        ink_color: ink_color.clone(),
-                                        extra_json: cex.clone(),
-                                    }
-                                },
-                                .Overlay { seed, polarity, width_em, extra_json: cex, .. } => {
-                                    let ov_segs: Vec<str> = [next_segs[0].clone(), next_segs[1].clone()]
-                                    .Overlay {
-                                        segments: move ov_segs,
-                                        seed,
-                                        polarity,
-                                        width_em,
-                                        extra_json: cex.clone(),
-                                    }
-                                },
-                            }
-                            let p = path.clone()
-                            let ex = extra_json.clone()
-                            push_undo_snapshot(mut s)
-                            s.project.rules[ix].output = .Image {
-                                path: p,
-                                threshold,
-                                composition: .Some(move next_comp),
-                                extra_json: ex,
-                            }
-                            s.preview_custom_segments = next_segs.clone()
-                            s.preview_custom_segments_input = std.text.join(next_segs, "｜")
-                            s.preview_isolated_idx = 0
-                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                            mark_project_edited_fast(mut s, false)
-                        }
+                let cut_bytes: Set<u64> = Set.new()
+                let acc_cur: u64 = 0
+                for seg in comp.segments_view() {
+                    acc_cur += seg.len()
+                    let _ = cut_bytes.insert(acc_cur)
+                }
+                let is_split: Vec<bool> = Vec.filled(m - 1, false)
+                let acc_cl: u64 = 0
+                let active_splits: u64 = 0
+                for bi in 0..(m - 1) {
+                    acc_cl += clusters[bi].len()
+                    if cut_bytes.contains(acc_cl) {
+                        is_split[bi] = true
+                        active_splits += 1
                     }
                 }
+                // Slices or Reveal: N >= 2 segments (>= 1 active split)
+                if is_split[boundary_idx] && active_splits <= 1 {
+                    s.status_banner = if s.lang == .Ja {
+                        "最低 2 区間が必要です（外す前に別の文字間を区切ってください）"
+                    } else {
+                        "At least 2 segments are required (add another split before removing this one)."
+                    }
+                    s.status_is_error = false
+                    return
+                }
+                // Determine which segment index `seg_k` contains or precedes `boundary_idx`
+                let seg_k: u64 = 0
+                for bi in 0..boundary_idx {
+                    if is_split[bi] { seg_k += 1 }
+                }
+                let removing = is_split[boundary_idx]
+                is_split[boundary_idx] = !removing
+
+                let next_segs: Vec<str> = []
+                let buf_s = ""
+                for ci in 0..m {
+                    buf_s.push(clusters[ci])
+                    if ci + 1 < m && is_split[ci] {
+                        next_segs.push(buf_s.clone())
+                        buf_s = ""
+                    }
+                }
+                if !buf_s.is_empty() {
+                    next_segs.push(move buf_s)
+                }
+
+                let next_comp: bglyph.model.Composition = match comp {
+                    .Slices { weights, extra_json: cex, .. } => {
+                        let next_w: Option<Vec<bglyph.model.FiniteF64>> = if weights is .Some(ws) {
+                            let nw: Vec<bglyph.model.FiniteF64> = []
+                            for wi in 0..ws.len() {
+                                if removing && wi == seg_k && wi + 1 < ws.len() {
+                                    nw.push(round_em_6(ws[wi].val() + ws[wi + 1].val()))
+                                } else if removing && wi == seg_k + 1 {
+                                    // merged into seg_k
+                                } else if !removing && wi == seg_k {
+                                    let half = std.f64.max(1.0, std.f64.round(ws[wi].val() * 0.5))
+                                    nw.push(bglyph.model.FiniteF64.from_f64(half))
+                                    nw.push(bglyph.model.FiniteF64.from_f64(half))
+                                } else {
+                                    nw.push(ws[wi])
+                                }
+                            }
+                            if nw.len() == next_segs.len() { .Some(move nw) } else { .None }
+                        } else {
+                            .None
+                        }
+                        .Slices { segments: next_segs.clone(), weights: move next_w, extra_json: cex.clone() }
+                    },
+                    .Reveal { advance_adjust_em, .. } => {
+                        let nadj: Vec<bglyph.model.FiniteF64> = []
+                        for ai in 0..advance_adjust_em.len() {
+                            if removing && ai == seg_k && ai + 1 < advance_adjust_em.len() {
+                                let is_merged_last = ai + 2 == advance_adjust_em.len()
+                                nadj.push(if is_merged_last { zero_em() } else { round_em_6(advance_adjust_em[ai].val() + advance_adjust_em[ai + 1].val()) })
+                            } else if removing && ai == seg_k + 1 {
+                                // merged
+                            } else {
+                                if !removing && ai == seg_k { nadj.push(zero_em()) }
+                                nadj.push(advance_adjust_em[ai])
+                            }
+                        }
+                        while nadj.len() < next_segs.len() {
+                            nadj.push(zero_em())
+                        }
+                        if !nadj.is_empty() {
+                            nadj[nadj.len() - 1] = zero_em()
+                        }
+                        with_reveal(with_segments(comp, next_segs), .Some(nadj), .None, .None, .None)
+                    },
+                    .Overlay { .. } => comp.clone(),
+                }
+                push_undo_snapshot(mut s)
+                show_segments_in_preview(mut s, next_segs)
+                s.preview_isolated_idx = 0
+                apply_selected_composition(mut s, next_comp)
             }
         },
         .SuggestRuleSegments => {
-            if s.selected_rule_idx < s.project.rules.len() {
+            if selected_composition(s) is .Some(comp) {
                 let r = s.project.rules[s.selected_rule_idx].clone()
-                if r.output is .Image { composition: .Some(comp), .. } {
-                    let cand = bglyph.compiler.suggest_composition_segments(r.input, comp.mode_str())
-                    if cand.len() >= 2 {
-                        s.suggested_segments_preview = .Some((r.id, move cand))
-                    }
+                let cand = bglyph.compiler.suggest_composition_segments(r.input, comp.mode_str())
+                if cand.len() >= 2 {
+                    s.suggested_segments_preview = .Some((r.id, move cand))
                 }
             }
         },
@@ -6055,629 +6235,138 @@ pub fn gui_update(
             s.suggested_segments_preview = .None
         },
         .ApplySuggestedRuleSegments => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                let rid = s.project.rules[ix].id.clone()
-                let cand_opt: Option<Vec<str>> = if s.suggested_segments_preview is .Some(pair) {
-                    if pair.0 == rid { .Some(pair.1.clone()) } else { .None }
-                } else {
-                    .None
+            let pending = s.suggested_segments_preview.clone()
+            s.suggested_segments_preview = .None
+            if selected_composition(s) is .Some(comp) && pending is .Some(pair) {
+                if pair.0 != s.project.rules[s.selected_rule_idx].id || pair.1.len() < 2 { return }
+                push_undo_snapshot(mut s)
+                show_segments_in_preview(mut s, pair.1)
+                s.preview_isolated_idx = 0
+                let even: bglyph.model.Composition = match comp {
+                    .Slices { extra_json, .. } => .Slices { segments: pair.1.clone(), weights: .None, extra_json: extra_json.clone() },
+                    .Overlay { .. } => with_segments(comp, pair.1),
+                    .Reveal { .. } => with_reveal(with_segments(comp, pair.1), .Some(Vec.filled(pair.1.len(), zero_em())), .None, .None, .None),
                 }
-                s.suggested_segments_preview = .None
-                if cand_opt is .Some(cand) {
-                    if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(comp), extra_json } {
-                        let next_comp: bglyph.model.ImageComposition = match comp {
-                            .Slices { extra_json: cex, .. } => .Slices { segments: cand.clone(), weights: .None, extra_json: cex.clone() },
-                            .Overlay { seed, polarity, width_em, extra_json: cex, .. } => {
-                                if cand.len() >= 2 {
-                                    let ov_segs: Vec<str> = [cand[0].clone(), cand[1].clone()]
-                                    .Overlay { segments: move ov_segs, seed, polarity, width_em, extra_json: cex.clone() }
-                                } else {
-                                    comp.clone()
-                                }
-                            },
-                            .Reveal { center_em, width_em, ink_color, extra_json: cex, .. } => {
-                                let nadj = Vec.filled(cand.len(), zero_em())
-                                .Reveal {
-                                    segments: cand.clone(),
-                                    advance_adjust_em: move nadj,
-                                    center_em,
-                                    width_em,
-                                    ink_color: ink_color.clone(),
-                                    extra_json: cex.clone(),
-                                }
-                            },
-                        }
-                        let p = path.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(move next_comp),
-                            extra_json: ex,
-                        }
-                        s.preview_custom_segments = cand.clone()
-                        s.preview_custom_segments_input = std.text.join(cand, "｜")
-                        s.preview_isolated_idx = 0
-                        record_rule_output_draft(mut s.rule_output_drafts, rid, s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
-                }
+                apply_selected_composition(mut s, even)
             }
         },
         .SetRuleSliceWeightText { seg_idx, text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if parse_gui_finite_f64(text) is .Some(num) {
-                    if num > 0.0 && num <= 100000.0 {
-                        let ix = s.selected_rule_idx
-                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Slices { segments, weights, extra_json: cex }), extra_json } {
-                            if seg_idx < segments.len() {
-                                let ws: Vec<bglyph.model.FiniteF64> = if weights is .Some(cur_w) {
-                                    cur_w.clone()
-                                } else {
-                                    Vec.filled(segments.len(), bglyph.model.FiniteF64.from_f64(33.0))
-                                }
-                                let next_v = round_em_6(num)
-                                if seg_idx < ws.len() && ws[seg_idx] != next_v {
-                                    ws[seg_idx] = next_v
-                                    let p = path.clone()
-                                    let segs = segments.clone()
-                                    let cex_c = cex.clone()
-                                    let ex = extra_json.clone()
-                                    push_undo_snapshot_grouped(mut s, "weight:${s.selected_rule_idx}:$seg_idx")
-                                    s.project.rules[ix].output = .Image {
-                                        path: p,
-                                        threshold,
-                                        composition: .Some(.Slices { segments: segs, weights: .Some(move ws), extra_json: move cex_c }),
-                                        extra_json: ex,
-                                    }
-                                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                    mark_project_edited_fast(mut s, false)
-                                }
-                            }
-                        }
-                    }
-                }
+            if parse_gui_finite_f64(text) is .Some(num) {
+                if num > 0.0 && num <= 100000.0 { set_slice_weight(mut s, seg_idx, 33.0, .Some(num), 0.0) }
             }
         },
         .AdjustRuleSliceWeight { seg_idx, delta } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Slices { segments, weights, extra_json: cex }), extra_json } {
-                    if seg_idx < segments.len() {
-                        let ws: Vec<bglyph.model.FiniteF64> = if weights is .Some(cur_w) {
-                            cur_w.clone()
-                        } else {
-                            Vec.filled(segments.len(), bglyph.model.FiniteF64.from_f64(30.0))
-                        }
-                        if seg_idx < ws.len() {
-                            let next_num = std.f64.clamp(ws[seg_idx].val() + delta, 1.0, 10000.0)
-                            ws[seg_idx] = round_em_6(next_num)
-                            let p = path.clone()
-                            let segs = segments.clone()
-                            let cex_c = cex.clone()
-                            let ex = extra_json.clone()
-                            push_undo_snapshot_grouped(mut s, "weight:${s.selected_rule_idx}:$seg_idx")
-                            s.project.rules[ix].output = .Image {
-                                path: p,
-                                threshold,
-                                composition: .Some(.Slices { segments: segs, weights: .Some(move ws), extra_json: move cex_c }),
-                                extra_json: ex,
-                            }
-                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                            mark_project_edited_fast(mut s, false)
-                        }
-                    }
-                }
-            }
+            set_slice_weight(mut s, seg_idx, 30.0, .None, delta)
         },
         .ResetRuleSliceEqualWeights => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Slices { segments, weights, extra_json: cex }), extra_json } {
-                    if weights.is_some() {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Slices { segments: segs, weights: .None, extra_json: move cex_c }),
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
-                }
+            if selected_composition(s) is .Some(.Slices { segments, weights: .Some(_), extra_json }) {
+                push_undo_snapshot(mut s)
+                apply_selected_composition(mut s, .Slices { segments, weights: .None, extra_json })
             }
         },
         .SetRuleOverlaySeedText { text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if (try std.num.parse_u64(text.trim())).ok() is .Some(parsed) {
-                    if parsed <= 4294967295u64 {
-                        let next_seed = parsed.to_u32()
-                        let ix = s.selected_rule_idx
-                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
-                            if seed != next_seed {
-                                let p = path.clone()
-                                let segs = segments.clone()
-                                let cex_c = cex.clone()
-                                let ex = extra_json.clone()
-                                push_undo_snapshot_grouped(mut s, "seed:${s.selected_rule_idx}")
-                                s.project.rules[ix].output = .Image {
-                                    path: p,
-                                    threshold,
-                                    composition: .Some(.Overlay { segments: segs, seed: next_seed, polarity, width_em, extra_json: move cex_c }),
-                                    extra_json: ex,
-                                }
-                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                mark_project_edited_fast(mut s, false)
-                            }
-                        }
+            if (try std.num.parse_u64(text.trim())).ok() is .Some(parsed) {
+                if parsed <= 4294967295u64 && selected_composition(s) is .Some(comp) && comp is .Overlay { seed, .. } {
+                    if seed != parsed.to_u32() {
+                        push_undo_snapshot_grouped(mut s, "seed:${s.selected_rule_idx}")
+                        apply_selected_composition(mut s, with_overlay(comp, .Some(parsed.to_u32()), .None, .None))
                     }
                 }
             }
         },
         .StepRuleOverlaySeed => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
-                    let next_seed = ((seed.to_u64() * 1664525u64 + 1013904223u64) & 0xFFFF_FFFFu64).to_u32()
-                    let p = path.clone()
-                    let segs = segments.clone()
-                    let cex_c = cex.clone()
-                    let ex = extra_json.clone()
-                    push_undo_snapshot(mut s)
-                    s.project.rules[ix].output = .Image {
-                        path: p,
-                        threshold,
-                        composition: .Some(.Overlay { segments: segs, seed: next_seed, polarity, width_em, extra_json: move cex_c }),
-                        extra_json: ex,
-                    }
-                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                    mark_project_edited_fast(mut s, false)
-                }
+            if selected_composition(s) is .Some(comp) && comp is .Overlay { seed, .. } {
+                push_undo_snapshot(mut s)
+                apply_selected_composition(mut s, with_overlay(comp, .Some(bglyph.contour.next_overlay_seed(seed)), .None, .None))
             }
         },
         .SetRuleOverlayPolarity { pol_idx } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                let next_pol: bglyph.model.OverlayPolarity = if pol_idx == 0 { .LightOnDark } else { .DarkOnLight }
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
-                    if polarity != next_pol {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Overlay { segments: segs, seed, polarity: next_pol, width_em, extra_json: move cex_c }),
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
+            let next_pol: bglyph.model.OverlayPolarity = if pol_idx == 0 { .LightOnDark } else { .DarkOnLight }
+            if selected_composition(s) is .Some(comp) && comp is .Overlay { polarity, .. } {
+                if polarity.is_some() && polarity != .Some(next_pol) {
+                    push_undo_snapshot(mut s)
+                    apply_selected_composition(mut s, with_overlay(comp, .None, .Some(next_pol), .None))
                 }
             }
         },
         .SetRuleOverlayWidthSlider { val } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                let next_w = round_em_6(std.f64.clamp(val.to_f64(), 0.25, 8.0))
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
-                    if width_em != .Some(next_w) {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot_grouped(mut s, "ov_width:${s.selected_rule_idx}")
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Overlay { segments: segs, seed, polarity, width_em: .Some(next_w), extra_json: move cex_c }),
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
-                }
-            }
+            set_overlay_width(mut s, round_em_6(std.f64.clamp(val.to_f64(), 0.25, 8.0)))
         },
         .SetRuleOverlayWidthText { text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if parse_gui_finite_f64(text) is .Some(num) {
-                    if num >= 0.1 && num <= 16.0 {
-                        let ix = s.selected_rule_idx
-                        let next_w = bglyph.model.FiniteF64.from_f64(num)
-                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
-                            if width_em != .Some(next_w) {
-                                let p = path.clone()
-                                let segs = segments.clone()
-                                let cex_c = cex.clone()
-                                let ex = extra_json.clone()
-                                push_undo_snapshot_grouped(mut s, "ov_width:${s.selected_rule_idx}")
-                                s.project.rules[ix].output = .Image {
-                                    path: p,
-                                    threshold,
-                                    composition: .Some(.Overlay { segments: segs, seed, polarity, width_em: .Some(next_w), extra_json: move cex_c }),
-                                    extra_json: ex,
-                                }
-                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                mark_project_edited_fast(mut s, false)
-                            }
-                        }
-                    }
-                }
+            if parse_gui_finite_f64(text) is .Some(num) {
+                if num >= 0.1 && num <= 16.0 { set_overlay_width(mut s, bglyph.model.FiniteF64.from_f64(num)) }
             }
         },
         .AutoPlaceRevealOnStroke => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                let cur_out = s.project.rules[ix].output.clone()
-                if cur_out is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, width_em: old_w, ink_color, extra_json: cex }), extra_json } {
-                    if call_auto_reveal_stroke_placement(s, segments, advance_adjust_em) is .Some(res) {
-                        let ncx = round_em_6(res.0[0])
-                        let ncy = round_em_6(res.0[1])
-                        let nw = if res.1 > 0.005 { round_em_6(res.1) } else { old_w }
-                        push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image {
-                            path,
-                            threshold,
-                            composition: .Some(.Reveal {
-                                segments,
-                                advance_adjust_em,
-                                center_em: [ncx, ncy],
-                                width_em: nw,
-                                ink_color,
-                                extra_json: cex,
-                            }),
-                            extra_json,
-                        }
-                        s.preview_zoom_enabled = true
-                        s.preview_zoom_cx_em = ncx.val()
-                        s.preview_zoom_cy_em = ncy.val()
-                        s.preview_zoom_width_em = std.f64.clamp(nw.val() * 2.5, 0.05, 1.8)
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
+            if selected_composition(s) is .Some(comp) && comp is .Reveal { segments, advance_adjust_em, width_em, .. } {
+                if call_auto_reveal_stroke_placement(s, segments, advance_adjust_em) is .Some(res) {
+                    let center = [round_em_6(res.0[0]), round_em_6(res.0[1])]
+                    let nw = if res.1 > 0.005 { round_em_6(res.1) } else { width_em }
+                    push_undo_snapshot(mut s)
+                    s.preview_zoom_enabled = true
+                    s.preview_zoom_cx_em = center[0].val()
+                    s.preview_zoom_cy_em = center[1].val()
+                    s.preview_zoom_width_em = std.f64.clamp(nw.val() * 2.5, 0.05, 1.8)
+                    apply_selected_composition(mut s, with_reveal(comp, .None, .Some(center), .Some(nw), .None))
                 }
             }
         },
         .SetRuleRevealCenterSlider { axis, val } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                    let nv = round_em_6(val.to_f64())
-                    let next_c: [bglyph.model.FiniteF64; 2] = if axis == 0 {
-                        [nv, center_em[1]]
-                    } else {
-                        [center_em[0], nv]
-                    }
-                    if next_c != center_em {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let adj = advance_adjust_em.clone()
-                        let ic = ink_color.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot_grouped(mut s, "center:${s.selected_rule_idx}:$axis")
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Reveal {
-                                segments: segs,
-                                advance_adjust_em: adj,
-                                center_em: next_c,
-                                width_em,
-                                ink_color: ic,
-                                extra_json: move cex_c,
-                            }),
-                            extra_json: ex,
-                        }
-                        s.preview_zoom_cx_em = next_c[0].val()
-                        s.preview_zoom_cy_em = next_c[1].val()
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
-                }
-            }
+            set_reveal_center(mut s, axis, round_em_6(val.to_f64()))
         },
         .SetRuleRevealCenterText { axis, text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if parse_gui_finite_f64(text) is .Some(num) {
-                    if num >= -32.0 && num <= 32.0 {
-                        let ix = s.selected_rule_idx
-                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                            let nv = bglyph.model.FiniteF64.from_f64(num)
-                            let next_c: [bglyph.model.FiniteF64; 2] = if axis == 0 {
-                                [nv, center_em[1]]
-                            } else {
-                                [center_em[0], nv]
-                            }
-                            if next_c != center_em {
-                                let p = path.clone()
-                                let segs = segments.clone()
-                                let adj = advance_adjust_em.clone()
-                                let ic = ink_color.clone()
-                                let cex_c = cex.clone()
-                                let ex = extra_json.clone()
-                                push_undo_snapshot_grouped(mut s, "center:${s.selected_rule_idx}:$axis")
-                                s.project.rules[ix].output = .Image {
-                                    path: p,
-                                    threshold,
-                                    composition: .Some(.Reveal {
-                                        segments: segs,
-                                        advance_adjust_em: adj,
-                                        center_em: next_c,
-                                        width_em,
-                                        ink_color: ic,
-                                        extra_json: move cex_c,
-                                    }),
-                                    extra_json: ex,
-                                }
-                                s.preview_zoom_cx_em = next_c[0].val()
-                                s.preview_zoom_cy_em = next_c[1].val()
-                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                mark_project_edited_fast(mut s, false)
-                            }
-                        }
-                    }
-                }
+            if parse_gui_finite_f64(text) is .Some(num) {
+                if num >= -32.0 && num <= 32.0 { set_reveal_center(mut s, axis, bglyph.model.FiniteF64.from_f64(num)) }
             }
         },
         .DragRevealZoomLoupe { is_start, ratio_x, ratio_y } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                    let u = std.num.clamp<f32>(ratio_x, 0.0, 1.0).to_f64()
-                    let vr = std.num.clamp<f32>(ratio_y, 0.0, 1.0).to_f64()
-                    let zw = std.f64.clamp(s.preview_zoom_width_em, 0.02, 4.0)
-                    let ncx = round_em_6(std.f64.clamp(s.preview_zoom_cx_em + (u - 0.5) * zw, -32.0, 32.0))
-                    let ncy = round_em_6(std.f64.clamp(s.preview_zoom_cy_em + (0.5 - vr) * zw, -4.0, 4.0))
-                    let next_c = [ncx, ncy]
-                    if next_c != center_em {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let adj = advance_adjust_em.clone()
-                        let ic = ink_color.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        if is_start {
-                            push_undo_snapshot(mut s)
-                        }
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Reveal {
-                                segments: segs,
-                                advance_adjust_em: adj,
-                                center_em: next_c,
-                                width_em,
-                                ink_color: ic,
-                                extra_json: move cex_c,
-                            }),
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
+            if selected_composition(s) is .Some(comp) && comp is .Reveal { center_em, .. } {
+                let u = std.num.clamp<f32>(ratio_x, 0.0, 1.0).to_f64()
+                let vr = std.num.clamp<f32>(ratio_y, 0.0, 1.0).to_f64()
+                let zw = std.f64.clamp(s.preview_zoom_width_em, 0.02, 4.0)
+                let ncx = round_em_6(std.f64.clamp(s.preview_zoom_cx_em + (u - 0.5) * zw, -32.0, 32.0))
+                let ncy = round_em_6(std.f64.clamp(s.preview_zoom_cy_em + (0.5 - vr) * zw, -4.0, 4.0))
+                if [ncx, ncy] != center_em {
+                    if is_start { push_undo_snapshot(mut s) }
+                    apply_selected_composition(mut s, with_reveal(comp, .None, .Some([ncx, ncy]), .None, .None))
                 }
             }
         },
         .SetRuleRevealWidthSlider { val } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                let nw = round_em_6(std.f64.clamp(val.to_f64(), 0.005, 8.0))
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                    if nw != width_em {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let adj = advance_adjust_em.clone()
-                        let ic = ink_color.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot_grouped(mut s, "rv_width:${s.selected_rule_idx}")
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Reveal {
-                                segments: segs,
-                                advance_adjust_em: adj,
-                                center_em,
-                                width_em: nw,
-                                ink_color: ic,
-                                extra_json: move cex_c,
-                            }),
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
-                }
-            }
+            set_reveal_width(mut s, round_em_6(std.f64.clamp(val.to_f64(), 0.005, 8.0)))
         },
         .SetRuleRevealWidthText { text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if parse_gui_finite_f64(text) is .Some(num) {
-                    if num >= 0.005 && num <= 16.0 {
-                        let ix = s.selected_rule_idx
-                        let nw = bglyph.model.FiniteF64.from_f64(num)
-                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                            if nw != width_em {
-                                let p = path.clone()
-                                let segs = segments.clone()
-                                let adj = advance_adjust_em.clone()
-                                let ic = ink_color.clone()
-                                let cex_c = cex.clone()
-                                let ex = extra_json.clone()
-                                push_undo_snapshot_grouped(mut s, "rv_width:${s.selected_rule_idx}")
-                                s.project.rules[ix].output = .Image {
-                                    path: p,
-                                    threshold,
-                                    composition: .Some(.Reveal {
-                                        segments: segs,
-                                        advance_adjust_em: adj,
-                                        center_em,
-                                        width_em: nw,
-                                        ink_color: ic,
-                                        extra_json: move cex_c,
-                                    }),
-                                    extra_json: ex,
-                                }
-                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                mark_project_edited_fast(mut s, false)
-                            }
-                        }
-                    }
-                }
+            if parse_gui_finite_f64(text) is .Some(num) {
+                if num >= 0.005 && num <= 16.0 { set_reveal_width(mut s, bglyph.model.FiniteF64.from_f64(num)) }
             }
         },
         .SetRuleRevealInkColor { text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if bglyph.model.parse_opaque_hex_rgb(text.trim()) is .Some(pair) {
-                    let norm_hex = pair.0
-                    let ix = s.selected_rule_idx
-                    if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                        if ink_color != norm_hex {
-                            let p = path.clone()
-                            let segs = segments.clone()
-                            let adj = advance_adjust_em.clone()
-                            let cex_c = cex.clone()
-                            let ex = extra_json.clone()
-                            push_undo_snapshot_grouped(mut s, "ink:${s.selected_rule_idx}")
-                            s.project.rules[ix].output = .Image {
-                                path: p,
-                                threshold,
-                                composition: .Some(.Reveal {
-                                    segments: segs,
-                                    advance_adjust_em: adj,
-                                    center_em,
-                                    width_em,
-                                    ink_color: norm_hex,
-                                    extra_json: move cex_c,
-                                }),
-                                extra_json: ex,
-                            }
-                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                            mark_project_edited_fast(mut s, false)
-                        }
+            if bglyph.model.parse_opaque_hex_rgb(text.trim()) is .Some(pair) {
+                if selected_composition(s) is .Some(comp) && comp is .Reveal { ink_color, .. } {
+                    if ink_color != pair.0 {
+                        push_undo_snapshot_grouped(mut s, "ink:${s.selected_rule_idx}")
+                        apply_selected_composition(mut s, with_reveal(comp, .None, .None, .None, .Some(pair.0)))
                     }
                 }
             }
         },
         .SetRuleRevealAdvanceSlider { seg_idx, val } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                    if seg_idx + 1 < segments.len() && seg_idx < advance_adjust_em.len() {
-                        let nv = round_em_6(std.f64.clamp(val.to_f64(), -1.5, 1.5))
-                        if advance_adjust_em[seg_idx] != nv {
-                            let p = path.clone()
-                            let segs = segments.clone()
-                            let adj = advance_adjust_em.clone()
-                            adj[seg_idx] = nv
-                            adj[segs.len() - 1] = zero_em()
-                            let ic = ink_color.clone()
-                            let cex_c = cex.clone()
-                            let ex = extra_json.clone()
-                            push_undo_snapshot_grouped(mut s, "advance:${s.selected_rule_idx}:$seg_idx")
-                            s.project.rules[ix].output = .Image {
-                                path: p,
-                                threshold,
-                                composition: .Some(.Reveal {
-                                    segments: segs,
-                                    advance_adjust_em: move adj,
-                                    center_em,
-                                    width_em,
-                                    ink_color: ic,
-                                    extra_json: move cex_c,
-                                }),
-                                extra_json: ex,
-                            }
-                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                            mark_project_edited_fast(mut s, false)
-                        }
-                    }
-                }
-            }
+            set_reveal_advance(mut s, seg_idx, round_em_6(std.f64.clamp(val.to_f64(), -1.5, 1.5)))
         },
         .SetRuleRevealAdvanceText { seg_idx, text } => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                if parse_gui_finite_f64(text) is .Some(num) {
-                    if num >= -4.0 && num <= 4.0 {
-                        let ix = s.selected_rule_idx
-                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                            if seg_idx + 1 < segments.len() && seg_idx < advance_adjust_em.len() {
-                                let nv = bglyph.model.FiniteF64.from_f64(num)
-                                if advance_adjust_em[seg_idx] != nv {
-                                    let p = path.clone()
-                                    let segs = segments.clone()
-                                    let adj = advance_adjust_em.clone()
-                                    adj[seg_idx] = nv
-                                    adj[segs.len() - 1] = zero_em()
-                                    let ic = ink_color.clone()
-                                    let cex_c = cex.clone()
-                                    let ex = extra_json.clone()
-                                    push_undo_snapshot_grouped(mut s, "advance:${s.selected_rule_idx}:$seg_idx")
-                                    s.project.rules[ix].output = .Image {
-                                        path: p,
-                                        threshold,
-                                        composition: .Some(.Reveal {
-                                            segments: segs,
-                                            advance_adjust_em: move adj,
-                                            center_em,
-                                            width_em,
-                                            ink_color: ic,
-                                            extra_json: move cex_c,
-                                        }),
-                                        extra_json: ex,
-                                    }
-                                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                                    mark_project_edited_fast(mut s, false)
-                                }
-                            }
-                        }
-                    }
-                }
+            if parse_gui_finite_f64(text) is .Some(num) {
+                if num >= -4.0 && num <= 4.0 { set_reveal_advance(mut s, seg_idx, bglyph.model.FiniteF64.from_f64(num)) }
             }
         },
         .ZeroRuleRevealAdvanceAdjust => {
-            if s.selected_rule_idx < s.project.rules.len() {
-                let ix = s.selected_rule_idx
-                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
-                    let any_nz = false
-                    for a in advance_adjust_em {
-                        if std.f64.abs(a.val()) > 0.0 { any_nz = true }
-                    }
-                    if any_nz {
-                        let p = path.clone()
-                        let segs = segments.clone()
-                        let zero_adj = Vec.filled(segs.len(), zero_em())
-                        let ic = ink_color.clone()
-                        let cex_c = cex.clone()
-                        let ex = extra_json.clone()
-                        push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image {
-                            path: p,
-                            threshold,
-                            composition: .Some(.Reveal {
-                                segments: segs,
-                                advance_adjust_em: move zero_adj,
-                                center_em,
-                                width_em,
-                                ink_color: ic,
-                                extra_json: move cex_c,
-                            }),
-                            extra_json: ex,
-                        }
-                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                        mark_project_edited_fast(mut s, false)
-                    }
+            if selected_composition(s) is .Some(comp) && comp is .Reveal { segments, advance_adjust_em, .. } {
+                let any_nz = false
+                for a in advance_adjust_em {
+                    if std.f64.abs(a.val()) > 0.0 { any_nz = true }
+                }
+                if any_nz {
+                    push_undo_snapshot(mut s)
+                    apply_selected_composition(mut s, with_reveal(comp, .Some(Vec.filled(segments.len(), zero_em())), .None, .None, .None))
                 }
             }
         },
@@ -6805,7 +6494,7 @@ pub fn gui_update(
         .CenterPreviewZoomOnRule => {
             s.preview_zoom_enabled = true
             if s.selected_rule_idx < s.project.rules.len() {
-                if s.project.rules[s.selected_rule_idx].output is .Image { composition: .Some(.Reveal { center_em, width_em, .. }), .. } {
+                if s.project.rules[s.selected_rule_idx].output.composition_view() is .Some(.Reveal { center_em, width_em, .. }) {
                     s.preview_zoom_cx_em = center_em[0].val()
                     s.preview_zoom_cy_em = center_em[1].val()
                     s.preview_zoom_width_em = std.f64.clamp(width_em.val() * 2.5, 0.05, 1.8)
@@ -8909,6 +8598,21 @@ priv fn friendly_diag_title(code: str, lang: bglyph.i18n.Lang) -> str {
     if code == "IMAGE_ASSET_NOT_FOUND" {
         return if lang == .Ja { "画像がありません" } else { "Image not found" }
     }
+    if code == "OVERLAY_TEXT_TOO_FINE" {
+        return if lang == .Ja { "重ねる絵が細かすぎます" } else { "Too fine for an overlay" }
+    }
+    if code == "REVEAL_NOT_COVERED" || code == "REVEAL_QR_NOT_COVERED" {
+        return if lang == .Ja { "隠す場所からはみ出しています" } else { "It does not fit inside the character" }
+    }
+    if code == "REVEAL_QR_LOW_CONTRAST" {
+        return if lang == .Ja { "色の差が足りません" } else { "The colours are too close" }
+    }
+    if code == "INVALID_COMPOSITION_SEGMENTS" {
+        return if lang == .Ja { "区切り方を直してください" } else { "Change where the word is split" }
+    }
+    if code == "DRAWING_TOO_COMPLEX" || code == "DRAWING_TOO_LARGE" || code == "DRAWING_FAILED" || code == "DRAWING_BLANK" || code == "DRAWING_NEEDS_SHAPING" {
+        return if lang == .Ja { "この内容は描けません" } else { "This cannot be drawn" }
+    }
     if code == "INCOMPATIBLE_BASE_COLOR_TABLE" {
         return if lang == .Ja { "この元フォントでは使えない表示方法です" } else { "Not supported by this base font" }
     }
@@ -10216,12 +9920,8 @@ priv fn build_near_miss_presets_for_rule(
     lang: bglyph.i18n.Lang,
 ) -> Vec<(str, Vec<str>)> {
     let presets: Vec<(str, Vec<str>)> = []
-    if r.output is .Image { composition: .Some(comp), .. } {
-        let segs: Vec<str> = match comp {
-            .Slices { segments, .. } => segments.clone(),
-            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-            .Reveal { segments, .. } => segments.clone(),
-        }
+    if r.output.composition_view() is .Some(comp) {
+        let segs: Vec<str> = comp.segments_view().to_owned()
         presets.push((
             if lang == .Ja { "完成: ${std.text.join(segs.clone(), "｜")}" } else { "Full: ${std.text.join(segs.clone(), "|")}" },
             segs.clone(),
@@ -10359,12 +10059,75 @@ priv fn draw_image_steps(
     }
 }
 
-/// Basic image settings: how the picture appears, where the word is split, and its placement.
-/// Rarely needed numbers live in `draw_rule_advanced_settings`.
-priv fn draw_image_composition_editor(
+/// How wide an overlay without a width of its own is drawn, in em: as wide as the text it shows.
+priv fn shown_overlay_width_em(s: view GuiState, r: view bglyph.model.Rule) -> f64 {
+    let value = match r.output {
+        .Text { value, .. } => value.clone(),
+        .Url { value, .. } => value.clone(),
+        .Image { .. } => return 1.875,
+        .Qr { .. } => return 1.0,
+    }
+    let .Some(lb) = s.light_base else { return 1.0 }
+    let units: u64 = 0
+    for ch in value.chars() {
+        let u: u32 = ch
+        if (try lb.cmap.get(u)).ok() is .Some(gid) {
+            if gid.to_u64() < lb.h_advances.len() { units += lb.h_advances[gid.to_u64()].to_u64() }
+        }
+    }
+    if units == 0 || lb.upem == 0 { 1.0 } else { units.to_f64() / lb.upem.to_f64() }
+}
+
+/// How the output appears, whatever it is: the drawing mode, where the word is split, and the
+/// placement. Rarely needed numbers live in `draw_rule_advanced_settings`.
+/// Says from which size the QR code of a rule can be read, and what to change when it cannot.
+priv fn draw_qr_reading(s: view GuiState, r: view bglyph.model.Rule, mut v: ui.View<Msg>, th: GuiBrandTheme) {
+    let ja = s.lang == .Ja
+    let line_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(th.muted) })
+    if !s.compile_error_msg.is_empty() { return }
+    if !qr_report_is_current(s, r) {
+        v.text("qr_read_wait", bglyph.i18n.tr(s.lang, "gui.qr.checking"), line_st)
+        return
+    }
+    let .Some(rep) = s.qr_report else { return }
+    let advice = bglyph.i18n.tr(s.lang, match drawing_mode_index(r.output) {
+        2 => "gui.qr.advice_overlay",
+        3 => "gui.qr.advice_reveal",
+        _ => "gui.qr.advice_plain",
+    })
+    let composed = r.output.composition_view().is_some()
+    let .Some(px) = rep.joined_min_px else {
+        let title = bglyph.i18n.tr(s.lang, if rep.reads_other_data { "gui.qr.other_data" } else { "gui.qr.unreadable" })
+        kit_callout(mut v, "qr_read_none", .Danger, title, advice, th)
+        return
+    }
+    if px >= 1024 {
+        kit_callout(mut v, "qr_read_large", .Warn, bglyph.i18n.tr(s.lang, "gui.qr.enlarged_only"), advice, th)
+    } else {
+        let ok_st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_BOLD),
+            color: .Some(if th.light { ui.Color.from_rgb(0x166534, 1.0) } else { ui.Color.from_rgb(0x86EFAC, 1.0) }),
+        })
+        let module = if rep.module_em is .Some(em) {
+            let tenths = std.f64.round(em * px.to_f64() * 10.0).to_i64()
+            if ja { "（1マス ${tenths / 10}.${tenths % 10}px）" } else { " (one module is ${tenths / 10}.${tenths % 10} px)" }
+        } else {
+            ""
+        }
+        v.text("qr_read_ok", if ja { "✓ 文字の大きさ ${px}px から読めました$module" } else { "✓ Readable from a font size of $px px$module" }, ok_st)
+        v.text("qr_read_hint", bglyph.i18n.tr(s.lang, "gui.qr.phone_hint"), line_st)
+    }
+    if composed && rep.split_min_px.is_none() {
+        kit_callout(mut v, "qr_read_split", .Warn, bglyph.i18n.tr(s.lang, "gui.qr.split_unreadable"), advice, th)
+    }
+    if rep.half_reads_alone {
+        kit_callout(mut v, "qr_read_half", .Warn, bglyph.i18n.tr(s.lang, "gui.qr.half_reads"), bglyph.i18n.tr(s.lang, "gui.qr.half_reads_fix"), th)
+    }
+}
+
+priv fn draw_composition_editor(
     s: view GuiState,
     r: view bglyph.model.Rule,
-    comp_opt: view Option<bglyph.model.ImageComposition>,
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
     muted_st: ui.StyleId,
@@ -10405,17 +10168,14 @@ priv fn draw_image_composition_editor(
         pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 10.0, specified: true },
     })
 
-    let mode_idx: u64 = match comp_opt {
-        .None => 0,
-        .Some(.Slices { .. }) => 1,
-        .Some(.Overlay { .. }) => 2,
-        .Some(.Reveal { .. }) => 3,
-    }
+    let mode_idx = drawing_mode_index(r.output)
+    let is_qr = r.output.kind_str() == "qr"
+    let shares_cells = r.output.overlay_algorithm() == .Some(bglyph.model.OverlayAlgorithm.Partition)
 
     v.text("comp_mode_lbl", bglyph.i18n.tr(lang, "gui.comp.mode_label"), sec_bold_st)
     instant_segments_keyed(
         mut v,
-        "img_comp_mode_seg",
+        "drawing_mode_seg",
         ["std", "slices", "overlay", "reveal"],
         [
             bglyph.i18n.tr(lang, "gui.comp.mode_standard"),
@@ -10426,25 +10186,22 @@ priv fn draw_image_composition_editor(
         mode_idx,
         std.num.min<f32>(inner_w, 460.0),
         th,
-        { m => .SetRuleImageCompositionMode { mode_idx: m } },
+        { m => .SetRuleDrawingMode { mode_idx: m } },
     )
     let mode_desc = match mode_idx {
         0 => "gui.comp.desc_standard",
         1 => "gui.comp.desc_slices",
-        2 => "gui.comp.desc_overlay",
-        _ => "gui.comp.desc_reveal",
+        2 => if is_qr { "gui.comp.desc_overlay_qr" } else if shares_cells { "gui.comp.desc_overlay_pieces" } else { "gui.comp.desc_overlay" },
+        _ => if is_qr { "gui.comp.desc_reveal_qr" } else { "gui.comp.desc_reveal" },
     }
     v.text("comp_mode_desc", bglyph.i18n.tr(lang, mode_desc), muted_st)
+    if is_qr && r.enabled { draw_qr_reading(s, r, mut v, th) }
     if s.viewport_w < WIDE_LAYOUT_MIN_W {
         draw_image_steps(s, r, mut v, th, muted_st, sec_bold_st, inner_w)
     }
 
-    let .Some(comp) = comp_opt else { return }
-    let cur_segs: Vec<str> = match comp {
-        .Slices { segments, .. } => segments.clone(),
-        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-        .Reveal { segments, .. } => segments.clone(),
-    }
+    let .Some(comp) = r.output.composition_view() else { return }
+    let cur_segs: Vec<str> = comp.segments_view().to_owned()
 
     // Where the word is split
     v.row("comp_seg_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
@@ -10524,9 +10281,9 @@ priv fn draw_image_composition_editor(
                 let part = segments[si].clone()
                 v.col("sl_collat_box", ui.Box { gap: 8.0, style: note_st }) { mut v =>
                     let msg = if lang == .Ja {
-                        "「$part」は1文字だけなので、ふつうの文章に出てくる「$part」まで画像の一部に変わります。"
+                        "「$part」は1文字だけなので、ふつうの文章に出てくる「$part」まで変わってしまいます。"
                     } else {
-                        "'$part' is a single character, so every '$part' in ordinary text also turns into part of the image."
+                        "'$part' is a single character, so every '$part' in ordinary text changes too."
                     }
                     v.text("t", msg, muted_st)
                     outline_button(mut v, "sl_q_prose", if lang == .Ja { "「私${part}名前」で確かめる" } else { "Try '私${part}名前'" }, th, 28.0, 10.0, .ApplyPreviewComparisonPreset { run_mode: 3, segments: ["私", part, "名前"] })
@@ -10535,32 +10292,50 @@ priv fn draw_image_composition_editor(
             }
         },
         .Overlay { polarity, width_em, .. } => {
-            let w_em = width_em ?? bglyph.model.FiniteF64.from_f64(1.875)
+            if !is_qr {
+                v.text("ov_alg_lbl", bglyph.i18n.tr(lang, "gui.comp.overlay_how"), sec_bold_st)
+                instant_segments(
+                    mut v,
+                    "ov_alg_seg",
+                    [
+                        bglyph.i18n.tr(lang, "gui.comp.overlay_dots"),
+                        bglyph.i18n.tr(lang, "gui.comp.overlay_pieces"),
+                    ],
+                    if shares_cells { 1 } else { 0 },
+                    std.num.min<f32>(inner_w, 300.0),
+                    th,
+                    { a => .SetRuleOverlayAlgorithm { alg_idx: a } },
+                )
+            }
+            let w_em = width_em ?? bglyph.model.FiniteF64.from_f64(shown_overlay_width_em(s, r))
+            let max_w = std.num.max<f32>(3.6, std.num.min<f32>(8.0, std.f64.ceil(w_em.val() * 1.5).to_f32()))
             slider_with_field(
                 mut v,
                 "ov_w_sl",
                 bglyph.i18n.tr(lang, "gui.comp.width_em"),
                 format_clean_em(w_em),
-                w_em.val().to_f32(),
-                ui.kit.SliderSpec { min: 0.4, max: 3.6, step: 0.025, width: std.num.min<f32>(inner_w - 118.0, 480.0) },
+                std.num.clamp<f32>(w_em.val().to_f32(), 0.4, max_w),
+                ui.kit.SliderSpec { min: 0.4, max: max_w, step: 0.025, width: std.num.min<f32>(inner_w - 118.0, 480.0) },
                 th,
                 { val => .SetRuleOverlayWidthSlider { val } },
                 { move txt => .SetRuleOverlayWidthText { text: move txt } },
             )
-            v.text("ov_pol_lbl", bglyph.i18n.tr(lang, "gui.comp.overlay_polarity"), sec_bold_st)
-            instant_segments(
-                mut v,
-                "ov_pol_seg",
-                [
-                    bglyph.i18n.tr(lang, "gui.comp.pol_light_on_dark"),
-                    bglyph.i18n.tr(lang, "gui.comp.pol_dark_on_light"),
-                ],
-                match polarity { .LightOnDark => 0, .DarkOnLight => 1 },
-                std.num.min<f32>(inner_w, 300.0),
-                th,
-                { p => .SetRuleOverlayPolarity { pol_idx: p } },
-            )
-            outline_button(mut v, "btn_ov_seed", bglyph.i18n.tr(lang, "gui.comp.overlay_next"), th, 30.0, 12.0, .StepRuleOverlaySeed)
+            if polarity is .Some(pol) && !shares_cells {
+                v.text("ov_pol_lbl", bglyph.i18n.tr(lang, "gui.comp.overlay_polarity"), sec_bold_st)
+                instant_segments(
+                    mut v,
+                    "ov_pol_seg",
+                    [
+                        bglyph.i18n.tr(lang, "gui.comp.pol_light_on_dark"),
+                        bglyph.i18n.tr(lang, "gui.comp.pol_dark_on_light"),
+                    ],
+                    match pol { .LightOnDark => 0, .DarkOnLight => 1 },
+                    std.num.min<f32>(inner_w, 300.0),
+                    th,
+                    { p => .SetRuleOverlayPolarity { pol_idx: p } },
+                )
+            }
+            outline_button(mut v, "btn_ov_seed", bglyph.i18n.tr(lang, if shares_cells { "gui.comp.overlay_next_split" } else { "gui.comp.overlay_next" }), th, 30.0, 12.0, .StepRuleOverlaySeed)
         },
         .Reveal { segments, center_em, width_em, ink_color, .. } => {
             v.row("rv_top_tools", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
@@ -10638,9 +10413,9 @@ priv fn draw_rule_advanced_settings(
     let num_base = themed_field_spec(mut v, th, 32.0, 12.5, 0u8, false, true)
     let num_spec = ui.FieldSpec { w: .Fixed { pt: 92.0 }, h: num_base.h, font: num_base.font, style: num_base.style }
 
-    if r.output is .Image { composition: .Some(comp), .. } {
+    if r.output.composition_view() is .Some(comp) {
         match comp {
-            .Slices { segments, weights } => {
+            .Slices { segments, weights, .. } => {
                 v.row("sl_w_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.text("sl_w_hd", bglyph.i18n.tr(lang, "gui.comp.weights_hd"), sec_bold_st)
                     if weights.is_some() {
@@ -10748,7 +10523,7 @@ priv fn draw_preview_body(
     let lang = s.lang
     let has_comp_rule = if r_opt is .Some(r) { bglyph.model.rule_output_has_composition(r.output) } else { false }
     let is_reveal_rule = if r_opt is .Some(r) {
-        r.output is .Image { composition: .Some(.Reveal { .. }), .. }
+        r.output.composition_view() is .Some(.Reveal { .. })
     } else {
         false
     }
@@ -10811,11 +10586,11 @@ priv fn draw_preview_body(
                 })
                 v.text("pv_stand_in", bglyph.i18n.tr(lang, "gui.image.sample_tag"), tag_st)
             }
-            // The magnifier below already shows a hidden picture enlarged
-            let shown_below = is_reveal_rule && s.preview_zoom_enabled
-            if s.viewport_w >= WIDE_LAYOUT_MIN_W && !shown_below {
-                draw_image_steps(s, r, mut v, th, muted_st, sec_st, inner_w)
-            }
+        }
+        // The magnifier below already shows a hidden drawing enlarged
+        let shown_below = is_reveal_rule && s.preview_zoom_enabled
+        if s.viewport_w >= WIDE_LAYOUT_MIN_W && !shown_below {
+            draw_image_steps(s, r, mut v, th, muted_st, sec_st, inner_w)
         }
     }
 
@@ -10898,7 +10673,7 @@ priv fn draw_preview_body(
     let chips: Vec<(Option<u32>, u32)> = [(.None, theme_bg)]
     let fixed: Vec<u32> = [0xFFFFFF, 0xFAF7F2, 0x888888, 0x181A1F]
     if r_opt is .Some(r) {
-        if r.output is .Image { composition: .Some(.Reveal { ink_color, .. }), .. } {
+        if r.output.composition_view() is .Some(.Reveal { ink_color, .. }) {
             if bglyph.model.parse_opaque_hex_rgb(ink_color) is .Some(mp) {
                 if !fixed.contains(mp.1) { fixed.push(mp.1) }
             }
@@ -11156,7 +10931,7 @@ priv fn draw_editor_column(
                 v.field("rule_url_f", "https://...", value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
                 v.text("rule_url_hint", bglyph.i18n.tr(lang, "gui.editor.url_hint"), muted_st)
             },
-            .Image { path, threshold, composition, .. } => {
+            .Image { path, threshold, .. } => {
                 v.row("img_pick_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     v.field("rule_img_f", bglyph.i18n.tr(lang, "gui.editor.img_path"), path, val_spec, { move txt => .SetRuleImagePath { text: move txt } })
                     outline_button(mut v, "btn_pick_img", bglyph.i18n.tr(lang, "gui.editor.pick_asset"), th, 40.0, 14.0, .PickRuleImageDialog)
@@ -11179,13 +10954,15 @@ priv fn draw_editor_column(
                     th,
                     { val => .SetRuleThreshold { val } },
                 )
-                kit_divider(mut v, "comp_div", th)
-                draw_image_composition_editor(s, r, composition, mut v, th, muted_st, inner_w)
             },
             .Qr { value, .. } => {
                 v.field("rule_qr_f", bglyph.i18n.tr(lang, "gui.editor.qr_val"), value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
             },
         }
+
+        // 3. How it appears
+        kit_divider(mut v, "comp_div", th)
+        draw_composition_editor(s, r, mut v, th, muted_st, inner_w)
 
         // First non-blocking hint for this word (environment limits are already explained above)
         for di in 0..s.diagnostics.len() {
@@ -12395,6 +12172,133 @@ priv fn draw_standalone_diagnostics(s: view GuiState, mut v: ui.View<Msg>, th: G
     }
 }
 
+/// The QR check the editor needs next, or `.None` while the preview is still being built, when the selected
+/// rule has no QR code, or when the answer for exactly this rule is already known.
+pub fn take_pending_qr_read_job(mut s: GuiState) -> Option<QrReadJob> {
+    if s.preview_computing || s.trial_proposal_active || s.top_view_mode != 0 || s.guided_step != 1 { return .None }
+    if s.cached_font_gen != s.rules_generation || s.enqueued_compile_epoch != s.project_epoch { return .None }
+    if s.cached_ttf_bytes.is_none() || !s.compile_error_msg.is_empty() { return .None }
+    let .Some(r) = s.project.rules.get_view(s.selected_rule_idx) else { return .None }
+    if !r.enabled || !(r.output is .Qr { .. }) { return .None }
+    let key = "${s.project_epoch}:${s.rules_generation}:${r.id}"
+    if key == s.requested_qr_key || qr_report_is_current(s, r) { return .None }
+    let report = QrReadReport {
+        project_epoch: s.project_epoch,
+        rules_generation: s.rules_generation,
+        base_font: s.project.font.base.clone(),
+        rule: r.to_owned(),
+        joined_min_px: .None,
+        split_min_px: .None,
+        reads_other_data: false,
+        half_reads_alone: false,
+        module_em: .None,
+        done: false,
+        outdated: false,
+    }
+    s.requested_qr_key = move key
+    .Some(QrReadJob { report: move report, next_step: 0 })
+}
+
+/// Whether `qr_report` is the finished answer for `r` as it is now. Edits of other rules do not matter.
+pub fn qr_report_is_current(s: view GuiState, r: view bglyph.model.Rule) -> bool {
+    if s.qr_report is .Some(rep) {
+        rep.done && rep.project_epoch == s.project_epoch && rep.base_font == s.project.font.base && rep.rule == r
+    } else {
+        false
+    }
+}
+
+/// Whether the editor shows a QR rule whose answer is still being worked out.
+pub fn qr_check_running(s: view GuiState) -> bool {
+    if s.top_view_mode != 0 || s.guided_step != 1 || !s.compile_error_msg.is_empty() { return false }
+    if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) {
+        r.enabled && r.output is .Qr { .. } && !qr_report_is_current(s, r)
+    } else {
+        false
+    }
+}
+
+/// Does one step of a QR check with the font of the last preview. Returns what is known now and, unless
+/// that settles it, the job for the next step.
+pub fn execute_qr_read_step(
+    mut ctx: PreviewWorkerCtx,
+    move job: QrReadJob,
+) -> (QrReadReport, Option<QrReadJob>) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let step = job.next_step
+    let rep = move job.report
+    if ctx.cached_epoch != rep.project_epoch || ctx.cached_rules_gen != rep.rules_generation || !ctx.cached_compile_ok {
+        rep.outdated = true
+        return (move rep, .None)
+    }
+    let .Some(ttf) = ctx.cached_ttf_bytes else {
+        rep.outdated = true
+        return (move rep, .None)
+    }
+    let .Qr { value, ecc, .. } = rep.rule.output else {
+        rep.outdated = true
+        return (move rep, .None)
+    }
+    let expected = value.clone()
+    let level = ecc
+    let segments: Vec<str> = if rep.rule.output.composition_view() is .Some(comp) { comp.segments_view().to_owned() } else { [] }
+    let seed: Option<u32> = if rep.rule.output.composition_view() is .Some(.Overlay { seed, .. }) {
+        if rep.rule.output.overlay_algorithm() == .Some(bglyph.model.OverlayAlgorithm.Partition) { .Some(seed) } else { .None }
+    } else {
+        .None
+    }
+
+    if step < QR_READ_STEPS.len() {
+        let px = QR_READ_STEPS[step]
+        let page = bglyph.verify_font.page_color_for(rep.rule.output)
+        if rep.joined_min_px.is_none() {
+            let got = bglyph.verify_font.read_qr_in_font(ctx.shaper_cfg, ttf, [rep.rule.input.clone()], px, page, expected)
+            if got == .Reads { rep.joined_min_px = .Some(px) }
+            if got == .OtherData { rep.reads_other_data = true }
+        }
+        if !segments.is_empty() && rep.split_min_px.is_none() {
+            let got = bglyph.verify_font.read_qr_in_font(ctx.shaper_cfg, ttf, segments, px, page, expected)
+            if got == .Reads { rep.split_min_px = .Some(px) }
+            if got == .OtherData { rep.reads_other_data = true }
+        }
+        if step == 0 {
+            for p in ctx.cached_rule_plans {
+                if p.rule_id == rep.rule.id && p.qr_module_units is .Some(u) {
+                    if bglyph.compiler.cached_units_per_em(ctx.compile_cache) is .Some(upem) {
+                        rep.module_em = .Some(u / upem.to_f64())
+                    }
+                }
+            }
+        }
+        let settled = rep.joined_min_px.is_some() && (segments.is_empty() || rep.split_min_px.is_some())
+        let next = if settled { QR_READ_STEPS.len() } else { step + 1 }
+        if next < QR_READ_STEPS.len() || seed.is_some() {
+            let known = rep.clone()
+            return (move known, .Some(QrReadJob { report: move rep, next_step: next }))
+        }
+    } else if seed is .Some(sd) {
+        if (try bglyph.qr.encode_qr(std.bytes.of_str(expected), level)).ok() is .Some(mat) {
+            rep.half_reads_alone = bglyph.verify_font.qr_layer_reads_alone(mat, sd, expected)
+        }
+    }
+    rep.done = true
+    (move rep, .None)
+}
+
+/// Takes over an answer from the worker unless the project has moved on. Returns whether the screen changes.
+pub fn apply_qr_read_report(mut s: GuiState, move rep: QrReadReport) -> bool {
+    if rep.outdated || rep.project_epoch != s.project_epoch || rep.rules_generation != s.rules_generation {
+        s.perf_stats.stale_results_dropped += 1
+        return false
+    }
+    let done = rep.done
+    s.qr_report = .Some(move rep)
+    done
+}
+
 /// Persistent background worker loop running off the UI thread (`PoolTasks`).
 /// Processes explicit `ExportJob`s, `StandaloneJob`s, `ProjectAttStatJob`s, coalesced single-slot `PreviewJob`s,
 /// and periodic `DiskCheckJob`s, waking the native window via `WindowHost.post_event` and signaling `done_sink`.
@@ -12417,6 +12321,7 @@ pub fn run_worker_loop(
         let next_att_stat: Option<ProjectAttStatJob> = .None
         let next_preview: Option<PreviewJob> = .None
         let next_disk: Option<DiskCheckJob> = .None
+        let next_qr: Option<QrReadJob> = .None
 
         std.sync.Shared.with_mutex(mailbox) { mut mb =>
             if mb.shutdown {
@@ -12461,6 +12366,9 @@ pub fn run_worker_loop(
                         mb.pending_disk_check = .None
                         if move pd is .Some(dj) {
                             next_disk = .Some(move dj)
+                        } else {
+                            next_qr = move mb.pending_qr_read
+                            mb.pending_qr_read = .None
                         }
                     }
                 }
@@ -12558,6 +12466,27 @@ pub fn run_worker_loop(
             continue
         }
 
+        if move next_qr is .Some(qj) {
+            let (rep, more) = execute_qr_read_step(mut ctx, move qj)
+            let notify_ui = rep.done
+            let win_h: u64 = 0
+            std.sync.Shared.with_mutex(mailbox) { mut mb =>
+                win_h = mb.win_handle
+                if !mb.shutdown {
+                    mb.completed_qr_read = .Some(move rep)
+                    // A request that came in meanwhile is about newer work and replaces the rest of this one.
+                    if mb.pending_qr_read.is_none() { mb.pending_qr_read = move more }
+                }
+            }
+            if notify_ui {
+                let _ = done_sink.try_send(1u8)
+                if win_h != 0 {
+                    let _ = bglyph.platform.PlatformSys.post_ui_event(win_h, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+                }
+            }
+            continue
+        }
+
         if ctx.cached_compile_ok && ctx.prewarmed_epoch != ctx.cached_epoch && !ctx.last_project_dir.is_empty() {
             ctx.prewarmed_epoch = ctx.cached_epoch
             bglyph.compiler.prewarm_compile_cache_defaults(mut ctx.compile_cache, ctx.last_project_dir.clone())
@@ -12583,6 +12512,7 @@ pub fn pump_async_worker_mailbox(
     let completed_d: Option<DiskCheckResult> = .None
     let completed_as: Vec<ProjectAttStatResult> = []
     let completed_sa: Vec<StandaloneJobResult> = []
+    let completed_qr: Option<QrReadReport> = .None
 
     let new_preview = take_pending_preview_job(mut s)
     let new_exports = move s.pending_export_jobs
@@ -12662,6 +12592,8 @@ pub fn pump_async_worker_mailbox(
         if move dc is .Some(dr) {
             completed_d = .Some(move dr)
         }
+        completed_qr = move mb.completed_qr_read
+        mb.completed_qr_read = .None
     }
 
     if has_new_work {
@@ -12693,6 +12625,14 @@ pub fn pump_async_worker_mailbox(
         if s.external_conflict_revision != had_conflict || s.project_epoch != prev_epoch {
             changed = true
         }
+    }
+    if move completed_qr is .Some(rep) {
+        if apply_qr_read_report(mut s, move rep) { changed = true }
+    }
+    // Asked for last: a QR check only starts once the preview it is about is on screen.
+    if take_pending_qr_read_job(mut s) is .Some(qj) {
+        std.sync.Shared.with_mutex(mailbox) { mut mb => mb.pending_qr_read = .Some(move qj) }
+        let _ = wake_sink.try_send(1u8)
     }
     changed
 }
@@ -12971,7 +12911,7 @@ priv fn run_desktop_gui_with_tasks(
                 break
             }
 
-            if shot_tour_active && win_h != 0 && brand_tex_uploaded && !state.preview_computing && (!state.preview_img_id.is_none() || !state.compile_error_msg.is_empty()) {
+            if shot_tour_active && win_h != 0 && brand_tex_uploaded && !state.preview_computing && !qr_check_running(state) && (!state.preview_img_id.is_none() || !state.compile_error_msg.is_empty()) {
                 shot_settle_frames += 1
                 if shot_settle_frames < 3 {
                     runner.invalidate(.Main)

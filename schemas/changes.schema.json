@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2, 3]
+      "enum": [1, 2, 3, 4]
     },
     "baseRevision": {
       "type": "string",
@@ -102,6 +102,32 @@
             "additionalProperties": false
           }
         ]
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "schemaVersion": { "enum": [1, 2, 3] }
+    },
+    "required": ["schemaVersion"]
+  },
+  "then": {
+    "properties": {
+      "operations": {
+        "items": {
+          "properties": {
+            "rule": {
+              "properties": {
+                "output": { "$ref": "project.schema.json#/$defs/outputBeforeV4" }
+              }
+            },
+            "set": {
+              "properties": {
+                "output": { "$ref": "project.schema.json#/$defs/outputBeforeV4" }
+              }
+            }
+          }
+        }
       }
     }
   },

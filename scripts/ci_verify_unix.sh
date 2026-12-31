@@ -306,6 +306,14 @@ if [ "$MISMATCH_RC" -ne 2 ]; then
     exit 1
 fi
 
+# Text, URL, image, and QR code, each in all four drawing modes: one font each, then all in one font
+CURRENT_STAGE="3/6 outputs x drawing modes"
+MODES_SUMMARY="$ARTIFACT_OUT_DIR/output-modes-$ARTIFACT_ID.md"
+: > "$MODES_SUMMARY"
+run_logged python3 "$ROOT_DIR/scripts/check_output_modes.py" "$BGLYPH_BIN" \
+    --pictures "$ARTIFACT_OUT_DIR/output-modes-$ARTIFACT_ID" --summary "$MODES_SUMMARY"
+CURRENT_STAGE="3/6 CLI E2E"
+
 if command -v node >/dev/null 2>&1; then
     node - "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$WORK_TMP" "$PROJ_DIR" "$SHAPER_PROJ/dist" "$COMP_DIST" << 'NODE_EOF'
 const fs = require("fs");
@@ -622,6 +630,8 @@ cp "$ROOT_DIR"/BloodyGlyphantom-Logo-Kit/*.svg "$PKG_ROOT/BloodyGlyphantom-Logo-
 mkdir -p "$PKG_ROOT/docs"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.md" "$PKG_ROOT/docs/"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.ja.md" "$PKG_ROOT/docs/"
+mkdir -p "$PKG_ROOT/docs/images"
+cp "$ROOT_DIR/docs/images/"*.png "$PKG_ROOT/docs/images/"
 mkdir -p "$PKG_ROOT/examples/browser-unlocker" "$PKG_ROOT/examples/assets" "$PKG_ROOT/examples/composition-browser"
 cp "$ROOT_DIR"/examples/0*.json "$PKG_ROOT/examples/"
 cp "$ROOT_DIR/examples/assets/031.png" "$ROOT_DIR/examples/assets/tape.png" "$ROOT_DIR/examples/assets/keyhole.png" "$ROOT_DIR/examples/assets/OFL.txt" "$PKG_ROOT/examples/assets/"
@@ -674,6 +684,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 | Unverified in Headless CI | Live interactive human Japanese OS IME candidate-window composition |
 | Release Artifact | \`$ARTIFACT_ID.tar.gz\` ($ARCHIVE_BYTES bytes, SHA-256: \`$ARCHIVE_SHA\`) |
 EOF
+    cat "$MODES_SUMMARY" >> "$GITHUB_STEP_SUMMARY"
 fi
 
 echo "::notice title=$ARTIFACT_ID Verified::backend=$RENDER_BACKEND inProcess=$IN_PROC_PREVIEW rules=$RULES_VERIFIED hb=$HB_CHECKED qrMin=$QR_MIN_PX gui=$GUI_SMOKE_STATUS size=${ARCHIVE_BYTES}B"

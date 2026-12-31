@@ -105,9 +105,9 @@ test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache,
 
         // 4. Undo and Redo restore exact rule states!
         gui_update(mut s, .UndoEdit, mut cmds)
-        assert s.project.rules[1].output == .Text { value: "Check the second basement.", extra_json: [] }
+        assert s.project.rules[1].output == .Text { value: "Check the second basement.", composition: .None, extra_json: [] }
         gui_update(mut s, .RedoEdit, mut cmds)
-        assert s.project.rules[1].output == .Text { value: "Check room B2-7 immediately.", extra_json: [] }
+        assert s.project.rules[1].output == .Text { value: "Check room B2-7 immediately.", composition: .None, extra_json: [] }
 
         // 5. Save from GUI, then create a CLI proposal, load in GUI, toggle selective operation, trial-build, and apply!
         gui_update(mut s, .SaveProject, mut cmds)
@@ -123,7 +123,7 @@ test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache,
                         id: "reply",
                         enabled: true,
                         input: "あなたは誰ですか",
-                        output: .Text { value: "まだ、覚えていたんですね。", extra_json: [] },
+                        output: .Text { value: "まだ、覚えていたんですね。", composition: .None, extra_json: [] },
                         extra_json: [],
                     },
                 },
@@ -132,7 +132,7 @@ test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache,
                         id: "skip_me",
                         enabled: true,
                         input: "ダミー入力",
-                        output: .Text { value: "適用しない候補", extra_json: [] },
+                        output: .Text { value: "適用しない候補", composition: .None, extra_json: [] },
                         extra_json: [],
                     },
                 },
@@ -541,22 +541,22 @@ test "instant_segments switches output kind on primary Mouse-Down without double
         //    -> customize QR ECC -> switch back to image and text: every customized value must be preserved!
         gui_update(mut s, .SetRuleThreshold { val: 196.0 }, mut cmds)
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 1 }, mut cmds)
-        assert s.project.rules[0].output == .Url { value: "https://example.com/archive/7", extra_json: [] }
+        assert s.project.rules[0].output == .Url { value: "https://example.com/archive/7", composition: .None, extra_json: [] }
         gui_update(mut s, .SetRuleTextValue { text: "https://archive.example/room-b2" }, mut cmds)
 
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 3 }, mut cmds)
-        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .M, extra_json: [] }
+        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .M, composition: .None, extra_json: [] }
         gui_update(mut s, .SetRuleQrEcc { ecc_idx: 3 }, mut cmds)
-        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, extra_json: [] }
+        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, composition: .None, extra_json: [] }
 
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 2 }, mut cmds)
         assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 196, composition: .None, extra_json: [] }
 
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 0 }, mut cmds)
-        assert s.project.rules[0].output == .Text { value: "秘密の地下保管庫を確認せよ。", extra_json: [] }
+        assert s.project.rules[0].output == .Text { value: "秘密の地下保管庫を確認せよ。", composition: .None, extra_json: [] }
 
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 3 }, mut cmds)
-        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, extra_json: [] }
+        assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, composition: .None, extra_json: [] }
     }
 }
 
@@ -1073,7 +1073,7 @@ test "wide Step 2 keeps the preview and Next button on screen beside the editor,
             let shell_fake = ui.FakeShell {}
             let body = ui.key("root").child("wide_body")
             for mode in 0..4u64 {
-                gui_update(mut s, .SetRuleImageCompositionMode { mode_idx: mode }, mut cmds)
+                gui_update(mut s, .SetRuleDrawingMode { mode_idx: mode }, mut cmds)
                 scene.invalidate()
                 let _ = scene.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
                 let .Some(editor) = scene.rect_of(body.child("center_scroll")) else { assert false; return }
@@ -1191,7 +1191,7 @@ test "an image word can be tried before its image is chosen, and each image mode
 
         for case in [(0u64, 2u64), (1u64, 3u64), (2u64, 3u64), (3u64, 2u64)] {
             let (mode, count) = case
-            gui_update(mut s, .SetRuleImageCompositionMode { mode_idx: mode }, mut cmds)
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: mode }, mut cmds)
             let (main, _) = refresh_compiled_preview(mut s)
             assert main.is_some()
             assert s.compile_error_msg.is_empty()

@@ -121,19 +121,28 @@ Supported `output` shapes:
 - `{"type": "text", "value": "Replacement text"}`
 - `{"type": "url", "value": "https://example.com/path"}` (visual glyphs only)
 - `{"type": "image", "path": "assets/diagram.png", "threshold": 144}` (PNG or JPEG, relative path inside project, `threshold` in `0..255`; standard single-run ligature when `"composition"` is omitted)
-- `{"type": "image", "path": "assets/tape.png", "threshold": 144, "composition": { ... }}` (**requires `"schemaVersion": 3`** on `Project`, `ChangeRequest`, and `Proposal`; legacy v1/v2 files containing `"composition"` fail closed with `SCHEMA_COMPOSITION_REQUIRES_V3`):
+- Any of the four with `"composition": { ... }`: the output (`type`) and the drawing mode (`composition.mode`) are independent, so all 4 × 4 combinations are valid. Leave `"composition"` out for the standard single-run ligature. **Text, URL, and QR code with `"composition"`, and any `"algorithm"`, require `"schemaVersion": 4`** (`SCHEMA_COMPOSITION_REQUIRES_V4`, `SCHEMA_OVERLAY_ALGORITHM_REQUIRES_V4`). Never write `"mode": "standard"`.
+- `{"type": "image", "path": "assets/tape.png", "threshold": 144, "composition": { ... }}` (**requires `"schemaVersion": 3`** or `4` on `Project`, `ChangeRequest`, and `Proposal`; legacy v1/v2 files containing `"composition"` fail closed with `SCHEMA_COMPOSITION_REQUIRES_V3`):
   1. **Image slices (`"slices"`, `N >= 2` segments):**
      `{"mode": "slices", "segments": ["最後", "の", "通報"], "weights": [34, 32, 34]}` (`"weights"` optional positive numbers; `"segments"` must concatenate verbatim to `rule.input` without inserting/trimming spaces or splitting inside combining mark / ZWJ sequences; zero-width slices fail with `ZERO_WIDTH_SLICE`).
   2. **Pattern overlay (`"overlay"`, `2` segments):**
      `{"mode": "overlay", "segments": ["旧市庁舎", "B2"], "seed": 217015, "polarity": "light-on-dark", "widthEm": 1.875}` (`"polarity"` in `"light-on-dark" | "dark-on-light"`, `"seed"` in `0..4294967295`, optional positive `"widthEm"`).
+     `"algorithm"` (v4) chooses how the drawing is shared out: `"halftone"` (dots, the default for text, URL, and image) or `"partition"` (every dark cell goes to exactly one layer, the default and only choice for `qr`). `partition` takes no `"polarity"`:
+     `{"type": "qr", "value": "https://example.com/archive/7", "ecc": "M", "composition": {"mode": "overlay", "algorithm": "partition", "segments": ["旧市庁舎", "B2"], "seed": 217015, "widthEm": 1.0}}`
   3. **In-glyph reveal (`"reveal"`, `N >= 2` segments):**
      `{"mode": "reveal", "segments": ["最後", "の", "通報"], "advanceAdjustEm": [-0.0625, -0.0625, 0], "centerEm": [0.9453125, 0.431640625], "widthEm": 0.046875, "inkColor": "#FFFFFF"}` (`advanceAdjustEm.length == segments.length`, `advanceAdjustEm[N - 1] == 0`, `inkColor` uppercase/lowercase `#RRGGBB`; note `"key"` is a forbidden secret property name so the mode is always `"reveal"`).
 - `{"type": "qr", "value": "https://example.com/path", "ecc": "M"}` (`ecc` in `"L"`, `"M"`, `"Q"`, `"H"`)
 
-### Schema v3 Multi-Segment Diagnostics, `rulePlans`, `compositionChecks`, and `preview` Flags
+A `reveal` rule for a QR code needs a wide black character in an earlier segment (such as `■`), `"advanceAdjustEm": [0, 0]`, and a light `"inkColor"`. Working examples of all 16 combinations are in `examples/06-all-sixteen.json`.
 
-- `inspect --json`, `validate --json`, and `build --json` expose `data.schemaVersion` (`1`, `2`, or `3`) and per-rule `data.rulePlans[]` (mode, ordered segments, effective GID substitutions, adjusted advances, local placement coordinates, `COLR` v0 palette colors, and shared/conflicting segment diagnostics such as `SEGMENT_CONFLICT`, `DUPLICATE_SEGMENT_ROLE_IN_RULE`, `SEGMENT_SHARED`, `SINGLE_CHAR_SEGMENT_COLLATERAL`).
+Do not raise `"schemaVersion"` unless the change needs it. Applying a v4 proposal to an older project upgrades the project; an older version is never written over v4 content.
+
+### Multi-Segment Diagnostics (v3 / v4), `rulePlans`, `compositionChecks`, and `preview` Flags
+
+- `inspect --json`, `validate --json`, and `build --json` expose `data.schemaVersion` (`1` to `4`) and per-rule `data.rulePlans[]` (`outputKind`, `drawingMode`, `overlayAlgorithm`, `qrModules`, `qrModuleUnits`, ordered segments, effective GID substitutions, adjusted advances, local placement coordinates, `COLR` v0 palette colors, and shared/conflicting segment diagnostics such as `SEGMENT_CONFLICT`, `DUPLICATE_SEGMENT_ROLE_IN_RULE`, `SEGMENT_SHARED`, `SINGLE_CHAR_SEGMENT_COLLATERAL`).
 - `verify --json` exposes `data.rendererBackend` (`"coretext"`, `"freetype-harfbuzz"`, or `"hb-shape+glyf-raster"`), `data.inProcessPreview`, and `data.compositionChecks[]` (reporting TTF vs WOFF2 split-segment shaping parity, `liga=off` base restoration, per-segment isolated ink preservation vs advance delta separately, and actual rendered pixel verification).
+- `verify --json` also exposes `data.qrChecks[]` for every QR code: `drawingMode`, `status`, `recommendedMinPx`, `px64` to `px1024`, `readings[]` (`px`, `ttfJoined`, `woff2Joined`, `ttfSplit`, `woff2Split`), `partialInputs[]` (each part alone, reversed, spaced, and a similar word, each with `reads`), and `suggestedSeed` when one overlay layer can be read alone.
+- Drawing diagnostics: `DRAWING_TOO_COMPLEX`, `DRAWING_TOO_LARGE`, `DRAWING_BLANK`, `DRAWING_NEEDS_SHAPING`, `OVERLAY_TEXT_TOO_FINE`, `REVEAL_NOT_COVERED`, `REVEAL_QR_NOT_COVERED`, `REVEAL_QR_LOW_CONTRAST`, `INVALID_OVERLAY_ALGORITHM`. Each names the `ruleId` and how to fix it.
 - `preview` supports explicit multi-run and high-DPI zoom inspection without mutating `project.json`:
   ```sh
   bglyph preview examples/03-reveal.json --text '最後の通報' --run-mode natural --size 128 --bg light --out natural.png --json

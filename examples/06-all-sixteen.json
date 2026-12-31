@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 4,
+  "font": {
+    "family": "Sixteen Ways",
+    "base": "assets/BIZUDGothic-Regular.ttf"
+  },
+  "rules": [
+    {
+      "id": "text-standard",
+      "enabled": true,
+      "input": "灯台",
+      "output": {
+        "type": "text",
+        "value": "北門の鍵"
+      }
+    },
+    {
+      "id": "text-slices",
+      "enabled": true,
+      "input": "伝言メモ",
+      "output": {
+        "type": "text",
+        "value": "北門で待つ",
+        "composition": {
+          "mode": "slices",
+          "segments": ["伝言", "メモ"]
+        }
+      }
+    },
+    {
+      "id": "text-overlay",
+      "enabled": true,
+      "input": "検索A1",
+      "output": {
+        "type": "text",
+        "value": "B2",
+        "composition": {
+          "mode": "overlay",
+          "segments": ["検索", "A1"],
+          "seed": 217015,
+          "polarity": "light-on-dark",
+          "widthEm": 1.5
+        }
+      }
+    },
+    {
+      "id": "text-reveal",
+      "enabled": true,
+      "input": "■TXT",
+      "output": {
+        "type": "text",
+        "value": "031",
+        "composition": {
+          "mode": "reveal",
+          "segments": ["■", "TXT"],
+          "advanceAdjustEm": [0, 0],
+          "centerEm": [0.5, 0.3798828125],
+          "widthEm": 0.6875,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    },
+    {
+      "id": "url-standard",
+      "enabled": true,
+      "input": "資料",
+      "output": {
+        "type": "url",
+        "value": "https://example.com/archive/7"
+      }
+    },
+    {
+      "id": "url-slices",
+      "enabled": true,
+      "input": "書庫WEB",
+      "output": {
+        "type": "url",
+        "value": "https://ex.test/7",
+        "composition": {
+          "mode": "slices",
+          "segments": ["書庫", "WEB"]
+        }
+      }
+    },
+    {
+      "id": "url-overlay",
+      "enabled": true,
+      "input": "照会U2",
+      "output": {
+        "type": "url",
+        "value": "https://ex.test/7",
+        "composition": {
+          "mode": "overlay",
+          "segments": ["照会", "U2"],
+          "seed": 217015,
+          "polarity": "light-on-dark",
+          "widthEm": 4.0
+        }
+      }
+    },
+    {
+      "id": "url-reveal",
+      "enabled": true,
+      "input": "■URL",
+      "output": {
+        "type": "url",
+        "value": "https://ex.test/7",
+        "composition": {
+          "mode": "reveal",
+          "segments": ["■", "URL"],
+          "advanceAdjustEm": [0, 0],
+          "centerEm": [0.5, 0.3798828125],
+          "widthEm": 0.6875,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    },
+    {
+      "id": "image-standard",
+      "enabled": true,
+      "input": "再生",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144
+      }
+    },
+    {
+      "id": "image-slices",
+      "enabled": true,
+      "input": "最後の通報",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "slices",
+          "segments": ["最後", "の", "通報"],
+          "weights": [34, 32, 34]
+        }
+      }
+    },
+    {
+      "id": "image-overlay",
+      "enabled": true,
+      "input": "地下室C3",
+      "output": {
+        "type": "image",
+        "path": "assets/031.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "overlay",
+          "segments": ["地下室", "C3"],
+          "seed": 217015,
+          "polarity": "light-on-dark",
+          "widthEm": 1.875
+        }
+      }
+    },
+    {
+      "id": "image-reveal",
+      "enabled": true,
+      "input": "■REC",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "reveal",
+          "segments": ["■", "REC"],
+          "advanceAdjustEm": [0, 0],
+          "centerEm": [0.5, 0.3798828125],
+          "widthEm": 0.6875,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    },
+    {
+      "id": "qr-standard",
+      "enabled": true,
+      "input": "照合",
+      "output": {
+        "type": "qr",
+        "value": "https://example.com/archive/7",
+        "ecc": "M"
+      }
+    },
+    {
+      "id": "qr-slices",
+      "enabled": true,
+      "input": "北館MAP",
+      "output": {
+        "type": "qr",
+        "value": "https://example.com/archive/7",
+        "ecc": "M",
+        "composition": {
+          "mode": "slices",
+          "segments": ["北館", "MAP"]
+        }
+      }
+    },
+    {
+      "id": "qr-overlay",
+      "enabled": true,
+      "input": "旧市庁舎B2",
+      "output": {
+        "type": "qr",
+        "value": "https://example.com/archive/7",
+        "ecc": "M",
+        "composition": {
+          "mode": "overlay",
+          "algorithm": "partition",
+          "segments": ["旧市庁舎", "B2"],
+          "seed": 217015,
+          "widthEm": 1.0
+        }
+      }
+    },
+    {
+      "id": "qr-reveal",
+      "enabled": true,
+      "input": "■SCAN",
+      "output": {
+        "type": "qr",
+        "value": "https://example.com/archive/7",
+        "ecc": "M",
+        "composition": {
+          "mode": "reveal",
+          "segments": ["■", "SCAN"],
+          "advanceAdjustEm": [0, 0],
+          "centerEm": [0.5, 0.3798828125],
+          "widthEm": 0.75,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    }
+  ]
+}

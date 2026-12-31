@@ -321,7 +321,7 @@ Measured on Apple Silicon Mac (`./build/bglyph-ui-bench`, `25` active rules + mi
 
 ---
 
-## 9. Multi-Segment Image Composition (`slices` / `overlay` / `reveal`, Schema v3)
+## 9. Multi-Segment Composition (`slices` / `overlay` / `reveal`, Schema v3 / v4)
 
 ### 9.1 Architecture & Schema v3 Versioning
 
@@ -343,6 +343,25 @@ To render a single source PNG/JPEG across multiple independent OpenType shaping 
    - **Final segment ($N-1$):** Expands via `GSUB` Lookup A/B → Lookup C (`Type 2` Multiple Substitution) into `[colr_base_gid, orig_final_gids...]`. `colr_base_gid` has **`advance_width = 0` and an empty `glyf` outline** (preventing black blotches on non-`COLR` renderers) and maps via **`COLR` v0 + `CPAL` v0** (`BGRA` fixed opaque palette entry) to `layer_gid` (`advance_width = 0`, unpadded stencil outline centered at `(round(centerEm[0] * upem) - sum_{i < N-1}(adjusted_seg_adv_i), round(centerEm[1] * upem))`).
    - **Existing color table handling (`src/ttf_core.blood`):** Existing `COLR` v0 + single-palette `CPAL` v0 tables are merged non-destructively (preserving sorted `BaseGlyphRecord` order and deduplicating `BGRA` palette colors); incompatible `COLR` v1 or multi-palette `CPAL` base fonts fail closed on `reveal` rules only (`INCOMPATIBLE_BASE_COLOR_TABLE`) with actionable guidance.
 
+### 9.2.1 Four Outputs × Four Drawing Modes (Schema v4)
+
+The output and the drawing mode are independent. `src/drawing.blood` turns every output into one drawing in font units, and the planner applies one mode to it. There is no code per combination.
+
+| Output | Drawing | Cell grid for the overlay |
+|---|---|---|
+| `text`, `url` | Base-font outlines, set one by one with their own advance widths | Rasterized from the outlines |
+| `image` | Traced contours of the thresholded picture | The thresholded picture |
+| `qr` | Module matrix with a light margin of at least 4 modules | The module matrix itself |
+
+- **Standard** bypasses this path, so its output is byte-identical to earlier versions.
+- **Slices** cut at shared integer coordinates. For a QR code the cuts are moved to module boundaries, so no module is split.
+- **Overlay, `halftone`** is the 2-of-4 dot pattern of 9.2.
+- **Overlay, `partition`** assigns every dark cell of a mask `M` to exactly one layer. The LCG `s = (1664525 * s + 1013904223) mod 2^32` advances once per dark cell in row-major order, and its top bit picks the layer. Therefore `A OR B == M` and `A AND B == 0`. Both layers use the same grid and the same origin. It is the only choice for QR codes, because a halftoned code has no solid modules to read.
+- **Reveal** paints the drawing as the `COLR` v0 stencil. For a QR code the stencil is the *light* cells, so the black character behind it supplies the dark ones; coverage and contrast are measured and reported.
+- **Limits:** FreeType refuses glyphs with 4,095 or more contours, which used to make a detailed picture disappear on Linux only. Contours that touch are joined, and a drawing that still exceeds the limit is an error (`DRAWING_TOO_COMPLEX`) on every OS.
+- **Versioning:** only text, URL, or QR code with a `composition`, or an explicit `algorithm`, needs `schemaVersion: 4`. Older projects keep their version until then, and v4 content is never written as v3.
+- **QR verification:** `verify` decodes from pixels of the finished TTF and the decoded WOFF2, joined and split, at 64 to 1024 px, and also tries incomplete inputs. The partition is a visual effect, not secret sharing: do not use it to protect data.
+
 ### 9.3 Cross-OS Multi-Run, `COLR` v0, and Bounded High-DPI Zoom Rendering
 
 - **Independent-run cumulative rendering (`render_segments_zoom_any_rgba`):** Shapes each segment in a separate shaper invocation and draws onto one shared RGBA surface by advancing `pen_x` by each segment's shaped typographic advance—never painting opaque per-segment background rectangles or clipping negative left overhangs (`x_min < 0`).
@@ -353,11 +372,15 @@ To render a single source PNG/JPEG across multiple independent OpenType shaping 
 - **Bounded High-DPI Vector Zoom (`<= 1024×1024` viewport up to `2560 px/em`):** Rather than rasterizing an entire multi-glyph canvas at `2560 px/em` (~94 MiB RGBA per render), all three backends translate `(pen0_x, base0_y)` directly into the bounded crop viewport (`w, h <= 1024`) and rasterize vector outlines at `2560 px/em`, keeping off-window segment origins (such as `"通報"` `~3952` units to the right of the cassette inside `"最"`) active without clipping.
 - **No-stencil control font & disjoint prose probe (`src/verify_font.blood`):** `build_no_stencil_control_ttf` strips/restores synthesized `COLR`/`CPAL` while keeping adjusted `hmtx` advances intact, enabling exact pixel-diff measurement of the `COLR` v0 stencil alone; `build_disjoint_control_probe` avoids false `BASE_SHAPING_DRIFT` when a composition segment intentionally uses `"の"`, while keeping base-drift checks active on untouched characters.
 
-### 9.4 Composition & High-DPI Zoom UI Responsiveness Benchmark (`n = 32` Warm Iterations, Apple Silicon Mac)
+### 9.4 Drawing Mode & High-DPI Zoom UI Responsiveness Benchmark (`n = 32` Warm Iterations, Apple Silicon Mac)
 
-Measured via `./build/bglyph-ui-bench` (`build/ui-bench-latest.txt`):
+Measured via `./build/bglyph-ui-bench` (`build/ui-bench-latest.txt`); the slower of two runs is shown:
 
-| Composition GUI Scenario | UI Frame (`p50` / `p95` / `max`) | Frames `> 16.7 ms` / `> 50 ms` / `> 100 ms` | TTF Rebuilds | WOFF2 Builds | Async `2560 px/em` Zoom Completion (`p50` / `p95` / `max`) |
+| Composition GUI Scenario | UI Frame (`p50` / `p95` / `max`) | Frames `> 16.7 ms` / `> 50 ms` / `> 100 ms` | TTF Rebuilds | WOFF2 Builds | Async Preview Completion (`p50` / `p95` / `max`) |
 |---|---:|---:|---:|---:|---:|
-| **`C1` Zoom Pan + Verification Background Switch** (reuses cached TTF on worker, renders main preview + `2560 px/em` vector crop) | **`0.22` / `0.28` / `0.72 ms`** | **`0` / `0` / `0`** | **`0`** | **`0`** | **`0.45` / `0.71` / `1.11 ms`** |
-| **`C2` Continuous 32× Interactive Loupe Drag** (`centerEm` live placement with latest-wins worker coalescing) | **`0.35` / `0.51` / `0.62 ms`** | **`0` / `0` / `0`** | `4` (`3` coalesced) | **`0`** | Coalesced async (`0` UI stalls) |
+| **`C1` Zoom Pan + Verification Background Switch** (reuses the cached TTF; main preview + `2560 px/em` crop) | `0.23` / `0.24` / `0.29 ms` | `0` / `0` / `0` | `0` | `0` | `0.44` / `0.45` / `0.46 ms` |
+| **`C2` 32 Rapid Loupe Drags** (`centerEm`, latest wins) | `0.36` / `0.38` / `0.41 ms` | `0` / `0` / `0` | `7` | `0` | Coalesced |
+| **`C3` Switching Outputs and Drawing Modes** (all 16 combinations of one word) | `0.37` / `0.42` / `0.51 ms` | `0` / `0` / `0` | `32` | `0` | `0.74` / `2.51` / `4.49 ms` |
+| **`C4` 32 Rapid Width Drags on an Overlaid QR Code** (latest wins) | `0.37` / `0.69` / `0.97 ms` | `0` / `0` / `0` | `32` | `0` | Coalesced |
+
+Compared with the version before the 16 combinations, on the same Mac and with both built from source: with 1,000 words, a frame after an edit went from 5.2 to 5.5 ms and the background preview from about 14.8 to 16.2 ms. With 25 words the preview takes 0.0 to 0.6 ms longer. The extra time goes into the "How it changes" pictures, which now exist for every output, and into measuring drawings that are taller than a line. Reading a QR code runs at the lowest priority in the background, one size at a time, and gives way to newer previews.

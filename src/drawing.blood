@@ -1,0 +1,364 @@
+/// Turns what a rule shows (a line of text, a picture, a QR code) into drawings that every composition
+/// can split, overlay, or hide: outlines in font units, or grids of dark and light cells.
+namespace bglyph.drawing
+
+/// Curves are drawn as straight lines that stay this close to them, in thousandths of an em.
+const FLATNESS_PER_MILLE: f64 = 0.6
+
+/// Share of a cell that has to be inked before the cell counts as dark.
+const CELL_INK: f64 = 0.45
+
+/// Scan lines per cell row when measuring how much of a cell is inked.
+const SCANS_PER_ROW: u32 = 4
+
+/// Most cells of a text drawn as a dot pattern; every cell becomes 2x2 dots in each layer.
+pub const MAX_HALFTONE_CELLS: u64 = 9000
+
+/// Rows per em of a text drawn as a dot pattern when it is overlaid `scale` times as large as it would be
+/// set. Finer dots melt into an even black at ordinary text sizes, so a text that is shrunk gets fewer
+/// rows, down to what most kanji need to stay recognisable.
+pub fn halftone_rows_per_em(scale: f64) -> f64 {
+    std.f64.clamp(32.0 * scale, 18.0, 28.0)
+}
+
+/// Rows per em of a text whose cells are shared out. The joined text is solid, so finer is better.
+pub const PARTITION_ROWS_PER_EM: f64 = 128.0
+
+/// Most cells of a drawing whose dark cells are shared out between the layers.
+pub const MAX_PARTITION_CELLS: u64 = 36864
+
+@derive(Copy, Show)
+pub struct Pt {
+    pub x: f64
+    pub y: f64
+}
+
+/// A line of glyphs from the base font, set at the font's own advances with the baseline at `y = 0`.
+pub struct LineDrawing {
+    pub contours: Vec<Vec<Pt>>
+    /// Sum of the advances.
+    pub width: i32
+    pub ink_y_min: f64
+    pub ink_y_max: f64
+}
+
+pub fn LineDrawing.is_blank(d: view LineDrawing) -> bool {
+    d.contours.is_empty()
+}
+
+/// A drawing made of equal square cells, row by row from the top.
+pub struct CellDrawing {
+    pub dark: Vec<bool>
+    pub grid_w: u32
+    pub grid_h: u32
+}
+
+/// The rectangle of font units a grid of cells covers.
+@derive(Copy, Show)
+pub struct CellBox {
+    pub x_left: f64
+    pub y_top: f64
+    pub width: f64
+    pub height: f64
+}
+
+priv fn table_data(font: view bglyph.ttf_core.ParsedBaseFont, tag: [u8; 4]) -> Option<view Vec<u8>> {
+    for i in 0..font.tables.len() {
+        if font.tables.get_view(i) is .Some(t) {
+            if t.tag == tag { return .Some(t.data) }
+        }
+    }
+    .None
+}
+
+/// Outline of `glyphs` set one after the other at the given advances.
+pub fn draw_glyph_line(
+    font: view bglyph.ttf_core.ParsedBaseFont,
+    glyphs: [bglyph.platform.ShapedGlyph],
+) -> LineDrawing {
+    let contours: Vec<Vec<Pt>> = []
+    let pen: i32 = 0
+    let y_min = std.f64.INFINITY
+    let y_max = -std.f64.INFINITY
+    if table_data(font, b"glyf") is .Some(glyf) && table_data(font, b"loca") is .Some(loca) {
+        let tolerance = font.upem.to_f64() * FLATNESS_PER_MILLE / 1000.0
+        for g in glyphs {
+            let raw: Vec<Vec<bglyph.glyf_raster.PtFlag>> = []
+            bglyph.glyf_raster.append_glyph_contours(
+                glyf.view_of(),
+                loca.view_of(),
+                font.index_to_loc_format,
+                font.num_glyphs,
+                g.gid,
+                bglyph.glyf_raster.Affine { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, dx: pen.to_f64(), dy: 0.0 },
+                0,
+                mut raw,
+            )
+            for c in raw {
+                let pts = flatten_contour(c, tolerance)
+                if pts.len() < 3 { continue }
+                for p in pts {
+                    y_min = std.f64.min(y_min, p.y)
+                    y_max = std.f64.max(y_max, p.y)
+                }
+                contours.push(move pts)
+            }
+            pen += g.advance
+        }
+    }
+    let blank = contours.is_empty()
+    LineDrawing {
+        contours: move contours,
+        width: pen,
+        ink_y_min: if blank { 0.0 } else { y_min },
+        ink_y_max: if blank { 0.0 } else { y_max },
+    }
+}
+
+/// `gids` with the advances the base font gives them.
+pub fn with_font_advances(font: view bglyph.ttf_core.ParsedBaseFont, gids: [u16]) -> Vec<bglyph.platform.ShapedGlyph> {
+    let out: Vec<bglyph.platform.ShapedGlyph> = Vec.with_capacity(gids.len())
+    for g in gids {
+        let adv = if g.to_u64() < font.h_advances.len() { font.h_advances[g.to_u64()] } else { font.upem }
+        out.push(bglyph.platform.ShapedGlyph { gid: g, advance: adv.to_i32() })
+    }
+    out
+}
+
+priv fn flatten_contour(raw: [bglyph.glyf_raster.PtFlag], tolerance: f64) -> Vec<Pt> {
+    let pts = bglyph.glyf_raster.with_implied_points(raw)
+    let n = pts.len()
+    let out: Vec<Pt> = Vec.with_capacity(n * 2)
+    let i: u64 = 0
+    while i < n {
+        let p0 = pts[i]
+        out.push(Pt { x: p0.x, y: p0.y })
+        let c = pts[(i + 1) % n]
+        if c.on_curve {
+            i += 1
+            continue
+        }
+        let p1 = pts[(i + 2) % n]
+        // The curve leaves its chord by at most a quarter of this second difference
+        let bend = std.f64.hypot(p0.x - 2.0 * c.x + p1.x, p0.y - 2.0 * c.y + p1.y) / 4.0
+        let steps = std.num.clamp<u64>(std.f64.ceil(std.f64.sqrt(bend / tolerance)).to_u64(), 1, 12)
+        for s in 1..steps {
+            let t = s.to_f64() / steps.to_f64()
+            let u = 1.0 - t
+            out.push(Pt {
+                x: u * u * p0.x + 2.0 * u * t * c.x + t * t * p1.x,
+                y: u * u * p0.y + 2.0 * u * t * c.y + t * t * p1.y,
+            })
+        }
+        i += 2
+    }
+    out
+}
+
+/// The line in whole font units, ready to be cut.
+pub fn line_polygons(line: view LineDrawing) -> Vec<Vec<bglyph.contour.PtI32>> {
+    let out: Vec<Vec<bglyph.contour.PtI32>> = Vec.with_capacity(line.contours.len())
+    for c in line.contours {
+        let pts: Vec<bglyph.contour.PtI32> = Vec.with_capacity(c.len())
+        for p in c {
+            let q = bglyph.contour.PtI32 { x: std.f64.round(p.x).to_i32(), y: std.f64.round(p.y).to_i32() }
+            if pts.is_empty() || pts[pts.len() - 1] != q { pts.push(q) }
+        }
+        if pts.len() >= 3 { out.push(move pts) }
+    }
+    out
+}
+
+/// Height the line gets when it is scaled to `width` font units.
+pub fn scaled_line_height(line: view LineDrawing, width: i32) -> i32 {
+    if line.width <= 0 { return 1 }
+    let h = (line.ink_y_max - line.ink_y_min) * width.to_f64() / line.width.to_f64()
+    std.num.max<i32>(1, std.f64.round(h).to_i32())
+}
+
+/// The whole line scaled to `width` font units around the given centre, as a glyph without an advance.
+pub fn scale_line_into_glyph(
+    line: view LineDrawing,
+    center_x: i32,
+    center_y: i32,
+    width: i32,
+) -> bglyph.contour.GlyphOutline fails { bglyph.contour.ContourError } {
+    if line.width <= 0 || width <= 0 {
+        fail bglyph.contour.ContourError.InvalidDimensions
+    }
+    let k = width.to_f64() / line.width.to_f64()
+    let mid_x = line.width.to_f64() / 2.0
+    let mid_y = (line.ink_y_min + line.ink_y_max) / 2.0
+    let contours: Vec<Vec<bglyph.contour.PtI16>> = Vec.with_capacity(line.contours.len())
+    for c in line.contours {
+        let pts: Vec<bglyph.contour.PtI16> = Vec.with_capacity(c.len())
+        for p in c {
+            let x = std.f64.round(center_x.to_f64() + (p.x - mid_x) * k)
+            let y = std.f64.round(center_y.to_f64() + (p.y - mid_y) * k)
+            if x < -32768.0 || x > 32767.0 || y < -32768.0 || y > 32767.0 {
+                fail bglyph.contour.ContourError.CoordinateOverflow
+            }
+            let q = bglyph.contour.PtI16 { x: x.to_i16(), y: y.to_i16() }
+            if pts.is_empty() || pts[pts.len() - 1] != q { pts.push(q) }
+        }
+        while pts.len() > 1 && pts[0] == pts[pts.len() - 1] {
+            let _ = try pts.pop()
+        }
+        if pts.len() >= 3 { contours.push(move pts) }
+    }
+    let outline = bglyph.contour.outline_from_polygons(move contours, 0u16)
+    bglyph.contour.check_outline_limits(outline)?
+    outline
+}
+
+/// How much of every cell is inked, `0.0` to `1.0`. Overlapping parts of a glyph count once.
+pub fn ink_coverage(contours: [Vec<Pt>], area: CellBox, grid_w: u32, grid_h: u32) -> Vec<f64> {
+    let w = grid_w.to_u64()
+    let out: Vec<f64> = Vec.filled(w * grid_h.to_u64(), 0.0)
+    if grid_w == 0 || grid_h == 0 || !(area.width > 0.0) || !(area.height > 0.0) { return out }
+    let rows = (grid_h * SCANS_PER_ROW).to_i64()
+    let row_h = area.height / rows.to_f64()
+    let cell_w = area.width / grid_w.to_f64()
+
+    // Where the outline crosses each scan line, and in which direction
+    let crossings: Vec<Vec<(f64, i32)>> = Vec.with_capacity(rows.to_u64())
+    for _ in 0..rows { crossings.push([]) }
+    for c in contours {
+        for i in 0..c.len() {
+            let a = c[i]
+            let b = c[(i + 1) % c.len()]
+            if a.y == b.y { continue }
+            let hi = std.f64.max(a.y, b.y)
+            let lo = std.f64.min(a.y, b.y)
+            // Scan line r lies at y_top - (r + 0.5) * row_h; an edge owns lo <= y < hi
+            let first = std.num.max<i64>(0, std.f64.ceil((area.y_top - hi) / row_h - 0.5).to_i64())
+            let last = std.num.min<i64>(rows - 1, std.f64.floor((area.y_top - lo) / row_h - 0.5).to_i64())
+            for r in first..=last {
+                let y = area.y_top - (r.to_f64() + 0.5) * row_h
+                if y < lo || y >= hi { continue }
+                let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+                crossings[r.to_u64()].push((x, if b.y > a.y { 1 } else { -1 }))
+            }
+        }
+    }
+
+    let share = 1.0 / SCANS_PER_ROW.to_f64()
+    for r in 0..rows.to_u64() {
+        crossings[r].sort_by { p, q =>
+            if p.0 < q.0 { std.Ordering.Less } else if p.0 > q.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+        let winding: i32 = 0
+        let row_at = (r / SCANS_PER_ROW.to_u64()) * w
+        for i in 0..crossings[r].len() {
+            let here = crossings[r][i]
+            if winding != 0 && i > 0 {
+                let x0 = std.f64.max(0.0, (crossings[r][i - 1].0 - area.x_left) / cell_w)
+                let x1 = std.f64.min(grid_w.to_f64(), (here.0 - area.x_left) / cell_w)
+                if x1 > x0 {
+                    let c0 = std.f64.floor(x0).to_u64()
+                    let c1 = std.num.min<u64>(w - 1, std.f64.floor(x1).to_u64())
+                    for cell in c0..=c1 {
+                        let part = std.f64.min(x1, cell.to_f64() + 1.0) - std.f64.max(x0, cell.to_f64())
+                        if part > 0.0 { out[row_at + cell] += part * share }
+                    }
+                }
+            }
+            winding += here.1
+        }
+    }
+    out
+}
+
+/// A line of text as cells, with one empty cell around it.
+pub struct LineCells {
+    pub cells: CellDrawing
+    /// The line's height including the margin, in em.
+    pub height_em: f64
+    /// Rows a character of normal height is drawn with; too few make the text unreadable.
+    pub rows_per_em: f64
+}
+
+/// Draws the line with square cells, `wanted_rows_per_em` high or as many as `max_cells` allows. The font's
+/// line height is kept around the ink so that text overlays of one font have the same proportions.
+pub fn line_to_cells(
+    line: view LineDrawing,
+    font: view bglyph.ttf_core.ParsedBaseFont,
+    max_cells: u64,
+    wanted_rows_per_em: f64,
+) -> LineCells {
+    let em = font.upem.to_f64()
+    let top = std.f64.max(font.ascent.to_f64(), line.ink_y_max)
+    let bottom = std.f64.min(font.descent.to_f64(), line.ink_y_min)
+    let line_h = std.f64.max(1.0, top - bottom)
+    let line_w = std.f64.max(1.0, line.width.to_f64())
+
+    // The most rows whose square cells, margin included, stay within the budget
+    let rows: u64 = 8
+    let cols: u64 = 8
+    let r: u64 = std.f64.max(1.0, std.f64.ceil(line_h / em * wanted_rows_per_em)).to_u64()
+    while r >= 1 {
+        let c = std.f64.max(1.0, std.f64.ceil(line_w * r.to_f64() / line_h - 0.000001)).to_u64()
+        if (r + 2) * (c + 2) <= max_cells || r == 1 {
+            rows = r
+            cols = c
+            break
+        }
+        r -= 1
+    }
+    let cell = line_h / rows.to_f64()
+    let grid_w = (cols + 2).to_u32()
+    let grid_h = (rows + 2).to_u32()
+    let area = CellBox {
+        x_left: (line_w - cell * grid_w.to_f64()) / 2.0,
+        y_top: top + cell,
+        width: cell * grid_w.to_f64(),
+        height: cell * grid_h.to_f64(),
+    }
+    let ink = ink_coverage(line.contours, area, grid_w, grid_h)
+    let dark: Vec<bool> = Vec.with_capacity(ink.len())
+    for v in ink { dark.push(v >= CELL_INK) }
+    LineCells {
+        cells: CellDrawing { dark: move dark, grid_w, grid_h },
+        height_em: area.height / em,
+        rows_per_em: em / cell,
+    }
+}
+
+/// The QR code with `margin` light modules around it. `inverted` swaps dark and light, which gives the
+/// cells to paint in the background colour so that the code shows on a dark ground.
+pub fn qr_cells(mat: view bglyph.qr.QrMatrix, margin: u32, inverted: bool) -> CellDrawing {
+    let n = mat.size + margin * 2
+    let dark: Vec<bool> = Vec.filled(n.to_u64() * n.to_u64(), inverted)
+    for y in 0..mat.size.to_u64() {
+        for x in 0..mat.size.to_u64() {
+            let at = (y + margin.to_u64()) * n.to_u64() + x + margin.to_u64()
+            dark[at] = mat.modules[y * mat.size.to_u64() + x] != inverted
+        }
+    }
+    CellDrawing { dark: move dark, grid_w: n, grid_h: n }
+}
+
+/// Whether the text has characters that a font normally joins, reorders, or stacks. A composition sets
+/// every character on its own, so such text would look wrong.
+pub fn needs_shaping(text: str) -> bool {
+    for ch in text.chars() {
+        let u: u32 = ch
+        if (u >= 0x0300 && u <= 0x036F)
+            || (u >= 0x0590 && u <= 0x109F)
+            || (u >= 0x1780 && u <= 0x18AF)
+            || (u >= 0x1AB0 && u <= 0x1AFF)
+            || (u >= 0x20D0 && u <= 0x20FF)
+            || u == 0x200D
+            || u == 0x3099
+            || u == 0x309A
+            || (u >= 0xFB1D && u <= 0xFDFF)
+            || (u >= 0xFE00 && u <= 0xFE0F)
+            || (u >= 0xFE70 && u <= 0xFEFC)
+            || (u >= 0x1F1E6 && u <= 0x1F1FF)
+            || (u >= 0x1F3FB && u <= 0x1F3FF)
+            || (u >= 0xE0100 && u <= 0xE01EF) {
+            return true
+        }
+    }
+    false
+}

@@ -1,5 +1,8 @@
 namespace bglyph.model
 
+/// Newest `schemaVersion` this build reads and writes.
+pub const MAX_SCHEMA_VERSION: u64 = 4
+
 @derive(Copy, Eq, Show)
 pub enum Severity {
     Error
@@ -69,8 +72,34 @@ pub fn OverlayPolarity.parse_opt(s: str) -> Option<OverlayPolarity> {
     }
 }
 
+/// How an overlay spreads a drawing over its two layers.
+@derive(Copy, Eq, Show)
+pub enum OverlayAlgorithm {
+    /// Every dark cell goes to exactly one of the two layers; light cells stay empty.
+    Partition
+    /// Both layers carry a half-filled dot pattern whose overlap shows the drawing.
+    Halftone
+}
+
+pub fn OverlayAlgorithm.as_str(a: OverlayAlgorithm) -> str {
+    match a {
+        .Partition => "partition",
+        .Halftone => "halftone",
+    }
+}
+
+pub fn OverlayAlgorithm.parse_opt(s: str) -> Option<OverlayAlgorithm> {
+    match s {
+        "partition" => .Some(.Partition),
+        "halftone" => .Some(.Halftone),
+        _ => .None,
+    }
+}
+
+/// How an output is drawn across the segments of its input. Independent of what the output is;
+/// an output without a composition is drawn by the standard single substitution.
 @derive(Eq, Show)
-pub enum ImageComposition {
+pub enum Composition {
     Slices {
         segments: Vec<str>,
         weights: Option<Vec<FiniteF64>>,
@@ -78,8 +107,11 @@ pub enum ImageComposition {
     }
     Overlay {
         segments: Vec<str>,
+        /// Kept as written; `RuleOutput.overlay_algorithm` resolves an omitted value.
+        algorithm: Option<OverlayAlgorithm>,
         seed: u32,
-        polarity: OverlayPolarity,
+        /// Only used by the dot pattern (`Halftone`).
+        polarity: Option<OverlayPolarity>,
         width_em: Option<FiniteF64>,
         extra_json: Vec<(str, str)>,
     }
@@ -93,7 +125,7 @@ pub enum ImageComposition {
     }
 }
 
-pub fn ImageComposition.mode_str(c: view ImageComposition) -> str {
+pub fn Composition.mode_str(c: view Composition) -> str {
     match c {
         .Slices { .. } => "slices",
         .Overlay { .. } => "overlay",
@@ -101,7 +133,7 @@ pub fn ImageComposition.mode_str(c: view ImageComposition) -> str {
     }
 }
 
-pub fn ImageComposition.segments_view(c: view ImageComposition) -> view Vec<str> {
+pub fn Composition.segments_view(c: view Composition) -> view Vec<str> {
     match c {
         .Slices { segments, .. } => segments,
         .Overlay { segments, .. } => segments,
@@ -111,15 +143,15 @@ pub fn ImageComposition.segments_view(c: view ImageComposition) -> view Vec<str>
 
 @derive(Eq, Show)
 pub enum RuleOutput {
-    Text { value: str, extra_json: Vec<(str, str)> }
-    Url { value: str, extra_json: Vec<(str, str)> }
+    Text { value: str, composition: Option<Composition>, extra_json: Vec<(str, str)> }
+    Url { value: str, composition: Option<Composition>, extra_json: Vec<(str, str)> }
     Image {
         path: str,
         threshold: u8,
-        composition: Option<ImageComposition>,
+        composition: Option<Composition>,
         extra_json: Vec<(str, str)>,
     }
-    Qr { value: str, ecc: bglyph.qr.QrEcc, extra_json: Vec<(str, str)> }
+    Qr { value: str, ecc: bglyph.qr.QrEcc, composition: Option<Composition>, extra_json: Vec<(str, str)> }
 }
 
 pub fn RuleOutput.kind_str(o: view RuleOutput) -> str {
@@ -128,6 +160,50 @@ pub fn RuleOutput.kind_str(o: view RuleOutput) -> str {
         .Url { .. } => "url",
         .Image { .. } => "image",
         .Qr { .. } => "qr",
+    }
+}
+
+pub fn RuleOutput.composition_view(o: view RuleOutput) -> view Option<Composition> {
+    match o {
+        .Text { composition, .. } => composition,
+        .Url { composition, .. } => composition,
+        .Image { composition, .. } => composition,
+        .Qr { composition, .. } => composition,
+    }
+}
+
+/// The same output drawn with `composition` instead of its current one.
+pub fn RuleOutput.with_composition(o: view RuleOutput, move composition: Option<Composition>) -> RuleOutput {
+    match o {
+        .Text { value, extra_json, .. } => .Text { value: value.clone(), composition, extra_json: extra_json.clone() },
+        .Url { value, extra_json, .. } => .Url { value: value.clone(), composition, extra_json: extra_json.clone() },
+        .Image { path, threshold, extra_json, .. } => .Image {
+            path: path.clone(),
+            threshold,
+            composition,
+            extra_json: extra_json.clone(),
+        },
+        .Qr { value, ecc, extra_json, .. } => .Qr { value: value.clone(), ecc, composition, extra_json: extra_json.clone() },
+    }
+}
+
+/// `standard`, `slices`, `overlay`, or `reveal`.
+pub fn RuleOutput.drawing_mode_str(o: view RuleOutput) -> str {
+    if o.composition_view() is .Some(c) { c.mode_str() } else { "standard" }
+}
+
+/// A QR code only stays readable when its cells are shared out between the layers; other drawings
+/// keep the dot pattern unless the project asks for the partition.
+pub fn default_overlay_algorithm(output_kind: str) -> OverlayAlgorithm {
+    if output_kind == "qr" { .Partition } else { .Halftone }
+}
+
+/// The algorithm an overlay output is drawn with, or `.None` when it is not an overlay.
+pub fn RuleOutput.overlay_algorithm(o: view RuleOutput) -> Option<OverlayAlgorithm> {
+    if o.composition_view() is .Some(.Overlay { algorithm, .. }) {
+        .Some(algorithm ?? default_overlay_algorithm(o.kind_str()))
+    } else {
+        .None
     }
 }
 
@@ -430,6 +506,7 @@ priv fn is_reserved_composition_key(k: str) -> bool {
     k == "mode"
         || k == "segments"
         || k == "weights"
+        || k == "algorithm"
         || k == "seed"
         || k == "polarity"
         || k == "widthEm"
@@ -478,13 +555,24 @@ priv fn reject_foreign_composition_keys(
     .Ok(())
 }
 
-pub fn parse_image_composition_value(
+pub fn parse_composition_value(
     val: view std.json.Value,
+    output_kind: str,
     rule_id: str,
     field_prefix: str,
     schema_version: u64,
     lang: bglyph.i18n.Lang,
-) -> Result<ImageComposition, Diagnostic> {
+) -> Result<Composition, Diagnostic> {
+    if output_kind != "image" && schema_version < 4 {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "INVALID_COMPOSITION",
+            rule_id: rule_id.clone(),
+            field: field_prefix.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.schema_v4_composition", ["$schema_version", rule_id.clone(), output_kind.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.schema_v4_composition.fix"),
+        })
+    }
     if schema_version < 3 {
         return .Err(Diagnostic {
             severity: .Error,
@@ -566,14 +654,44 @@ pub fn parse_image_composition_value(
                 .None
             }
             let extras = collect_unknown_fields(val, ["mode", "segments", "weights"])
-            .Ok(ImageComposition.Slices {
+            .Ok(Composition.Slices {
                 segments: move segments,
                 weights: move weights_opt,
                 extra_json: move extras,
             })
         },
         "overlay" => {
-            reject_foreign_composition_keys(val, ["mode", "segments", "seed", "polarity", "widthEm"], rule_id.clone(), field_prefix.clone(), "overlay", lang)?
+            reject_foreign_composition_keys(val, ["mode", "algorithm", "segments", "seed", "polarity", "widthEm"], rule_id.clone(), field_prefix.clone(), "overlay", lang)?
+            let algorithm: Option<OverlayAlgorithm> = if val.get_view("algorithm") is .Some(alg_v) {
+                if schema_version < 4 {
+                    return .Err(Diagnostic {
+                        severity: .Error,
+                        code: "SCHEMA_OVERLAY_ALGORITHM_REQUIRES_V4",
+                        rule_id: rule_id.clone(),
+                        field: "$field_prefix.algorithm",
+                        message: bglyph.i18n.fmt(lang, "diag.schema_v4_algorithm", ["$schema_version", rule_id.clone()]),
+                        suggestion: bglyph.i18n.tr(lang, "diag.schema_v4_composition.fix"),
+                    })
+                }
+                let parsed: Option<OverlayAlgorithm> = if alg_v.as_str() is .Some(alg_s) { OverlayAlgorithm.parse_opt(alg_s) } else { .None }
+                if parsed.is_none() {
+                    return .Err(err_diag("INVALID_OVERLAY_ALGORITHM", rule_id, "$field_prefix.algorithm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["algorithm", rule_id.clone(), "expected 'partition' or 'halftone'"])))
+                }
+                parsed
+            } else {
+                .None
+            }
+            let effective_algorithm = algorithm ?? default_overlay_algorithm(output_kind)
+            if output_kind == "qr" && effective_algorithm == .Halftone {
+                return .Err(Diagnostic {
+                    severity: .Error,
+                    code: "INVALID_OVERLAY_ALGORITHM",
+                    rule_id: rule_id.clone(),
+                    field: "$field_prefix.algorithm",
+                    message: bglyph.i18n.fmt(lang, "diag.overlay_halftone_qr", [rule_id.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.overlay_halftone_qr.fix"),
+                })
+            }
             let .Some(seed_v) = val.get_view("seed") else {
                 return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.seed", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.seed"])))
             }
@@ -583,14 +701,20 @@ pub fn parse_image_composition_value(
             if seed_u64 > 0xFFFF_FFFFu64 {
                 return .Err(err_diag("INVALID_COMPOSITION_ARG", rule_id, "$field_prefix.seed", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["seed", rule_id.clone(), "seed must fit in 32-bit unsigned integer (0..4294967295)"])))
             }
-            let .Some(pol_v) = val.get_view("polarity") else {
-                return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.polarity", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.polarity"])))
-            }
-            let .Some(pol_s) = pol_v.as_str() else {
-                return .Err(err_diag("INVALID_COMPOSITION_ARG", rule_id, "$field_prefix.polarity", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["polarity", rule_id.clone(), "expected 'light-on-dark' or 'dark-on-light'"])))
-            }
-            let .Some(polarity) = OverlayPolarity.parse_opt(pol_s) else {
-                return .Err(err_diag("INVALID_COMPOSITION_ARG", rule_id, "$field_prefix.polarity", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["polarity", rule_id.clone(), "expected 'light-on-dark' or 'dark-on-light'"])))
+            let polarity: Option<OverlayPolarity> = if effective_algorithm == .Partition {
+                if val.get_view("polarity").is_some() {
+                    return .Err(err_diag("INVALID_COMPOSITION_ARG", rule_id, "$field_prefix.polarity", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["polarity", rule_id.clone(), "polarity only applies to algorithm 'halftone'; remove it for 'partition'"])))
+                }
+                .None
+            } else {
+                let .Some(pol_v) = val.get_view("polarity") else {
+                    return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.polarity", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.polarity"])))
+                }
+                let parsed: Option<OverlayPolarity> = if pol_v.as_str() is .Some(pol_s) { OverlayPolarity.parse_opt(pol_s) } else { .None }
+                if parsed.is_none() {
+                    return .Err(err_diag("INVALID_COMPOSITION_ARG", rule_id, "$field_prefix.polarity", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["polarity", rule_id.clone(), "expected 'light-on-dark' or 'dark-on-light'"])))
+                }
+                parsed
             }
             let width_em_opt: Option<FiniteF64> = if val.get_view("widthEm") is .Some(we_v) {
                 let .Some(we_f) = we_v.as_f64() else {
@@ -603,9 +727,10 @@ pub fn parse_image_composition_value(
             } else {
                 .None
             }
-            let extras = collect_unknown_fields(val, ["mode", "segments", "seed", "polarity", "widthEm"])
-            .Ok(ImageComposition.Overlay {
+            let extras = collect_unknown_fields(val, ["mode", "algorithm", "segments", "seed", "polarity", "widthEm"])
+            .Ok(Composition.Overlay {
                 segments: move segments,
+                algorithm,
                 seed: seed_u64.to_u32(),
                 polarity,
                 width_em: width_em_opt,
@@ -685,7 +810,7 @@ pub fn parse_image_composition_value(
             }
 
             let extras = collect_unknown_fields(val, ["mode", "segments", "advanceAdjustEm", "centerEm", "widthEm", "inkColor"])
-            .Ok(ImageComposition.Reveal {
+            .Ok(Composition.Reveal {
                 segments: move segments,
                 advance_adjust_em: move advs,
                 center_em: [FiniteF64.from_f64(cx_f), FiniteF64.from_f64(cy_f)],
@@ -715,13 +840,10 @@ pub fn parse_rule_output_value_for_schema(
         return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.type", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.type", "expected string"])))
     }
 
-    if kind != "image" && val.get_view("composition").is_some() {
-        return .Err(err_diag(
-            "INVALID_COMPOSITION",
-            rule_id,
-            "$field_prefix.composition",
-            bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["composition", rule_id.clone(), "composition is only supported when output.type is 'image'"]),
-        ))
+    let composition: Option<Composition> = if val.get_view("composition") is .Some(cv) && (kind == "text" || kind == "url" || kind == "image" || kind == "qr") {
+        .Some(parse_composition_value(cv, kind.clone(), rule_id.clone(), "$field_prefix.composition", schema_version, lang)?)
+    } else {
+        .None
     }
 
     match kind {
@@ -732,8 +854,8 @@ pub fn parse_rule_output_value_for_schema(
             let .Some(s) = vv.as_str() else {
                 return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.value", "expected string"])))
             }
-            let extras = collect_unknown_fields(val, ["type", "value"])
-            .Ok(RuleOutput.Text { value: s, extra_json: move extras })
+            let extras = collect_unknown_fields(val, ["type", "value", "composition"])
+            .Ok(RuleOutput.Text { value: s, composition: move composition, extra_json: move extras })
         },
         "url" => {
             let .Some(vv) = val.get_view("value") else {
@@ -742,8 +864,8 @@ pub fn parse_rule_output_value_for_schema(
             let .Some(s) = vv.as_str() else {
                 return .Err(err_diag("INVALID_SCHEMA", rule_id, "$field_prefix.value", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.value", "expected string"])))
             }
-            let extras = collect_unknown_fields(val, ["type", "value"])
-            .Ok(RuleOutput.Url { value: s, extra_json: move extras })
+            let extras = collect_unknown_fields(val, ["type", "value", "composition"])
+            .Ok(RuleOutput.Url { value: s, composition: move composition, extra_json: move extras })
         },
         "image" => {
             let .Some(pv) = val.get_view("path") else {
@@ -763,16 +885,11 @@ pub fn parse_rule_output_value_for_schema(
             } else {
                 144
             }
-            let comp_opt: Option<ImageComposition> = if val.get_view("composition") is .Some(cv) {
-                .Some(parse_image_composition_value(cv, rule_id.clone(), "$field_prefix.composition", schema_version, lang)?)
-            } else {
-                .None
-            }
             let extras = collect_unknown_fields(val, ["type", "path", "threshold", "composition"])
             .Ok(RuleOutput.Image {
                 path: p,
                 threshold: thresh,
-                composition: move comp_opt,
+                composition: move composition,
                 extra_json: move extras,
             })
         },
@@ -794,8 +911,8 @@ pub fn parse_rule_output_value_for_schema(
             } else {
                 .M
             }
-            let extras = collect_unknown_fields(val, ["type", "value", "ecc"])
-            .Ok(RuleOutput.Qr { value: s, ecc, extra_json: move extras })
+            let extras = collect_unknown_fields(val, ["type", "value", "ecc", "composition"])
+            .Ok(RuleOutput.Qr { value: s, ecc, composition: move composition, extra_json: move extras })
         },
         _ => .Err(err_diag("INVALID_OUTPUT_TYPE", rule_id, "$field_prefix.type", bglyph.i18n.fmt(lang, "err.json_parse", ["$field_prefix.type", "expected text, url, image, or qr"]))),
     }
@@ -807,7 +924,7 @@ pub fn parse_rule_output_value(
     field_prefix: str,
     lang: bglyph.i18n.Lang,
 ) -> Result<RuleOutput, Diagnostic> {
-    parse_rule_output_value_for_schema(val, rule_id, field_prefix, 3, lang)
+    parse_rule_output_value_for_schema(val, rule_id, field_prefix, MAX_SCHEMA_VERSION, lang)
 }
 
 pub fn parse_rule_value_for_schema(
@@ -856,7 +973,7 @@ pub fn parse_rule_value_for_schema(
 }
 
 pub fn parse_rule_value(val: view std.json.Value, idx_label: str, lang: bglyph.i18n.Lang) -> Result<Rule, Diagnostic> {
-    parse_rule_value_for_schema(val, idx_label, 3, lang)
+    parse_rule_value_for_schema(val, idx_label, MAX_SCHEMA_VERSION, lang)
 }
 
 pub fn parse_attachment_value_with_policy(
@@ -998,7 +1115,7 @@ pub fn parse_attachment_value(
 
 /// Parses `project.json` text strictly per schemaVersion 1, 2, or 3 while preserving non-secret unknown fields.
 pub fn parse_project_json(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<Project, Diagnostic> {
-    parse_project_json_with_max_schema(text, source_name, 3, lang)
+    parse_project_json_with_max_schema(text, source_name, MAX_SCHEMA_VERSION, lang)
 }
 
 pub fn parse_project_json_with_max_schema(
@@ -1191,7 +1308,7 @@ pub fn write_clean_json_num(mut w: std.json.Writer, f: FiniteF64) {
     }
 }
 
-pub fn write_image_composition_json(mut w: std.json.Writer, c: view ImageComposition) {
+pub fn write_composition_json(mut w: std.json.Writer, c: view Composition) {
     w.object { mut w =>
         match c {
             .Slices { segments, weights, extra_json } => {
@@ -1210,14 +1327,19 @@ pub fn write_image_composition_json(mut w: std.json.Writer, c: view ImageComposi
                     let _ = try w.field_raw(ex.0, ex.1)
                 }
             },
-            .Overlay { segments, seed, polarity, width_em, extra_json } => {
+            .Overlay { segments, algorithm, seed, polarity, width_em, extra_json } => {
                 w.field_str("mode", "overlay")
+                if algorithm is .Some(alg) {
+                    w.field_str("algorithm", alg.as_str())
+                }
                 w.key("segments")
                 w.array { mut w =>
                     for seg in segments { w.str(seg) }
                 }
                 w.field_u64("seed", seed.to_u64())
-                w.field_str("polarity", polarity.as_str())
+                if polarity is .Some(pol) {
+                    w.field_str("polarity", pol.as_str())
+                }
                 if width_em is .Some(we) {
                     w.key("widthEm")
                     write_clean_json_num(mut w, we)
@@ -1252,19 +1374,28 @@ pub fn write_image_composition_json(mut w: std.json.Writer, c: view ImageComposi
     }
 }
 
+priv fn write_composition_field(mut w: std.json.Writer, composition: view Option<Composition>) {
+    if composition is .Some(comp) {
+        w.key("composition")
+        write_composition_json(mut w, comp)
+    }
+}
+
 pub fn write_rule_output_json(mut w: std.json.Writer, o: view RuleOutput) {
     w.object { mut w =>
         match o {
-            .Text { value, extra_json } => {
+            .Text { value, composition, extra_json } => {
                 w.field_str("type", "text")
                 w.field_str("value", value)
+                write_composition_field(mut w, composition)
                 for ex in extra_json {
                     let _ = try w.field_raw(ex.0, ex.1)
                 }
             },
-            .Url { value, extra_json } => {
+            .Url { value, composition, extra_json } => {
                 w.field_str("type", "url")
                 w.field_str("value", value)
+                write_composition_field(mut w, composition)
                 for ex in extra_json {
                     let _ = try w.field_raw(ex.0, ex.1)
                 }
@@ -1273,18 +1404,16 @@ pub fn write_rule_output_json(mut w: std.json.Writer, o: view RuleOutput) {
                 w.field_str("type", "image")
                 w.field_str("path", path)
                 w.field_u64("threshold", threshold.to_u64())
-                if composition is .Some(comp) {
-                    w.key("composition")
-                    write_image_composition_json(mut w, comp)
-                }
+                write_composition_field(mut w, composition)
                 for ex in extra_json {
                     let _ = try w.field_raw(ex.0, ex.1)
                 }
             },
-            .Qr { value, ecc, extra_json } => {
+            .Qr { value, ecc, composition, extra_json } => {
                 w.field_str("type", "qr")
                 w.field_str("value", value)
                 w.field_str("ecc", ecc.as_str())
+                write_composition_field(mut w, composition)
                 for ex in extra_json {
                     let _ = try w.field_raw(ex.0, ex.1)
                 }
@@ -1307,33 +1436,37 @@ pub fn write_rule_json(mut w: std.json.Writer, r: view Rule) {
 }
 
 pub fn rule_output_has_composition(o: view RuleOutput) -> bool {
-    match o {
-        .Image { composition, .. } => composition.is_some(),
-        _ => false,
-    }
+    o.composition_view().is_some()
 }
 
-pub fn project_has_composition_rules(proj: view Project) -> bool {
-    for r in proj.rules {
-        if rule_output_has_composition(r.output) {
-            return true
-        }
-    }
-    false
+/// Oldest `schemaVersion` that can store the output:
+/// - `1` standard drawing of any output
+/// - `3` images drawn with a composition
+/// - `4` text, URLs, and QR codes drawn with a composition, or an explicit overlay `algorithm`
+pub fn rule_output_schema_version(o: view RuleOutput) -> u64 {
+    let .Some(comp) = o.composition_view() else { return 1 }
+    let .Image { .. } = o else { return 4 }
+    if comp is .Overlay { algorithm: .Some(_), .. } { 4 } else { 3 }
 }
 
-/// Computes the effective project `schemaVersion`:
-/// - `3` if `proj.schema_version >= 3` or any rule configures `output.composition`
-/// - `2` if `proj.schema_version >= 2` or any attachment sets `protection: "passphrase"`
-/// - `1` for legacy v1 projects using neither protected attachments nor multi-segment composition
+/// Oldest `schemaVersion` that can store every rule, disabled ones included.
+pub fn rules_schema_version(rules: [Rule]) -> u64 {
+    let v: u64 = 1
+    for r in rules {
+        v = std.num.max<u64>(v, rule_output_schema_version(r.output))
+    }
+    v
+}
+
+/// The `schemaVersion` a project is saved with: never lower than the version it was loaded with, and
+/// raised only as far as its rules (see `rule_output_schema_version`) and protected attachments
+/// (`2`) need.
 pub fn effective_project_schema_version(proj: view Project) -> u64 {
-    if proj.schema_version >= 3 || project_has_composition_rules(proj) {
-        return 3
-    }
-    if proj.schema_version >= 2 || project_has_protected_attachments(proj) {
-        return 2
-    }
-    1
+    let v = std.num.max<u64>(
+        std.num.clamp<u64>(proj.schema_version, 1, MAX_SCHEMA_VERSION),
+        rules_schema_version(proj.rules),
+    )
+    if v < 2 && project_has_protected_attachments(proj) { 2 } else { v }
 }
 
 pub fn project_has_protected_attachments(proj: view Project) -> bool {

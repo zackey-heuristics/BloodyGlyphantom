@@ -8,11 +8,23 @@ priv struct Seg2D {
     y1: f64
 }
 
+/// A point of a glyph's outline as the font stores it; curves pass between points that are off the curve.
 @derive(Copy)
-priv struct PtFlag {
-    x: f64
-    y: f64
-    on_curve: bool
+pub struct PtFlag {
+    pub x: f64
+    pub y: f64
+    pub on_curve: bool
+}
+
+/// Maps glyph coordinates to drawing coordinates: `x' = xx * x + xy * y + dx`, `y' = yx * x + yy * y + dy`.
+@derive(Copy)
+pub struct Affine {
+    pub xx: f64
+    pub xy: f64
+    pub yx: f64
+    pub yy: f64
+    pub dx: f64
+    pub dy: f64
 }
 
 @derive(Copy)
@@ -151,68 +163,64 @@ priv fn emit_quad_bezier(
     }
 }
 
-priv fn append_glyph_segments(
-    ttf: [u8],
-    loca_off: u64,
-    loca_len: u64,
+/// Collects the outline of a glyph, composite glyphs included, as contours of the points stored in the
+/// font. A damaged glyph contributes the parts read before the damage.
+pub fn append_glyph_contours(
+    glyf: [u8],
+    loca: [u8],
     loc_fmt: i16,
-    glyf_off: u64,
-    glyf_len: u64,
     num_glyphs: u16,
     gid: u16,
-    pen_x: f64,
-    baseline_y: f64,
-    scale_x: f64,
-    scale_y: f64,
+    m: Affine,
     depth: u32,
-    mut segs: Vec<Seg2D>,
+    mut out: Vec<Vec<PtFlag>>,
 ) {
     if depth > 5 || gid >= num_glyphs { return }
     let g_idx = gid.to_u64()
     let g0: u64 = if loc_fmt == 0 {
-        if (g_idx + 1) * 2 >= loca_len { return }
-        u16_be(ttf, loca_off + g_idx * 2).to_u64() * 2
+        if (g_idx + 1) * 2 >= loca.len() { return }
+        u16_be(loca, g_idx * 2).to_u64() * 2
     } else {
-        if (g_idx + 1) * 4 >= loca_len { return }
-        u32_be(ttf, loca_off + g_idx * 4).to_u64()
+        if (g_idx + 1) * 4 >= loca.len() { return }
+        u32_be(loca, g_idx * 4).to_u64()
     }
     let g1: u64 = if loc_fmt == 0 {
-        u16_be(ttf, loca_off + (g_idx + 1) * 2).to_u64() * 2
+        u16_be(loca, (g_idx + 1) * 2).to_u64() * 2
     } else {
-        u32_be(ttf, loca_off + (g_idx + 1) * 4).to_u64()
+        u32_be(loca, (g_idx + 1) * 4).to_u64()
     }
-    if g0 >= g1 || g1 > glyf_len || g0 + 10 > glyf_len {
+    if g0 >= g1 || g1 > glyf.len() || g0 + 10 > glyf.len() {
         return
     }
 
-    let base = glyf_off + g0
-    let n_contours = i16_be(ttf, base)
+    let base = g0
+    let n_contours = i16_be(glyf, base)
     if n_contours == 0 {
         return
     }
 
     if n_contours > 0 {
         let nc = n_contours.to_u64()
-        if base + 10 + nc * 2 + 2 > glyf_off + g1 { return }
+        if base + 10 + nc * 2 + 2 > g1 { return }
         let end_pts: Vec<u64> = Vec.with_capacity(nc)
         for c in 0..nc {
-            end_pts.push(u16_be(ttf, base + 10 + c * 2).to_u64())
+            end_pts.push(u16_be(glyf, base + 10 + c * 2).to_u64())
         }
         let total_pts = end_pts[nc - 1] + 1
         if total_pts == 0 || total_pts > 32768 { return }
 
-        let insn_len = u16_be(ttf, base + 10 + nc * 2).to_u64()
+        let insn_len = u16_be(glyf, base + 10 + nc * 2).to_u64()
         let cur = base + 10 + nc * 2 + 2 + insn_len
-        let lim = glyf_off + g1
+        let lim = g1
         if cur > lim { return }
 
         let flags: Vec<u8> = Vec.with_capacity(total_pts)
         while flags.len() < total_pts && cur < lim {
-            let f = ttf[cur]
+            let f = glyf[cur]
             cur += 1
             flags.push(f)
             if (f & 0x08) != 0 && cur < lim {
-                let rep = ttf[cur].to_u64()
+                let rep = glyf[cur].to_u64()
                 cur += 1
                 for _ in 0..rep {
                     if flags.len() < total_pts {
@@ -229,12 +237,12 @@ priv fn append_glyph_segments(
             let f = flags[i]
             if (f & 0x02) != 0 {
                 if cur >= lim { return }
-                let dx = ttf[cur].to_i32()
+                let dx = glyf[cur].to_i32()
                 cur += 1
                 acc_x += if (f & 0x10) != 0 { dx } else { -dx }
             } else if (f & 0x10) == 0 {
                 if cur + 2 > lim { return }
-                acc_x += i16_be(ttf, cur).to_i32()
+                acc_x += i16_be(glyf, cur).to_i32()
                 cur += 2
             }
             xs.push(acc_x)
@@ -246,12 +254,12 @@ priv fn append_glyph_segments(
             let f = flags[i]
             if (f & 0x04) != 0 {
                 if cur >= lim { return }
-                let dy = ttf[cur].to_i32()
+                let dy = glyf[cur].to_i32()
                 cur += 1
                 acc_y += if (f & 0x20) != 0 { dy } else { -dy }
             } else if (f & 0x20) == 0 {
                 if cur + 2 > lim { return }
-                acc_y += i16_be(ttf, cur).to_i32()
+                acc_y += i16_be(glyf, cur).to_i32()
                 cur += 2
             }
             ys.push(acc_y)
@@ -266,122 +274,187 @@ priv fn append_glyph_segments(
             }
             let cnt_len = end_pt - start_pt + 1
             if cnt_len >= 2 {
-                // Expand implied midpoints between consecutive off-curve points
-                let raw_pts: Vec<PtFlag> = Vec.with_capacity(cnt_len)
+                let pts: Vec<PtFlag> = Vec.with_capacity(cnt_len)
                 for p in start_pt..=end_pt {
-                    raw_pts.push(PtFlag {
-                        x: pen_x + xs[p].to_f64() * scale_x,
-                        y: baseline_y - ys[p].to_f64() * scale_y,
+                    let px = xs[p].to_f64()
+                    let py = ys[p].to_f64()
+                    pts.push(PtFlag {
+                        x: m.dx + (px * m.xx + py * m.xy),
+                        y: m.dy + (px * m.yx + py * m.yy),
                         on_curve: (flags[p] & 0x01) != 0,
                     })
                 }
-
-                let exp: Vec<PtFlag> = Vec.with_capacity(cnt_len * 2)
-                for idx in 0..raw_pts.len() {
-                    let cur_p = raw_pts[idx]
-                    let next_p = raw_pts[(idx + 1) % raw_pts.len()]
-                    exp.push(cur_p)
-                    if !cur_p.on_curve && !next_p.on_curve {
-                        exp.push(PtFlag {
-                            x: (cur_p.x + next_p.x) * 0.5,
-                            y: (cur_p.y + next_p.y) * 0.5,
-                            on_curve: true,
-                        })
-                    }
-                }
-
-                // Ensure first point is on-curve
-                let first_on_opt: Option<u64> = .None
-                for idx in 0..exp.len() {
-                    if exp[idx].on_curve {
-                        first_on_opt = .Some(idx)
-                        break
-                    }
-                }
-                let start_on = first_on_opt ?? 0u64
-                let en = exp.len()
-                let step_i: u64 = 0
-                while step_i < en {
-                    let p0 = exp[(start_on + step_i) % en]
-                    let p1 = exp[(start_on + step_i + 1) % en]
-                    if p1.on_curve {
-                        if p0.x != p1.x || p0.y != p1.y {
-                            segs.push(Seg2D { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y })
-                        }
-                        step_i += 1
-                    } else {
-                        let p2 = exp[(start_on + step_i + 2) % en]
-                        emit_quad_bezier(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, mut segs)
-                        step_i += 2
-                    }
-                }
+                out.push(move pts)
             }
             start_pt = end_pt + 1
         }
     } else {
         // Composite glyph (`numberOfContours < 0`)
+        let first_own = out.len()
         let cur = base + 10
-        let lim = glyf_off + g1
+        let lim = g1
         let more = true
         while more && cur + 4 <= lim {
-            let cflags = u16_be(ttf, cur)
-            let sub_gid = u16_be(ttf, cur + 2)
+            let cflags = u16_be(glyf, cur)
+            let sub_gid = u16_be(glyf, cur + 2)
             cur += 4
-            let dx_f: f64 = 0.0
-            let dy_f: f64 = 0.0
-            if (cflags & 0x0001) != 0 {
-                if cur + 4 > lim { break }
-                if (cflags & 0x0002) != 0 {
-                    dx_f = i16_be(ttf, cur).to_f64()
-                    dy_f = i16_be(ttf, cur + 2).to_f64()
-                }
-                cur += 4
+            let args_are_words = (cflags & 0x0001) != 0
+            let args_are_offsets = (cflags & 0x0002) != 0
+            let arg_len: u64 = if args_are_words { 4 } else { 2 }
+            if cur + arg_len > lim { break }
+            let dx: f64 = 0.0
+            let dy: f64 = 0.0
+            let parent_pt: u64 = 0
+            let child_pt: u64 = 0
+            if args_are_offsets {
+                dx = if args_are_words { i16_be(glyf, cur).to_f64() } else { glyf[cur].to_i8().to_f64() }
+                dy = if args_are_words { i16_be(glyf, cur + 2).to_f64() } else { glyf[cur + 1].to_i8().to_f64() }
             } else {
-                if cur + 2 > lim { break }
-                if (cflags & 0x0002) != 0 {
-                    let b0 = ttf[cur].to_i8().to_f64()
-                    let b1 = ttf[cur + 1].to_i8().to_f64()
-                    dx_f = b0
-                    dy_f = b1
-                }
-                cur += 2
+                parent_pt = if args_are_words { u16_be(glyf, cur).to_u64() } else { glyf[cur].to_u64() }
+                child_pt = if args_are_words { u16_be(glyf, cur + 2).to_u64() } else { glyf[cur + 1].to_u64() }
             }
-            let sx = scale_x
-            let sy = scale_y
+            cur += arg_len
+
+            // The component's own scale: x' = xx * x + xy * y, y' = yx * x + yy * y
+            let xx: f64 = 1.0
+            let yx: f64 = 0.0
+            let xy: f64 = 0.0
+            let yy: f64 = 1.0
             if (cflags & 0x0008) != 0 {
                 if cur + 2 > lim { break }
-                let s = i16_be(ttf, cur).to_f64() / 16384.0
-                sx *= s
-                sy *= s
+                xx = i16_be(glyf, cur).to_f64() / 16384.0
+                yy = xx
                 cur += 2
             } else if (cflags & 0x0040) != 0 {
                 if cur + 4 > lim { break }
-                sx *= i16_be(ttf, cur).to_f64() / 16384.0
-                sy *= i16_be(ttf, cur + 2).to_f64() / 16384.0
+                xx = i16_be(glyf, cur).to_f64() / 16384.0
+                yy = i16_be(glyf, cur + 2).to_f64() / 16384.0
                 cur += 4
             } else if (cflags & 0x0080) != 0 {
                 if cur + 8 > lim { break }
-                sx *= i16_be(ttf, cur).to_f64() / 16384.0
-                sy *= i16_be(ttf, cur + 6).to_f64() / 16384.0
+                xx = i16_be(glyf, cur).to_f64() / 16384.0
+                yx = i16_be(glyf, cur + 2).to_f64() / 16384.0
+                xy = i16_be(glyf, cur + 4).to_f64() / 16384.0
+                yy = i16_be(glyf, cur + 6).to_f64() / 16384.0
                 cur += 8
             }
-            append_glyph_segments(
-                ttf,
-                loca_off,
-                loca_len,
+            let first_new = out.len()
+            append_glyph_contours(
+                glyf,
+                loca,
                 loc_fmt,
-                glyf_off,
-                glyf_len,
                 num_glyphs,
                 sub_gid,
-                pen_x + dx_f * scale_x,
-                baseline_y - dy_f * scale_y,
-                sx,
-                sy,
+                Affine {
+                    xx: m.xx * xx + m.xy * yx,
+                    xy: m.xx * xy + m.xy * yy,
+                    yx: m.yx * xx + m.yy * yx,
+                    yy: m.yx * xy + m.yy * yy,
+                    dx: m.dx + (dx * m.xx + dy * m.xy),
+                    dy: m.dy + (dx * m.yx + dy * m.yy),
+                },
                 depth + 1,
-                mut segs,
+                mut out,
             )
+            if !args_are_offsets {
+                // Move the component so that its point `child_pt` lands on point `parent_pt` drawn so far
+                if nth_point(out.view_of()[first_own..first_new], parent_pt) is .Some(want)
+                    && nth_point(out.view_of()[first_new..out.len()], child_pt) is .Some(have) {
+                    for ci in first_new..out.len() {
+                        for pi in 0..out[ci].len() {
+                            let p = out[ci][pi]
+                            out[ci][pi] = PtFlag { x: p.x + (want.x - have.x), y: p.y + (want.y - have.y), on_curve: p.on_curve }
+                        }
+                    }
+                }
+            }
             more = (cflags & 0x0020) != 0
+        }
+    }
+}
+
+priv fn nth_point(contours: [Vec<PtFlag>], index: u64) -> Option<PtFlag> {
+    let left = index
+    for c in contours {
+        if left < c.len() { return .Some(c[left]) }
+        left -= c.len()
+    }
+    .None
+}
+
+/// Rewrites a contour so that it starts on the curve and no two off-curve points follow each other.
+pub fn with_implied_points(raw_pts: [PtFlag]) -> Vec<PtFlag> {
+    let exp: Vec<PtFlag> = Vec.with_capacity(raw_pts.len() * 2)
+    for idx in 0..raw_pts.len() {
+        let cur_p = raw_pts[idx]
+        let next_p = raw_pts[(idx + 1) % raw_pts.len()]
+        exp.push(cur_p)
+        if !cur_p.on_curve && !next_p.on_curve {
+            exp.push(PtFlag {
+                x: (cur_p.x + next_p.x) * 0.5,
+                y: (cur_p.y + next_p.y) * 0.5,
+                on_curve: true,
+            })
+        }
+    }
+    let start_on: u64 = 0
+    for idx in 0..exp.len() {
+        if exp[idx].on_curve {
+            start_on = idx
+            break
+        }
+    }
+    let out: Vec<PtFlag> = Vec.with_capacity(exp.len())
+    for idx in 0..exp.len() {
+        out.push(exp[(start_on + idx) % exp.len()])
+    }
+    out
+}
+
+priv fn append_glyph_segments(
+    ttf: [u8],
+    loca_off: u64,
+    loca_len: u64,
+    loc_fmt: i16,
+    glyf_off: u64,
+    glyf_len: u64,
+    num_glyphs: u16,
+    gid: u16,
+    pen_x: f64,
+    baseline_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    depth: u32,
+    mut segs: Vec<Seg2D>,
+) {
+    let contours: Vec<Vec<PtFlag>> = []
+    append_glyph_contours(
+        ttf[glyf_off..(glyf_off + glyf_len)],
+        ttf[loca_off..(loca_off + loca_len)],
+        loc_fmt,
+        num_glyphs,
+        gid,
+        Affine { xx: scale_x, xy: 0.0, yx: 0.0, yy: -scale_y, dx: pen_x, dy: baseline_y },
+        depth,
+        mut contours,
+    )
+    for c in contours {
+        let exp = with_implied_points(c)
+        let en = exp.len()
+        let step_i: u64 = 0
+        while step_i < en {
+            let p0 = exp[step_i]
+            let p1 = exp[(step_i + 1) % en]
+            if p1.on_curve {
+                if p0.x != p1.x || p0.y != p1.y {
+                    segs.push(Seg2D { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y })
+                }
+                step_i += 1
+            } else {
+                let p2 = exp[(step_i + 2) % en]
+                emit_quad_bezier(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, mut segs)
+                step_i += 2
+            }
         }
     }
 }
@@ -661,7 +734,11 @@ pub fn rasterize_shaped_lines_rgba(
 
     let cur_top = pad
     for li in 0..shaped_lines.len() {
-        let baseline_y = cur_top + std.f64.ceil(asc_px)
+        // Every line is outlined on baseline 0 first: a drawing taller than the font's own ascent moves its
+        // baseline down instead of being cut off at the top of the picture.
+        let line_batches: Vec<ColorBatch> = []
+        let line_top: f64 = -std.f64.ceil(asc_px)
+        let line_bottom: f64 = 0.0
         let pen_x = 0.0
         for sg in shaped_lines[li] {
             let did_colr = false
@@ -676,9 +753,9 @@ pub fn rasterize_shaped_lines_rgba(
                             let lsegs: Vec<Seg2D> = []
                             append_glyph_segments(
                                 ttf, loca_tbl.0, loca_tbl.1, loc_fmt, glyf_tbl.0, glyf_tbl.1,
-                                num_glyphs, lp.layer_gid, pen_x, baseline_y, scale, scale, 0, mut lsegs,
+                                num_glyphs, lp.layer_gid, pen_x, 0.0, scale, scale, 0, mut lsegs,
                             )
-                            push_or_merge_batch(mut batches, lp.rgb, lp.alpha, move lsegs)
+                            push_or_merge_batch(mut line_batches, lp.rgb, lp.alpha, move lsegs)
                         }
                     }
                 }
@@ -687,21 +764,30 @@ pub fn rasterize_shaped_lines_rgba(
                 let gsegs: Vec<Seg2D> = []
                 append_glyph_segments(
                     ttf, loca_tbl.0, loca_tbl.1, loc_fmt, glyf_tbl.0, glyf_tbl.1,
-                    num_glyphs, sg.gid, pen_x, baseline_y, scale, scale, 0, mut gsegs,
+                    num_glyphs, sg.gid, pen_x, 0.0, scale, scale, 0, mut gsegs,
                 )
                 for seg in gsegs {
-                    if seg.x0 < min_norm_x { min_norm_x = seg.x0 }
-                    if seg.x1 < min_norm_x { min_norm_x = seg.x1 }
-                    if seg.x0 > max_norm_x { max_norm_x = seg.x0 }
-                    if seg.x1 > max_norm_x { max_norm_x = seg.x1 }
-                    if seg.y0 + pad > max_seg_y { max_seg_y = seg.y0 + pad }
-                    if seg.y1 + pad > max_seg_y { max_seg_y = seg.y1 + pad }
+                    min_norm_x = std.f64.min(min_norm_x, std.f64.min(seg.x0, seg.x1))
+                    max_norm_x = std.f64.max(max_norm_x, std.f64.max(seg.x0, seg.x1))
+                    line_top = std.f64.min(line_top, std.f64.min(seg.y0, seg.y1))
+                    line_bottom = std.f64.max(line_bottom, std.f64.max(seg.y0, seg.y1))
                 }
-                push_or_merge_batch(mut batches, fg_rgb, 255u8, move gsegs)
+                push_or_merge_batch(mut line_batches, fg_rgb, 255u8, move gsegs)
             }
             pen_x += sg.advance.to_f64() * scale
         }
-        cur_top += std.f64.ceil(asc_px + desc_px) + line_gap_px
+        let line_ascent = std.f64.ceil(-line_top)
+        let raised = line_ascent - std.f64.ceil(asc_px)
+        let baseline_y = cur_top + line_ascent
+        max_seg_y = std.f64.max(max_seg_y + raised, baseline_y + line_bottom + pad)
+        for lb in line_batches {
+            let placed: Vec<Seg2D> = Vec.with_capacity(lb.segs.len())
+            for seg in lb.segs {
+                placed.push(Seg2D { x0: seg.x0, y0: seg.y0 + baseline_y, x1: seg.x1, y1: seg.y1 + baseline_y })
+            }
+            push_or_merge_batch(mut batches, lb.rgb, lb.alpha, move placed)
+        }
+        cur_top += raised + std.f64.ceil(asc_px + desc_px) + line_gap_px
     }
 
     let left_oh = if min_norm_x < 0.0 { std.f64.ceil(-min_norm_x) } else { 0.0 }

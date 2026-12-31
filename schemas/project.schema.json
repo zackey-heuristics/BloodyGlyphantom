@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2, 3]
+      "enum": [1, 2, 3, 4]
     },
     "font": {
       "type": "object",
@@ -41,7 +41,7 @@
     {
       "if": {
         "properties": {
-          "schemaVersion": { "enum": [2, 3] }
+          "schemaVersion": { "enum": [2, 3, 4] }
         },
         "required": ["schemaVersion"]
       },
@@ -74,6 +74,26 @@
                     "required": ["composition"]
                   }
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "const": 3 }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "output": { "$ref": "#/$defs/outputBeforeV4" }
               }
             }
           }
@@ -130,7 +150,8 @@
           "required": ["type", "value"],
           "properties": {
             "type": { "enum": ["text", "url"] },
-            "value": { "type": "string", "minLength": 1 }
+            "value": { "type": "string", "minLength": 1 },
+            "composition": { "$ref": "#/$defs/dottedComposition" }
           },
           "additionalProperties": true
         },
@@ -141,7 +162,7 @@
             "type": { "const": "image" },
             "path": { "type": "string", "minLength": 1 },
             "threshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 144 },
-            "composition": { "$ref": "#/$defs/composition" }
+            "composition": { "$ref": "#/$defs/dottedComposition" }
           },
           "additionalProperties": true
         },
@@ -151,9 +172,55 @@
           "properties": {
             "type": { "const": "qr" },
             "value": { "type": "string", "minLength": 1 },
-            "ecc": { "type": "string", "enum": ["L", "M", "Q", "H"], "default": "M" }
+            "ecc": { "type": "string", "enum": ["L", "M", "Q", "H"], "default": "M" },
+            "composition": { "$ref": "#/$defs/qrComposition" }
           },
           "additionalProperties": true
+        }
+      ]
+    },
+    "outputBeforeV4": {
+      "$comment": "Until version 3 only images have a composition, and an overlay has no algorithm to choose.",
+      "if": {
+        "properties": { "type": { "const": "image" } },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "composition": { "not": { "required": ["algorithm"] } }
+        }
+      },
+      "else": { "not": { "required": ["composition"] } }
+    },
+    "dottedComposition": {
+      "$comment": "Text, URLs, and images: an overlay is a dot pattern (halftone) unless it says otherwise.",
+      "allOf": [
+        { "$ref": "#/$defs/composition" },
+        {
+          "if": {
+            "properties": {
+              "mode": { "const": "overlay" },
+              "algorithm": { "const": "halftone" }
+            },
+            "required": ["mode"]
+          },
+          "then": { "required": ["polarity"] }
+        }
+      ]
+    },
+    "qrComposition": {
+      "$comment": "QR codes: an overlay always shares the dark modules out (partition), so that together they can be read.",
+      "allOf": [
+        { "$ref": "#/$defs/composition" },
+        {
+          "if": {
+            "properties": { "mode": { "const": "overlay" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "properties": { "algorithm": { "const": "partition" } },
+            "not": { "required": ["polarity"] }
+          }
         }
       ]
     },
@@ -178,6 +245,7 @@
           "propertyNames": {
             "not": {
               "enum": [
+                "algorithm",
                 "seed",
                 "polarity",
                 "widthEm",
@@ -201,9 +269,10 @@
         },
         {
           "type": "object",
-          "required": ["mode", "segments", "seed", "polarity"],
+          "required": ["mode", "segments", "seed"],
           "properties": {
             "mode": { "const": "overlay" },
+            "algorithm": { "type": "string", "enum": ["partition", "halftone"] },
             "segments": {
               "type": "array",
               "minItems": 2,
@@ -214,6 +283,11 @@
             "polarity": { "type": "string", "enum": ["light-on-dark", "dark-on-light"] },
             "widthEm": { "type": "number", "exclusiveMinimum": 0, "maximum": 16 }
           },
+          "if": {
+            "properties": { "algorithm": { "const": "partition" } },
+            "required": ["algorithm"]
+          },
+          "then": { "not": { "required": ["polarity"] } },
           "propertyNames": {
             "not": {
               "enum": [
@@ -264,6 +338,7 @@
             "not": {
               "enum": [
                 "weights",
+                "algorithm",
                 "seed",
                 "polarity",
                 "passphrase",

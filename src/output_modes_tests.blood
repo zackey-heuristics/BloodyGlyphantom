@@ -1,0 +1,694 @@
+/// Every output (text, URL, image, QR code) in every drawing mode (standard, slices, overlay, reveal).
+namespace bglyph.gui
+
+const SIXTEEN: str = "examples/06-all-sixteen.json"
+
+/// A QR code of "https://example.com/archive/7", without its margin.
+const REFERENCE_MODULES: [str; 29] = [
+    "11111110101110011011101111111",
+    "10000010101110110000101000001",
+    "10111010000001110010001011101",
+    "10111010101110001100101011101",
+    "10111010010101000001001011101",
+    "10000010010010100001101000001",
+    "11111110101010101010101111111",
+    "00000000111001100100100000000",
+    "10110111010101101111001001011",
+    "00100101011110011111101110001",
+    "10001011011010110100000000110",
+    "11011000100011110010101110001",
+    "11011011101100001101000001100",
+    "11011100110001000111101000111",
+    "11101010011000100111110100111",
+    "00011001001011010010110010010",
+    "10000011110000000011110111010",
+    "00010001000101000000100101110",
+    "10000111001110000000100010100",
+    "00001101110010011111010110100",
+    "01010110111101010100111111100",
+    "00000000101101110110100011111",
+    "11111110100001001011101011010",
+    "10000010100110001010100011011",
+    "10111010010110110110111110101",
+    "10111010110000101111000011010",
+    "10111010100110011111000100101",
+    "10000010010101101000101111010",
+    "11111110101000110101101000010",
+]
+
+priv fn parsed(text: str) -> bglyph.model.Project {
+    match bglyph.model.parse_project_json(text, "test.json", .En) {
+        .Ok(p) => p,
+        .Err(d) => {
+            assert "${d.code} ${d.field} ${d.message}" == "a project that parses"
+            default_empty_project()
+        },
+    }
+}
+
+/// The code and field a broken project is refused with.
+priv fn refusal(text: str) -> (str, str, str) {
+    match bglyph.model.parse_project_json(text, "test.json", .En) {
+        .Ok(_) => ("accepted", "", ""),
+        .Err(d) => (d.code.clone(), d.field.clone(), d.rule_id.clone()),
+    }
+}
+
+priv fn one_rule_json(version: u64, input: str, output: str) -> str {
+    "{\"schemaVersion\":$version,\"font\":{\"family\":\"T\",\"base\":\"assets/BIZUDGothic-Regular.ttf\"},\"rules\":[{\"id\":\"r\",\"enabled\":true,\"input\":\"$input\",\"output\":$output}]}"
+}
+
+priv fn segments_of(r: view bglyph.model.Rule) -> Vec<str> {
+    if r.output.composition_view() is .Some(c) { c.segments_view().to_owned() } else { [r.input.clone()] }
+}
+
+priv fn codes_of(diags: [bglyph.model.Diagnostic]) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in diags { out.push(d.code.clone()) }
+    out
+}
+
+priv fn drawn(font: [u8], segments: [str], px: u32) -> bglyph.platform.RenderedBitmap needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    match bglyph.verify_font.render_segments_zoom_any_rgba(font, segments, px, true, 0xFFFFFF, 0x000000, .None) {
+        .Ok(b) => b,
+        .Err(e) => {
+            assert e == "a drawing"
+            bglyph.platform.RenderedBitmap { width: 0, height: 0, rgba: [] }
+        },
+    }
+}
+
+/// Whether the outermost pixels are all page: nothing is cut off at the edge of the picture.
+priv fn has_clear_border(b: view bglyph.platform.RenderedBitmap) -> bool {
+    let w = b.width.to_u64()
+    let h = b.height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) && b.rgba[(y * w + x) * 4] < 250 { return false }
+        }
+    }
+    true
+}
+
+/// A square between `a` and `b` on both axes; the direction decides whether it is filled or a hole.
+priv fn square(a: i32, b: i32, clockwise: bool) -> Vec<bglyph.contour.PtI32> {
+    let p = bglyph.contour.PtI32 { x: a, y: a }
+    let q = bglyph.contour.PtI32 { x: a, y: b }
+    let r = bglyph.contour.PtI32 { x: b, y: b }
+    let s = bglyph.contour.PtI32 { x: b, y: a }
+    if clockwise { [p, q, r, s] } else { [p, s, r, q] }
+}
+
+priv fn qr_overlay_json(extra: str) -> str {
+    one_rule_json(4, "秘密A1", "{\"type\":\"qr\",\"value\":\"x\",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"秘密\",\"A1\"]$extra}}")
+}
+
+/// A QR code hidden in the character `face`, drawn in the color `ink`.
+priv fn hidden_qr(face: str, ink: str) -> str {
+    "{\"type\":\"qr\",\"value\":\"https://ex.test/7\",\"composition\":{\"mode\":\"reveal\",\"segments\":[\"$face\",\"SCAN\"],\"advanceAdjustEm\":[0,0],\"centerEm\":[0.5,0.38],\"widthEm\":0.75,\"inkColor\":\"$ink\"}}"
+}
+
+priv fn findings(input: str, output: str) -> Vec<str> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    codes_of(bglyph.compiler.validate_project("examples", parsed(one_rule_json(4, input, output)), .En).diagnostics)
+}
+
+test "all sixteen combinations of output and drawing mode work together in one font" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-sixteen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let proj = parsed(std.sys.Fs.read_text(SIXTEEN)?)
+        assert proj.schema_version == 4
+        let seen: Set<str> = Set.new()
+        for r in proj.rules { let _ = seen.insert("${r.output.kind_str()}-${r.output.drawing_mode_str()}") }
+        assert seen.len() == 16
+
+        let dist = tmp.join("dist")?
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        let none = bglyph.attachments.PassphraseMap.empty()
+        assert bglyph.compiler.export_project_distribution_with_passphrases("examples", proj, none, dist.clone(), true, true, limits, .En).is_ok()
+        let rep = bglyph.verify_font.verify_built_fonts_with_passphrases("examples", proj, dist.clone(), none, .En)
+        assert codes_of(rep.diagnostics) == [] || rep.ok
+        assert rep.ok
+        assert rep.license_preserved && rep.ttf_woff2_shaping_equal
+        assert rep.rules_verified_count == 16
+        assert rep.composition_checks.len() == 12
+        assert rep.qr_checks.len() == 4
+        for c in rep.composition_checks {
+            assert c.split_ttf_woff2_equal && c.liga_off_restores_base && c.rendered_effect_verified
+        }
+        for q in rep.qr_checks {
+            assert q.status == "readable"
+            assert q.px_256 && q.px_512 && q.px_1024
+            for s in q.readings {
+                if s.px < 256 { continue }
+                assert s.ttf_joined == .Reads && s.woff2_joined == .Some(.Reads)
+                if q.drawing_mode != "standard" {
+                    assert s.ttf_split == .Some(.Reads) && s.woff2_split == .Some(.Reads)
+                }
+            }
+            // One part alone, the parts in another order, apart, or with another ending show no code
+            for p in q.parts { assert !p.reads }
+            if q.drawing_mode != "standard" { assert q.parts.len() == 5 }
+        }
+        for p in rep.rule_plans {
+            for r in proj.rules {
+                if r.id != p.rule_id { continue }
+                assert p.output_kind == r.output.kind_str()
+                assert p.drawing_mode == r.output.drawing_mode_str()
+            }
+        }
+
+        // No drawing is cut off, whichever way it is typed
+        let ttf = std.sys.Fs.read(std.path.join(dist, "SixteenWays.ttf"))?
+        for r in proj.rules {
+            assert has_clear_border(drawn(ttf, [r.input.clone()], 96))
+            for s in segments_of(r) { assert has_clear_border(drawn(ttf, [s.clone()], 96)) }
+        }
+    }
+}
+
+test "each combination works alone, and leaves other text as the base font draws it" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let all = parsed(std.sys.Fs.read_text(SIXTEEN)?)
+        let base = std.sys.Fs.read("examples/assets/BIZUDGothic-Regular.ttf")?
+        let plain = drawn(base, ["東京の空"], 48)
+        for r in all.rules {
+            let proj = all.clone()
+            proj.rules = [r.clone()]
+            let compiled = match bglyph.compiler.compile_project_ttf("examples", proj, .Ja) {
+                .Ok(c) => c,
+                .Err(d) => { assert codes_of(d) == [r.id.clone()]; return },
+            }
+            let segments = segments_of(r)
+            assert drawn(compiled.ttf_bytes, segments, 96) != drawn(base, segments, 96)
+            assert drawn(compiled.ttf_bytes, ["東京", "空"], 48) == drawn(base, ["東京", "空"], 48)
+            if !segments.contains("の") { assert drawn(compiled.ttf_bytes, ["東京の空"], 48) == plain }
+            // Same project, same bytes
+            let again = match bglyph.compiler.compile_project_ttf("examples", proj, .En) {
+                .Ok(c) => c.ttf_bytes,
+                .Err(_) => { assert false; return },
+            }
+            assert again == compiled.ttf_bytes
+        }
+    }
+}
+
+test "sharing out dark cells gives every one of them to exactly one layer" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        // A known drawing of 424 dark cells is split into 221 and 203 of them by this seed
+        let known: Vec<bool> = []
+        for row in REFERENCE_MODULES {
+            for c in row.chars() { known.push(c == '1') }
+        }
+        let split = bglyph.contour.split_partition(known, 29, 29, 217015)?
+        let dark: u64 = 0
+        let first: u64 = 0
+        let second: u64 = 0
+        for i in 0..known.len() {
+            if known[i] { dark += 1 }
+            if split.layer0[i] { first += 1 }
+            if split.layer1[i] { second += 1 }
+        }
+        assert dark == 424 && first == 221 && second == 203
+
+        let level: Vec<bglyph.qr.QrEcc> = [.L, .M, .Q, .H]
+        let seed: u32 = 1
+        for text in ["A", "https://example.com/archive/7?q=1#top", "旧市庁舎の地下二階、赤い扉の奥にある金庫"] {
+            for e in level {
+                seed = bglyph.contour.next_overlay_seed(seed)
+                let m = bglyph.qr.encode_qr(std.bytes.of_str(text), e)?
+                let c = bglyph.drawing.qr_cells(m, bglyph.qr.QUIET_ZONE_MODULES, false)
+                let l = bglyph.contour.split_partition(c.dark, c.grid_w, c.grid_h, seed)?
+                let same = bglyph.contour.split_partition(c.dark, c.grid_w, c.grid_h, seed)?
+                assert l.layer0 == same.layer0 && l.layer1 == same.layer1
+                for i in 0..c.dark.len() {
+                    assert (l.layer0[i] || l.layer1[i]) == c.dark[i]
+                    assert !(l.layer0[i] && l.layer1[i])
+                }
+                // Both layers sit on the same grid lines, the second one shifted by the first advance
+                let placed = bglyph.contour.place_overlay_layers(move l, .Some(1.3), 1.0, 2048, 1802, -246)?
+                assert placed.origin0_x - placed.origin1_x == placed.plane0.advance_width.to_i32()
+                assert placed.plane0.advance_width > 0 && placed.plane1.advance_width > 0
+            }
+        }
+    }
+}
+
+test "cutting a drawing keeps its area and draws no edge through its open parts" {
+    // A ring: the hole must stay open where the cut passes through it
+    let ring = [square(0, 1000, true), square(200, 800, false)]
+    let parts = bglyph.contour.slice_polygons(ring, [0, 500, 700, 1000])?
+    let area: i64 = 0
+    for part in parts {
+        let w = part.advance_width.to_i32()
+        for c in part.contours {
+            for i in 0..c.len() {
+                let a = c[i]
+                let b = c[(i + 1) % c.len()]
+                area += a.x.to_i64() * b.y.to_i64() - b.x.to_i64() * a.y.to_i64()
+                let on_cut = a.x == b.x && (a.x == 0 || a.x.to_i32() == w)
+                let low = std.num.min<i16>(a.y, b.y)
+                let high = std.num.max<i16>(a.y, b.y)
+                // An edge on a cut line inside the ring covers ink only, never the hole
+                if on_cut && w != 1000 && low < 800 && high > 200 { assert part.contours.len() > 0 && (low == 0 && high == 1000) }
+            }
+        }
+    }
+    assert (if area < 0 { -area } else { area }) == 2 * (1000 * 1000 - 600 * 600)
+    assert parts[0].advance_width == 500 && parts[1].advance_width == 200 && parts[2].advance_width == 300
+}
+
+test "version 4 is only asked for where it is needed, and mistakes are named with rule and field" {
+    provide { std.sys.Host } {
+        for name in ["01-slices", "02-overlay", "03-reveal", "04-etch", "05-custom-keyhole"] {
+            let text = std.sys.Fs.read_text("examples/$name.json")?
+            let p = parsed(text)
+            assert p.schema_version == 3
+            assert bglyph.model.effective_project_schema_version(p) == 3
+            assert parsed(bglyph.model.encode_project_pretty(p)) == p
+        }
+        let sixteen = parsed(std.sys.Fs.read_text(SIXTEEN)?)
+        assert parsed(bglyph.model.encode_project_pretty(sixteen)) == sixteen
+        assert parsed(bglyph.model.encode_project_compact(sixteen)) == sixteen
+        for r in sixteen.rules {
+            let one = sixteen.clone()
+            one.rules = [r.clone()]
+            one.schema_version = 1
+            let needed: u64 = if r.output.composition_view().is_none() { 1 } else if r.output.kind_str() == "image" { 3 } else { 4 }
+            assert bglyph.model.effective_project_schema_version(one) == needed
+        }
+
+        let comp = "{\"mode\":\"slices\",\"segments\":[\"秘密\",\"A1\"]}"
+        let at = "rules[0].output.composition"
+        for v in [1u64, 2u64, 3u64] {
+            assert refusal(one_rule_json(v, "秘密A1", "{\"type\":\"text\",\"value\":\"x\",\"composition\":$comp}")) == ("INVALID_COMPOSITION", at.clone(), "r")
+        }
+        assert refusal(qr_overlay_json(",\"seed\":1")).0 == "accepted"
+        assert refusal(qr_overlay_json(",\"seed\":1,\"algorithm\":\"partition\"")).0 == "accepted"
+        assert refusal(qr_overlay_json("")) == ("MISSING_FIELD", "$at.seed", "r")
+        assert refusal(qr_overlay_json(",\"seed\":1,\"algorithm\":\"halftone\"")) == ("INVALID_OVERLAY_ALGORITHM", "$at.algorithm", "r")
+        assert refusal(qr_overlay_json(",\"seed\":1,\"algorithm\":\"stripes\"")) == ("INVALID_OVERLAY_ALGORITHM", "$at.algorithm", "r")
+        assert refusal(qr_overlay_json(",\"seed\":1,\"polarity\":\"light-on-dark\"")) == ("INVALID_COMPOSITION_ARG", "$at.polarity", "r")
+        assert refusal(qr_overlay_json(",\"seed\":1,\"seed\":2")).0 != "accepted"
+        assert refusal(qr_overlay_json(",\"seed\":1,\"password\":\"x\"")).0 != "accepted"
+        assert refusal(qr_overlay_json(",\"seed\":1,\"weights\":[1,1]")) == ("INVALID_COMPOSITION_ARG", "$at.weights", "r")
+        // Fields nobody knows yet survive
+        let noted = parsed(qr_overlay_json(",\"seed\":1,\"note\":{\"by\":\"me\"}"))
+        assert bglyph.model.encode_project_compact(noted).contains("\"note\":{\"by\":\"me\"}")
+        assert refusal(one_rule_json(3, "秘密A1", "{\"type\":\"image\",\"path\":\"a.png\",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"秘密\",\"A1\"],\"seed\":1,\"algorithm\":\"partition\"}}")) == ("SCHEMA_OVERLAY_ALGORITHM_REQUIRES_V4", "$at.algorithm", "r")
+    }
+}
+
+test "the published JSON schemas name the versions, modes and algorithms the program accepts" {
+    provide { std.sys.Host } {
+        let versions = "[1"
+        for v in 2..=bglyph.model.MAX_SCHEMA_VERSION { versions.push(", $v") }
+        for name in ["project", "changes", "proposal"] {
+            let schema = std.sys.Fs.read_text("schemas/$name.schema.json")?
+            let _ = std.json.decode<std.json.Value>(schema)?
+            assert schema.contains("\"enum\": $versions]")
+        }
+        let text = std.sys.Fs.read_text("schemas/project.schema.json")?
+        for word in ["slices", "overlay", "reveal", "partition", "halftone"] { assert text.contains("\"$word\"") }
+    }
+}
+
+test "rules may share a covering character only when it does exactly the same in both" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let proj = parsed(std.sys.Fs.read_text(SIXTEEN)?)
+        let ok = bglyph.compiler.validate_project("examples", proj, .En)
+        assert !bglyph.model.has_errors(ok.diagnostics)
+
+        let clash = proj.clone()
+        for i in 0..clash.rules.len() {
+            if clash.rules[i].id != "qr-reveal" { continue }
+            let text = bglyph.model.encode_project_compact(clash)
+            assert text.contains("\"SCAN\"],\"advanceAdjustEm\":[0,0]")
+            clash = parsed(text.replace("\"SCAN\"],\"advanceAdjustEm\":[0,0]", "\"SCAN\"],\"advanceAdjustEm\":[0.1,0]"))
+        }
+        let bad = bglyph.compiler.validate_project("examples", clash, .En)
+        let named = false
+        for d in bad.diagnostics {
+            if d.code == "SEGMENT_CONFLICT" && d.message.contains("qr-reveal") && d.message.contains("■") { named = true }
+        }
+        assert named
+
+        // Switched off, the same rule is no trouble and draws nothing
+        for i in 0..clash.rules.len() {
+            if clash.rules[i].id == "qr-reveal" { clash.rules[i].enabled = false }
+        }
+        assert !bglyph.model.has_errors(bglyph.compiler.validate_project("examples", clash, .En).diagnostics)
+        let font = match bglyph.compiler.compile_project_ttf("examples", clash, .En) {
+            .Ok(c) => c.ttf_bytes,
+            .Err(_) => { assert false; return },
+        }
+        let base = std.sys.Fs.read("examples/assets/BIZUDGothic-Regular.ttf")?
+        assert drawn(font, ["SCAN"], 64) == drawn(base, ["SCAN"], 64)
+    }
+}
+
+test "unreadable, oversized and uncovered drawings are reported instead of being cut or redrawn otherwise" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let long = "https://example.com/"
+        for _ in 0..40u64 { long.push("abcdefghij/") }
+        let overlay = ",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"検索\",\"A1\"],\"seed\":1,\"polarity\":\"light-on-dark\",\"widthEm\":4}"
+        assert findings("検索A1", "{\"type\":\"url\",\"value\":\"$long\"$overlay}").contains("OUTPUT_TEXT_TOO_LONG")
+        let medium = long[0..130]
+        assert findings("検索A1", "{\"type\":\"url\",\"value\":\"$medium\"$overlay}").contains("OVERLAY_TEXT_TOO_FINE")
+        assert !findings("検索A1", "{\"type\":\"url\",\"value\":\"https://ex.test/7\"$overlay}").contains("OVERLAY_TEXT_TOO_FINE")
+
+        let solid = findings("■SCAN", hidden_qr("■", "#FFFFFF"))
+        assert !solid.contains("REVEAL_QR_NOT_COVERED") && !solid.contains("REVEAL_QR_LOW_CONTRAST")
+        assert findings("□SCAN", hidden_qr("□", "#FFFFFF")).contains("REVEAL_QR_NOT_COVERED")
+        assert findings("■SCAN", hidden_qr("■", "#444444")).contains("REVEAL_QR_LOW_CONTRAST")
+        // The words must be exactly what is typed
+        assert bglyph.model.has_errors(bglyph.compiler.validate_project(
+            "examples", parsed(one_rule_json(4, "■SCAM", hidden_qr("■", "#FFFFFF"))), .En,
+        ).diagnostics)
+    }
+}
+
+/// One input per combination, made of two words that are not used by any other combination.
+const INPUTS: [str; 16] = [
+    "灯台A1", "検索B2", "記録C3", "金庫D4", "資料E5", "書庫F6", "照会G7", "倉庫H8",
+    "再生I9", "通報J1", "地下K2", "監視L3", "照合M4", "北館N5", "市庁O6", "暗号P7",
+]
+
+priv fn preview_now(mut s: GuiState) needs { std.sys.Fs, std.sys.Process, bglyph.platform.PlatformSys } {
+    let .Some(job) = take_pending_preview_job(mut s) else { return }
+    let ctx = move s.sync_worker_ctx
+    let res = execute_preview_job(mut ctx, job)
+    s.sync_worker_ctx = move ctx
+    let _ = apply_preview_result(mut s, move res)
+}
+
+/// Works out a QR check to its end and counts the steps, as the worker does between other jobs.
+priv fn read_qr_now(mut s: GuiState) -> u64 needs { std.sys.Fs, std.sys.Process, bglyph.platform.PlatformSys } {
+    let steps: u64 = 0
+    let next = take_pending_qr_read_job(mut s)
+    while next is .Some(_) {
+        let taken = move next
+        next = .None
+        let .Some(job) = taken else { break }
+        let ctx = move s.sync_worker_ctx
+        let (rep, more) = execute_qr_read_step(mut ctx, move job)
+        s.sync_worker_ctx = move ctx
+        let _ = apply_qr_read_report(mut s, move rep)
+        next = move more
+        steps += 1
+    }
+    steps
+}
+
+/// A project folder with the files the examples use.
+priv fn project_folder(dir: str) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.make_dir_all(bglyph.model.host_join(dir.clone(), "assets"))).is_ok()
+    for name in ["BIZUDGothic-Regular.ttf", "OFL.txt", "tape.png", "031.png", "keyhole.png"] {
+        assert (try std.sys.Fs.copy_file("examples/assets/$name", "$dir/assets/$name")).is_ok()
+    }
+}
+
+test "the editor creates, switches, saves and reloads all sixteen combinations" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-sixteen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("made")?
+        project_folder(dir.clone())
+        let path = bglyph.model.host_join(dir.clone(), "project.json")
+        let empty = "{\"schemaVersion\":1,\"font\":{\"family\":\"Made\",\"base\":\"assets/BIZUDGothic-Regular.ttf\"},\"rules\":[]}"
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(empty))?
+
+        let s = init_gui_state(.Some(path.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .ViewportChanged { w: 1240.0, h: 800.0 }, mut cmds)
+        for kind in 0..4u64 {
+            for mode in 0..4u64 {
+                let ix = kind * 4 + mode
+                gui_update(mut s, .AddRule, mut cmds)
+                assert s.selected_rule_idx == ix
+                gui_update(mut s, .SetRuleInput { text: INPUTS[ix] }, mut cmds)
+                gui_update(mut s, .SetRuleOutputKind { kind_idx: kind }, mut cmds)
+                if kind == 2 { gui_update(mut s, .SetRuleImagePath { text: "assets/tape.png" }, mut cmds) }
+                gui_update(mut s, .SetRuleDrawingMode { mode_idx: mode }, mut cmds)
+                let out = s.project.rules[ix].output.clone()
+                assert rule_output_kind_index(out) == kind && drawing_mode_index(out) == mode
+                if mode == 2 {
+                    assert out.overlay_algorithm() == .Some(if kind == 3 { bglyph.model.OverlayAlgorithm.Partition } else { bglyph.model.OverlayAlgorithm.Halftone })
+                }
+                preview_now(mut s)
+                assert s.compile_error_msg == ""
+                assert s.cached_ttf_bytes.is_some()
+            }
+        }
+        // The preview never packs a web font
+        assert s.perf_stats.woff2_builds == 0
+        assert !bglyph.model.has_errors(s.diagnostics)
+
+        // Save, read back, save elsewhere: the same project every time
+        gui_update(mut s, .SaveProject, mut cmds)
+        let saved = parsed(std.sys.Fs.read_text(path.clone())?)
+        assert saved.schema_version == 4
+        assert saved.rules == s.project.rules
+        let again = init_gui_state(.Some(path), .Some(.En))
+        assert again.project == saved
+        let copy_path = bglyph.model.host_join(tmp.join("copy")?, "project.json")
+        save_project_as_in_state(mut s, copy_path.clone())
+        assert parsed(std.sys.Fs.read_text(copy_path)?).rules == saved.rules
+
+        // Every step can be undone and redone
+        gui_update(mut s, .UndoEdit, mut cmds)
+        assert drawing_mode_index(s.project.rules[15].output) != 3
+        gui_update(mut s, .RedoEdit, mut cmds)
+        assert s.project.rules == saved.rules
+    }
+}
+
+test "trying other outputs and drawing modes loses nothing that was set before" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let s = init_gui_state(.Some("examples/06-all-sixteen.json"), .Some(.En))
+        let cmds = ui.Cmds.new<Msg>()
+        let before = s.project.clone()
+        for ix in 0..before.rules.len() {
+            gui_update(mut s, .SelectRule { index: ix }, mut cmds)
+            let kind = rule_output_kind_index(before.rules[ix].output)
+            let mode = drawing_mode_index(before.rules[ix].output)
+            for k in 0..4u64 {
+                gui_update(mut s, .SetRuleOutputKind { kind_idx: k }, mut cmds)
+                assert drawing_mode_index(s.project.rules[ix].output) == mode
+                for m in 0..4u64 {
+                    gui_update(mut s, .SetRuleDrawingMode { mode_idx: m }, mut cmds)
+                    assert rule_output_kind_index(s.project.rules[ix].output) == k
+                    assert s.project.rules[ix].id == before.rules[ix].id && s.project.rules[ix].enabled
+                }
+                gui_update(mut s, .SetRuleDrawingMode { mode_idx: mode }, mut cmds)
+            }
+            gui_update(mut s, .SetRuleOutputKind { kind_idx: kind }, mut cmds)
+            assert s.project.rules[ix].output.kind_str() == before.rules[ix].output.kind_str()
+            assert bglyph.model.encode_project_compact(s.project) == bglyph.model.encode_project_compact(before)
+        }
+    }
+}
+
+test "two words chosen for an overlay stay chosen in the next drawing mode" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let s = init_gui_state(.Some("examples/06-all-sixteen.json"), .Some(.En))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SelectRule { index: 9 }, mut cmds)
+        gui_update(mut s, .SetRuleDrawingMode { mode_idx: 2 }, mut cmds)
+        assert segments_of(s.project.rules[9]) == ["最後", "の通報"]
+        // A cut the slices never had is a decision, so it is kept
+        gui_update(mut s, .ToggleRuleSegmentBoundary { boundary_idx: 0 }, mut cmds)
+        gui_update(mut s, .SetRuleDrawingMode { mode_idx: 1 }, mut cmds)
+        assert segments_of(s.project.rules[9]) == ["最", "後の通報"]
+    }
+}
+
+test "the editor says from which size a QR code can be read, and drops answers that are out of date" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let s = init_gui_state(.Some("examples/06-all-sixteen.json"), .Some(.En))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .ViewportChanged { w: 1240.0, h: 800.0 }, mut cmds)
+        s.guided_step = 1
+        gui_update(mut s, .SelectRule { index: 0 }, mut cmds)
+        preview_now(mut s)
+        // Text needs no reader
+        assert take_pending_qr_read_job(mut s).is_none()
+
+        for ix in 12..16u64 {
+            gui_update(mut s, .SelectRule { index: ix }, mut cmds)
+            preview_now(mut s)
+            assert qr_check_running(s)
+            assert read_qr_now(mut s) > 0
+            assert !qr_check_running(s)
+            let .Some(rep) = s.qr_report else { assert false; return }
+            assert rep.joined_min_px == .Some(128) && !rep.reads_other_data && !rep.half_reads_alone
+            if ix > 12 { assert rep.split_min_px == .Some(128) }
+            // Asked once, answered once
+            assert take_pending_qr_read_job(mut s).is_none()
+        }
+
+        // An edit while the reader is busy makes its answer worthless
+        gui_update(mut s, .SetRuleTextValue { text: "https://example.com/other" }, mut cmds)
+        preview_now(mut s)
+        let .Some(job) = take_pending_qr_read_job(mut s) else { assert false; return }
+        gui_update(mut s, .SetRuleTextValue { text: "https://example.com/newer" }, mut cmds)
+        preview_now(mut s)
+        let ctx = move s.sync_worker_ctx
+        let (late, more) = execute_qr_read_step(mut ctx, move job)
+        s.sync_worker_ctx = move ctx
+        assert late.outdated && more.is_none()
+        assert !apply_qr_read_report(mut s, move late)
+        assert qr_check_running(s)
+
+        // A code too small to read says so instead of passing
+        gui_update(mut s, .SetRuleRevealWidthText { text: "0.03" }, mut cmds)
+        preview_now(mut s)
+        let _ = read_qr_now(mut s)
+        let .Some(tiny) = s.qr_report else { assert false; return }
+        assert tiny.done && tiny.joined_min_px.is_none()
+    }
+}
+
+test "a proposal can bring every new combination into an old project, and a stale one is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-prop-sixteen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("old")?
+        project_folder(dir.clone())
+        let path = bglyph.model.host_join(dir.clone(), "project.json")
+        let target = parsed(std.sys.Fs.read_text(SIXTEEN)?)
+        let old = target.clone()
+        old.schema_version = 1
+        for i in 0..old.rules.len() {
+            old.rules[i].output = target.rules[i].output.with_composition(.None)
+            if i == 13 { old.rules[i].enabled = false }
+        }
+        let old_text = bglyph.model.encode_project_pretty(old)
+        assert old_text.contains("\"schemaVersion\": 1")
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(old_text.clone()))?
+
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_u64("schemaVersion", 4)
+            w.field_str("baseRevision", bglyph.model.compute_project_revision(dir.clone(), old))
+            w.key("operations")
+            w.array { mut w =>
+                for r in target.rules {
+                    if r.output.composition_view().is_none() { continue }
+                    w.object { mut w =>
+                        w.field_str("op", "update")
+                        w.field_str("id", r.id)
+                        w.key("set")
+                        w.object { mut w =>
+                            w.key("output")
+                            bglyph.model.write_rule_output_json(mut w, r.output)
+                        }
+                    }
+                }
+            }
+        }
+        let changes = tmp.join("changes.json")?
+        std.sys.Fs.write_atomic(changes.clone(), std.bytes.of_str(w.finish()))?
+        let prop = tmp.join("sixteen.proposal.json")?
+        let png = tmp.join("sixteen.png")?
+        assert bglyph.cli.run_cli(["inspect", path.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["propose", path.clone(), "--changes", changes, "--out", prop.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["diff", path.clone(), "--proposal", prop.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["preview", path.clone(), "--proposal", prop.clone(), "--text", "旧市庁舎B2", "--zoom-rule", "qr-overlay", "--out", png.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert std.sys.Fs.exists(png)?
+        assert bglyph.cli.run_cli(["apply", path.clone(), "--proposal", prop.clone(), "--dry-run", "--json"]) == bglyph.cli.EXIT_OK
+        assert std.sys.Fs.read_text(path.clone())? == old_text
+
+        // The editor tries the same proposal without touching the project
+        let s = init_gui_state(.Some(path.clone()), .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        load_proposal_file_into_state(mut s, prop.clone())
+        gui_update(mut s, .TrialBuildSelectedProposal, mut cmds)
+        assert s.trial_proposal_active
+        preview_now(mut s)
+        assert s.compile_error_msg == "" && s.cached_ttf_bytes.is_some()
+        assert s.project == old
+
+        assert bglyph.cli.run_cli(["apply", path.clone(), "--proposal", prop.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        let applied = parsed(std.sys.Fs.read_text(path.clone())?)
+        assert applied.schema_version == 4
+        for i in 0..applied.rules.len() { assert applied.rules[i].output == target.rules[i].output }
+        assert !applied.rules[13].enabled
+        assert bglyph.cli.run_cli(["apply", path.clone(), "--proposal", prop, "--json"]) == bglyph.cli.EXIT_CONFLICT
+        assert bglyph.cli.run_cli(["undo", path.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert std.sys.Fs.read_text(path)? == old_text
+    }
+}
+
+test "every setting of a composition counts as a change" {
+    provide { std.sys.Host } {
+        let base = parsed(std.sys.Fs.read_text(SIXTEEN)?)
+        let text = bglyph.model.encode_project_compact(base)
+        let seen: Set<str> = Set.new()
+        let _ = seen.insert(bglyph.model.compute_project_revision("examples", base))
+        let edits: Vec<(str, str)> = [
+            ("\"value\":\"B2\"", "\"value\":\"B4\""),
+            ("\"ecc\":\"M\"", "\"ecc\":\"Q\""),
+            ("\"seed\":217015", "\"seed\":217016"),
+            ("\"algorithm\":\"partition\"", "\"note\":\"partition\""),
+            ("[\"旧市庁舎\",\"B2\"]", "[\"旧市\",\"庁舎B2\"]"),
+            ("\"inkColor\":\"#FFFFFF\"", "\"inkColor\":\"#FFFFFE\""),
+            ("[0.5,0.3798828125]", "[0.5,0.375]"),
+            ("[34,32,34]", "[30,40,30]"),
+            ("\"widthEm\":0.75", "\"widthEm\":0.7"),
+        ]
+        for (from, to) in edits {
+            assert text.contains(from)
+            let changed = parsed(text.replace(from, to))
+            assert seen.insert(bglyph.model.compute_project_revision("examples", changed))
+        }
+    }
+}
+
+test "compositions work with another base font and beside attached files" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-other-base")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("p")?
+        let assets = bglyph.model.host_join(dir.clone(), "assets")
+        std.sys.Fs.make_dir_all(assets.clone())?
+        // 1000 units per em, blocks for letters, and one wide black character
+        let chars: Vec<bglyph.ttf_minimal.SyntheticChar> = []
+        for ch in "ABCDEFGHTX".chars() {
+            let u: u32 = ch
+            chars.push(bglyph.ttf_minimal.SyntheticChar {
+                codepoint: u,
+                outline: bglyph.contour.rect_outline(60, 0, 540, (400 + (u - 0x41) * 12).to_i16(), 600),
+            })
+        }
+        chars.push(bglyph.ttf_minimal.SyntheticChar { codepoint: 0x25A0, outline: bglyph.contour.rect_outline(0, -150, 1000, 850, 1000) })
+        let base = bglyph.ttf_minimal.build_synthetic_ttf("Blocks", "Blocks-Regular", 1000, 850, -150, chars, [], [], [], [])?
+        std.sys.Fs.write(bglyph.model.host_join(assets.clone(), "blocks.ttf"), base)?
+        std.sys.Fs.write(bglyph.model.host_join(assets, "note.txt"), b"beside the pictures")?
+
+        let qr = "\"type\":\"qr\",\"value\":\"https://ex.test/7\""
+        let hidden = "{\"mode\":\"reveal\",\"segments\":[\"■\",\"X\"],\"advanceAdjustEm\":[0,0],\"centerEm\":[0.5,0.35],\"widthEm\":0.8,\"inkColor\":\"#FFFFFF\"}"
+        let rules: Vec<str> = [
+            "{\"id\":\"cut\",\"enabled\":true,\"input\":\"AB\",\"output\":{$qr,\"composition\":{\"mode\":\"slices\",\"segments\":[\"A\",\"B\"],\"weights\":[1,3]}}}",
+            "{\"id\":\"over\",\"enabled\":true,\"input\":\"CD\",\"output\":{$qr,\"composition\":{\"mode\":\"overlay\",\"segments\":[\"C\",\"D\"],\"seed\":7}}}",
+            "{\"id\":\"words\",\"enabled\":true,\"input\":\"EF\",\"output\":{\"type\":\"text\",\"value\":\"HAT\",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"E\",\"F\"],\"seed\":7,\"algorithm\":\"partition\"}}}",
+            "{\"id\":\"hide\",\"enabled\":true,\"input\":\"■X\",\"output\":{$qr,\"composition\":$hidden}}",
+        ]
+        let text = "{\"schemaVersion\":4,\"font\":{\"family\":\"Other Base\",\"base\":\"assets/blocks.ttf\"},\"rules\":[${std.text.join(rules, ",")}],\"attachments\":[{\"id\":\"note\",\"path\":\"assets/note.txt\",\"name\":\"note.txt\",\"ruleIds\":[\"over\"],\"protection\":\"none\"}]}"
+        let proj = parsed(text)
+        let dist = tmp.join("dist")?
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        let none = bglyph.attachments.PassphraseMap.empty()
+        assert bglyph.compiler.export_project_distribution_with_passphrases(dir.clone(), proj, none, dist.clone(), true, true, limits, .En).is_ok()
+        let rep = bglyph.verify_font.verify_built_fonts_with_passphrases(dir, proj, dist, none, .En)
+        for d in rep.diagnostics { assert d.severity != .Error || d.message == "" }
+        assert rep.ok && rep.attachments_verified && rep.attachments_count == 1
+        assert rep.qr_checks.len() == 3 && rep.composition_checks.len() == 4
+        for q in rep.qr_checks { assert q.status == "readable" && q.px_256 }
+    }
+}

@@ -375,6 +375,17 @@ try {
     if (-not $PvZoom.ok -or $PvZoom.data.zoom.emPx -ne 2560) { throw "Composition zoom preview failed on Windows" }
     $null = Invoke-Native -Exe $BglyphExe -ArgList @("preview", $RevPath, "--text", "最後の通報", "--segments-json", '["最後","通報"]', "--out", (Join-Path $WorkTmp "rev_bad.png"), "--json") -ExpectedExitCode 2
 
+    # Text, URL, image, and QR code, each in all four drawing modes: one font each, then all in one font
+    $CurrentStage = "3/6 outputs x drawing modes"
+    $PythonExe = (Get-Command "python" -ErrorAction Stop).Source
+    $ModesSummary = Join-Path $ArtifactOutDir "output-modes-$ArtifactId.md"
+    Set-Content -LiteralPath $ModesSummary -Value "" -Encoding utf8NoBOM
+    $Modes = Invoke-Native -Exe $PythonExe -ArgList @(
+        (Join-Path $PSScriptRoot "check_output_modes.py"), $BglyphExe,
+        "--pictures", (Join-Path $ArtifactOutDir "output-modes-$ArtifactId"), "--summary", $ModesSummary
+    )
+    Write-Host $Modes.StdOut
+
     $RenderBackend  = $Ver.data.rendererBackend
     $InProcPreview  = $Ver.data.inProcessPreview
     $RulesVerified  = $Ver.data.rulesVerifiedCount
@@ -462,6 +473,9 @@ try {
     New-Item -ItemType Directory -Force -Path $PkgDocsDir | Out-Null
     Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.md")
     Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.ja.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.ja.md")
+    $PkgImagesDir = Join-Path $PkgDocsDir "images"
+    New-Item -ItemType Directory -Force -Path $PkgImagesDir | Out-Null
+    Copy-Item -Path (Join-Path $RootDir "docs\images\*.png") -Destination $PkgImagesDir
     $PkgBrowserDir = Join-Path $PkgRoot "examples\browser-unlocker"
     New-Item -ItemType Directory -Force -Path $PkgBrowserDir | Out-Null
     foreach ($Bf in @("bgat-unlocker.js", "bglyph-shaper.js", "favicon.svg", "tokens.css", "styles.css", "index.html", "README.md")) {
@@ -528,6 +542,7 @@ try {
 | Release Artifact | ``$ArtifactId.zip`` ($ZipBytes bytes, zero external DLL dependencies, SHA-256: ``$ZipSha``) |
 "@
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $SummaryMd -Encoding utf8NoBOM
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value (Get-Content -LiteralPath $ModesSummary -Raw) -Encoding utf8NoBOM
     }
 
     Write-Host "::notice title=$ArtifactId Verified::backend=$RenderBackend inProcess=$InProcPreview rules=$RulesVerified hbCount=$HbCheckedCount qrMin=$QrMinPx gui=$GuiSmokeStatus size=${ZipBytes}B"

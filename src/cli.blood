@@ -952,11 +952,16 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         write_stdout("Rules (${proj.rules.len()}):\n")
         for r in proj.rules {
             let st = if r.enabled { "on " } else { "off" }
-            let comp_note = if r.output is .Image { composition: .Some(comp), .. } {
+            let comp_note = if r.output.composition_view() is .Some(comp) {
+                let segs = std.text.join(comp.segments_view().to_owned(), "|")
                 match comp {
-                    .Slices { segments, .. } => " [composition=slices, segments=${std.text.join(segments.clone(), "|")}]",
-                    .Overlay { segments, seed, polarity, .. } => " [composition=overlay, segments=${segments[0]}|${segments[1]}, seed=$seed, polarity=${polarity.as_str()}]",
-                    .Reveal { segments, ink_color, .. } => " [composition=reveal, segments=${std.text.join(segments.clone(), "|")}, inkColor=$ink_color]",
+                    .Slices { .. } => " [composition=slices, segments=$segs]",
+                    .Overlay { seed, polarity, .. } => {
+                        let alg = if r.output.overlay_algorithm() is .Some(a) { ", algorithm=${a.as_str()}" } else { "" }
+                        let pol = if polarity is .Some(p) { ", polarity=${p.as_str()}" } else { "" }
+                        " [composition=overlay, segments=$segs, seed=$seed$pol$alg]"
+                    },
+                    .Reveal { ink_color, .. } => " [composition=reveal, segments=$segs, inkColor=$ink_color]",
                 }
             } else {
                 ""
@@ -1401,6 +1406,44 @@ priv fn parse_finite_f64_opt(raw: str, flag: str) -> Result<f64, bglyph.model.Di
     .Ok(num)
 }
 
+/// Centre and width in em of the area `--zoom-rule` shows when no area is given.
+priv fn default_zoom_for_rule(
+    proj: view bglyph.model.Project,
+    compiled: view bglyph.compiler.CompiledTtf,
+    rule_id: str,
+) -> (f64, f64, f64) {
+    let fallback = (0.5, 0.38, 0.25)
+    for r in proj.rules {
+        if r.id != rule_id { continue }
+        let .Some(comp) = r.output.composition_view() else { return fallback }
+        if comp is .Reveal { center_em, width_em, .. } {
+            return (center_em[0].val(), center_em[1].val(), std.f64.clamp(width_em.val() * 2.5, 0.06, 2.5))
+        }
+        if r.output is .Image { .. } {
+            if comp is .Overlay { width_em, .. } {
+                let wv = if width_em is .Some(we) { we.val() } else { 1.875 }
+                return (1.0, 0.38, std.f64.clamp(wv * 1.15, 0.25, 4.0))
+            }
+            return (0.8, 0.38, 1.8)
+        }
+        // Text, URLs, and QR codes differ too much in size for a fixed area
+        let em = compiled.units_per_em.to_f64()
+        for plan in compiled.rule_plans {
+            if plan.rule_id != rule_id || em <= 0.0 { continue }
+            if plan.overlay_bounds_units is .Some(b) {
+                return (
+                    (b[0] + b[2]).to_f64() / 2.0 / em,
+                    (b[1] + b[3]).to_f64() / 2.0 / em,
+                    std.f64.max(0.25, (b[2] - b[0]).to_f64() * 1.1 / em),
+                )
+            }
+            let w = plan.total_effective_advance_units.to_f64() / em
+            return (w / 2.0, 0.38, std.f64.max(0.25, w * 1.1))
+        }
+    }
+    fallback
+}
+
 priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1664,12 +1707,8 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         let matched_rule_segs: Option<Vec<str>> = .None
         for r in effective_proj.rules {
             if r.enabled && r.input == sample_text {
-                if r.output is .Image { composition: .Some(comp), .. } {
-                    matched_rule_segs = .Some(match comp {
-                        .Slices { segments, .. } => segments.clone(),
-                        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
-                        .Reveal { segments, .. } => segments.clone(),
-                    })
+                if r.output.composition_view() is .Some(comp) {
+                    matched_rule_segs = .Some(comp.segments_view().to_owned())
                     break
                 }
             }
@@ -1696,47 +1735,32 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         || zoom_height_opt.is_some()
         || zoom_em_px_opt.is_some()
 
+    if zoom_rule_opt is .Some(zrid) {
+        let found_rule = false
+        for r in effective_proj.rules {
+            if r.id == zrid { found_rule = true }
+        }
+        if !found_rule {
+            return fail_cli(
+                json_mode,
+                "preview",
+                EXIT_INPUT_ERROR,
+                rev,
+                single_error("UNKNOWN_RULE_ID", "--zoom-rule", "Unknown rule ID '$zrid' in --zoom-rule"),
+            )
+        }
+    }
+
+    let compiled = match bglyph.compiler.compile_project_ttf(dir, effective_proj, lang) {
+        .Ok(c) => c,
+        .Err(diags) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, diags),
+    }
+
     let zoom_opt: Option<bglyph.platform.ZoomCropViewport> = if any_zoom_flag {
-        let def_cx: f64 = 0.5
-        let def_cy: f64 = 0.38
-        let def_zw: f64 = 0.25
-        if zoom_rule_opt is .Some(zrid) {
-            let found_rule = false
-            for r in effective_proj.rules {
-                if r.id == zrid {
-                    found_rule = true
-                    if r.output is .Image { composition: .Some(comp), .. } {
-                        match comp {
-                            .Reveal { center_em, width_em, .. } => {
-                                def_cx = center_em[0].val()
-                                def_cy = center_em[1].val()
-                                def_zw = std.f64.clamp(width_em.val() * 2.5, 0.06, 2.5)
-                            },
-                            .Overlay { width_em, .. } => {
-                                let wv = if width_em is .Some(we) { we.val() } else { 1.875 }
-                                def_cx = 1.0
-                                def_cy = 0.38
-                                def_zw = std.f64.clamp(wv * 1.15, 0.25, 4.0)
-                            },
-                            .Slices { .. } => {
-                                def_cx = 0.8
-                                def_cy = 0.38
-                                def_zw = 1.8
-                            },
-                        }
-                    }
-                    break
-                }
-            }
-            if !found_rule {
-                return fail_cli(
-                    json_mode,
-                    "preview",
-                    EXIT_INPUT_ERROR,
-                    rev,
-                    single_error("UNKNOWN_RULE_ID", "--zoom-rule", "Unknown rule ID '$zrid' in --zoom-rule"),
-                )
-            }
+        let (def_cx, def_cy, def_zw): (f64, f64, f64) = if zoom_rule_opt is .Some(zrid) {
+            default_zoom_for_rule(effective_proj, compiled, zrid)
+        } else {
+            (0.5, 0.38, 0.25)
         }
         let (cx, cy) = zoom_center_opt ?? (def_cx, def_cy)
         let zw = zoom_width_opt ?? def_zw
@@ -1750,11 +1774,6 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         zoom_em_px_opt ?? 2048u32
     } else {
         size_px
-    }
-
-    let compiled = match bglyph.compiler.compile_project_ttf(dir, effective_proj, lang) {
-        .Ok(c) => c,
-        .Err(diags) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, diags),
     }
 
     let bmp = if run_mode == "natural" && zoom_opt.is_none() {
@@ -2231,15 +2250,7 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
             dw.key("qrChecks")
             dw.array { mut dw =>
                 for qc in rep.qr_checks {
-                    dw.object { mut dw =>
-                        dw.field_str("ruleId", qc.rule_id)
-                        dw.field_str("expected", qc.expected)
-                        dw.field_bool("px64", qc.px_64)
-                        dw.field_bool("px128", qc.px_128)
-                        dw.field_bool("px256", qc.px_256)
-                        dw.field_bool("px512", qc.px_512)
-                        dw.field_u64("recommendedMinPx", qc.recommended_min_px.to_u64())
-                    }
+                    bglyph.verify_font.write_qr_check_json(mut dw, qc)
                 }
             }
             dw.key("compositionChecks")
@@ -2268,7 +2279,12 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
             write_stdout("  Composition [${cc.rule_id}] mode=${cc.mode} segments=${std.text.join(cc.segments.clone(), "|")} rendered=${cc.rendered_effect_verified} (metric=${cc.rendered_metric_px}px, ligaOffRestored=${cc.liga_off_restores_base})\n")
         }
         for qc in rep.qr_checks {
-            write_stdout("  QR [${qc.rule_id}] 64px=${qc.px_64} 128px=${qc.px_128} 256px=${qc.px_256} 512px=${qc.px_512} -> recommended >= ${qc.recommended_min_px}px\n")
+            write_stdout("  QR [${qc.rule_id}] 64px=${qc.px_64} 128px=${qc.px_128} 256px=${qc.px_256} 512px=${qc.px_512} 1024px=${qc.px_1024} -> ${qc.status}, recommended >= ${qc.recommended_min_px}px\n")
+            for p in qc.parts {
+                if p.reads {
+                    write_stdout("    also readable: ${p.kind} ${std.text.join(p.segments.clone(), "|")}\n")
+                }
+            }
         }
         print_human_diagnostics(rep.diagnostics, !rep.ok)
     }

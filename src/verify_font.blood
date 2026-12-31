@@ -12,16 +12,6 @@ pub struct DoctorReport {
     pub items: Vec<DoctorItem>
 }
 
-pub struct QrSizeCheck {
-    pub rule_id: str
-    pub expected: str
-    pub px_64: bool
-    pub px_128: bool
-    pub px_256: bool
-    pub px_512: bool
-    pub recommended_min_px: u32
-}
-
 pub struct CompositionRuleCheck {
     pub rule_id: str
     pub mode: str
@@ -713,7 +703,7 @@ priv fn collect_active_trigger_units_for_project(proj: view bglyph.model.Project
     let out: Vec<str> = []
     for r in proj.rules {
         if !r.enabled || r.input.is_empty() { continue }
-        if r.output is .Image { composition: .Some(comp), .. } {
+        if r.output.composition_view() is .Some(comp) {
             match comp {
                 .Slices { segments, .. } => {
                     for s in segments {
@@ -1035,14 +1025,14 @@ pub fn init_sample_project(
                 id: "basement",
                 enabled: true,
                 input: "旧市庁舎",
-                output: .Text { value: "地下二階を調べてください。", extra_json: [] },
+                output: .Text { value: "地下二階を調べてください。", composition: .None, extra_json: [] },
                 extra_json: [],
             },
             bglyph.model.Rule {
                 id: "warehouse",
                 enabled: true,
                 input: "warehouse",
-                output: .Text { value: "Check the second basement.", extra_json: [] },
+                output: .Text { value: "Check the second basement.", composition: .None, extra_json: [] },
                 extra_json: [],
             },
             bglyph.model.Rule {
@@ -1056,14 +1046,14 @@ pub fn init_sample_project(
                 id: "index",
                 enabled: true,
                 input: "閲覧記録",
-                output: .Url { value: "https://example.com/archive/7", extra_json: [] },
+                output: .Url { value: "https://example.com/archive/7", composition: .None, extra_json: [] },
                 extra_json: [],
             },
             bglyph.model.Rule {
                 id: "door",
                 enabled: true,
                 input: "第七倉庫",
-                output: .Qr { value: "https://example.com/archive/7", ecc: .M, extra_json: [] },
+                output: .Qr { value: "https://example.com/archive/7", ecc: .M, composition: .None, extra_json: [] },
                 extra_json: [],
             },
         ],
@@ -1095,7 +1085,7 @@ pub fn init_sample_project(
                 patch: bglyph.collab.RulePatch {
                     enabled: .None,
                     input: .None,
-                    output: .Some(.Text { value: "地下二階。七番の扉です。", extra_json: [] }),
+                    output: .Some(.Text { value: "地下二階。七番の扉です。", composition: .None, extra_json: [] }),
                 },
             },
             .Add {
@@ -1103,7 +1093,7 @@ pub fn init_sample_project(
                     id: "reply",
                     enabled: true,
                     input: "あなたは誰ですか",
-                    output: .Text { value: "まだ、覚えていたんですね。", extra_json: [] },
+                    output: .Text { value: "まだ、覚えていたんですね。", composition: .None, extra_json: [] },
                     extra_json: [],
                 },
             },
@@ -1235,6 +1225,371 @@ priv fn check_font_attachment_protection_modes(
     ok
 }
 
+/// What a QR reader makes of a rendered drawing.
+@derive(Copy, Eq, Show)
+pub enum QrReading {
+    Reads
+    Nothing
+    /// Something was decoded, but not the expected text.
+    OtherData
+    /// The renderer could not draw it at this size.
+    NotDrawn
+}
+
+/// One size of a QR check. The split readings stay `.None` for a code that is not composed.
+@derive(Copy)
+pub struct QrSizeReading {
+    pub px: u32
+    /// The word drawn in one go, as most applications do.
+    pub ttf_joined: QrReading
+    pub woff2_joined: Option<QrReading>
+    /// Every segment shaped and drawn on its own, as some browsers do.
+    pub ttf_split: Option<QrReading>
+    pub woff2_split: Option<QrReading>
+}
+
+/// What a reader makes of an input that is not the whole word.
+pub struct QrPartReading {
+    /// `segment` (one segment alone), `reversed`, `spaced`, or `near-word`.
+    pub kind: str
+    pub segments: Vec<str>
+    pub reads: bool
+}
+
+pub struct QrSizeCheck {
+    pub rule_id: str
+    pub expected: str
+    pub drawing_mode: str
+    /// `readable`, `enlarged-only` (nothing below 1024 px), `unreadable`, `wrong-data`, or `not-rendered`.
+    pub status: str
+    pub px_64: bool
+    pub px_128: bool
+    pub px_256: bool
+    pub px_512: bool
+    pub px_1024: bool
+    pub recommended_min_px: u32
+    pub readings: Vec<QrSizeReading>
+    pub parts: Vec<QrPartReading>
+    /// Set when one overlay layer can be read alone: a seed with which neither can.
+    pub suggested_seed: Option<u32>
+}
+
+pub fn write_qr_check_json(mut w: std.json.Writer, qc: view QrSizeCheck) {
+    w.object { mut w =>
+        w.field_str("ruleId", qc.rule_id)
+        w.field_str("expected", qc.expected)
+        w.field_bool("px64", qc.px_64)
+        w.field_bool("px128", qc.px_128)
+        w.field_bool("px256", qc.px_256)
+        w.field_bool("px512", qc.px_512)
+        w.field_u64("recommendedMinPx", qc.recommended_min_px.to_u64())
+        w.field_bool("px1024", qc.px_1024)
+        w.field_str("drawingMode", qc.drawing_mode)
+        w.field_str("status", qc.status)
+        w.key("readings")
+        w.array { mut w =>
+            for r in qc.readings {
+                w.object { mut w =>
+                    w.field_u64("px", r.px.to_u64())
+                    w.field_bool("ttfJoined", r.ttf_joined == .Reads)
+                    if r.woff2_joined is .Some(v) { w.field_bool("woff2Joined", v == .Reads) }
+                    if r.ttf_split is .Some(v) { w.field_bool("ttfSplit", v == .Reads) }
+                    if r.woff2_split is .Some(v) { w.field_bool("woff2Split", v == .Reads) }
+                }
+            }
+        }
+        w.key("partialInputs")
+        w.array { mut w =>
+            for p in qc.parts {
+                w.object { mut w =>
+                    w.field_str("kind", p.kind)
+                    w.key("segments")
+                    w.array { mut w =>
+                        for s in p.segments { w.str(s) }
+                    }
+                    w.field_bool("reads", p.reads)
+                }
+            }
+        }
+        if qc.suggested_seed is .Some(sd) { w.field_u64("suggestedSeed", sd.to_u64()) }
+    }
+}
+
+pub fn read_qr_bitmap(bmp: view bglyph.platform.RenderedBitmap, expected: str) -> QrReading needs { bglyph.platform.PlatformSys } {
+    let seen: Option<str> = (try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None
+    match seen {
+        .None => .Nothing,
+        .Some(text) => if text == expected { .Reads } else { .OtherData },
+    }
+}
+
+/// Draws `segments`, each shaped on its own, and lets the reader try.
+pub fn read_qr_in_font(
+    cfg: view ShaperEnvConfig,
+    font_bytes: [u8],
+    segments: [str],
+    em_px: u32,
+    bg_rgb: u32,
+    expected: str,
+) -> QrReading needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    if render_segments_zoom_any_rgba_with_cfg(
+        cfg, font_bytes, segments, em_px, true, bg_rgb, contrasting_fg_for_bg(bg_rgb), .None,
+    ) is .Ok(bmp) {
+        read_qr_bitmap(bmp, expected)
+    } else {
+        .NotDrawn
+    }
+}
+
+/// The page colour a rule is made for: a hidden drawing needs its own colour behind it.
+pub fn page_color_for(output: view bglyph.model.RuleOutput) -> u32 {
+    if output.composition_view() is .Some(.Reveal { ink_color, .. }) {
+        if bglyph.model.parse_opaque_hex_rgb(ink_color) is .Some(pair) { return pair.1 }
+    }
+    0xFFFFFFu32
+}
+
+/// Whether one layer of a shared-out QR code can be read without the other.
+pub fn qr_layer_reads_alone(mat: view bglyph.qr.QrMatrix, seed: u32, expected: str) -> bool needs { bglyph.platform.PlatformSys } {
+    let cells = bglyph.drawing.qr_cells(mat, bglyph.qr.QUIET_ZONE_MODULES, false)
+    let .Ok(layers) = try bglyph.contour.split_partition(cells.dark, cells.grid_w, cells.grid_h, seed) else { return false }
+    read_qr_bitmap(cells_to_bitmap(layers.layer0, cells.grid_w, cells.grid_h, 6), expected) == .Reads
+        || read_qr_bitmap(cells_to_bitmap(layers.layer1, cells.grid_w, cells.grid_h, 6), expected) == .Reads
+}
+
+/// The next seed after `seed` with which neither layer can be read alone, within a few tries.
+pub fn suggest_overlay_seed(mat: view bglyph.qr.QrMatrix, seed: u32, expected: str) -> Option<u32> needs { bglyph.platform.PlatformSys } {
+    let s = seed
+    for _ in 0..12u64 {
+        s = bglyph.contour.next_overlay_seed(s)
+        if !qr_layer_reads_alone(mat, s, expected) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn cells_to_bitmap(dark: [bool], w: u32, h: u32, scale: u32) -> bglyph.platform.RenderedBitmap {
+    let px_w = (w * scale).to_u64()
+    let px_h = (h * scale).to_u64()
+    let rgba: Vec<u8> = Vec.filled(px_w * px_h * 4, 255)
+    for y in 0..px_h {
+        for x in 0..px_w {
+            if dark[(y / scale.to_u64()) * w.to_u64() + x / scale.to_u64()] {
+                let at = (y * px_w + x) * 4
+                rgba[at] = 0
+                rgba[at + 1] = 0
+                rgba[at + 2] = 0
+            }
+        }
+    }
+    bglyph.platform.RenderedBitmap { width: w * scale, height: h * scale, rgba: move rgba }
+}
+
+/// Inputs close to the real one that should not show the code: single segments, another order, a space
+/// in between, and a last segment with another last character.
+pub fn partial_inputs(segments: [str]) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let n = segments.len()
+    if n < 2 { return out }
+    for s in segments { out.push(("segment", [s.clone()])) }
+    let reversed: Vec<str> = []
+    for i in 0..n { reversed.push(segments[n - 1 - i].clone()) }
+    out.push(("reversed", move reversed))
+    let spaced: Vec<str> = []
+    for i in 0..n {
+        if i > 0 { spaced.push(" ") }
+        spaced.push(segments[i].clone())
+    }
+    out.push(("spaced", move spaced))
+    let clusters = bglyph.compiler.split_atomic_clusters(segments[n - 1].clone())
+    for repl in ["3", "7", "の"] {
+        let near = std.text.join(clusters[0..clusters.len() - 1].to_vec(), "")
+        near.push(repl)
+        // The changed ending must not be a segment of the word itself
+        let known = false
+        for s in segments { if near.contains(s) { known = true } }
+        if known { continue }
+        let changed = segments[0..n - 1].to_vec()
+        changed.push(near)
+        out.push(("near-word", move changed))
+        break
+    }
+    out
+}
+
+/// Renders a QR rule from the built fonts at several sizes and reads it, joined and split.
+priv fn check_qr_rule(
+    cfg: view ShaperEnvConfig,
+    r: view bglyph.model.Rule,
+    value: str,
+    ecc: bglyph.qr.QrEcc,
+    ttf_bytes: [u8],
+    woff2_bytes: [u8],
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> QrSizeCheck needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let bg = page_color_for(r.output)
+    let fg = contrasting_fg_for_bg(bg)
+    let segs: Option<Vec<str>> = if r.output.composition_view() is .Some(comp) { .Some(comp.segments_view().to_owned()) } else { .None }
+    let sizes: [u32; 5] = [64, 128, 256, 512, 1024]
+    let readings: Vec<QrSizeReading> = Vec.with_capacity(sizes.len())
+    for px in sizes {
+        // The same picture is read only once
+        let joined_bmp = render_font_any_rgba_with_cfg(cfg, ttf_bytes, r.input, px, true, bg, fg).ok()
+        let ttf_joined = if joined_bmp is .Some(b) { read_qr_bitmap(b, value) } else { QrReading.NotDrawn }
+        let woff2_joined: Option<QrReading> = if woff2_bytes.is_empty() {
+            .None
+        } else {
+            .Some(read_unless_same(render_font_any_rgba_with_cfg(cfg, woff2_bytes, r.input, px, true, bg, fg).ok(), joined_bmp, ttf_joined, value))
+        }
+        let ttf_split: Option<QrReading> = .None
+        let woff2_split: Option<QrReading> = .None
+        if segs is .Some(sg) {
+            let split_bmp = render_segments_zoom_any_rgba_with_cfg(cfg, ttf_bytes, sg, px, true, bg, fg, .None).ok()
+            let first = read_unless_same(split_bmp, joined_bmp, ttf_joined, value)
+            ttf_split = .Some(first)
+            if !woff2_bytes.is_empty() {
+                let w2_bmp = render_segments_zoom_any_rgba_with_cfg(cfg, woff2_bytes, sg, px, true, bg, fg, .None).ok()
+                woff2_split = .Some(read_unless_same(w2_bmp, split_bmp, first, value))
+            }
+        }
+        readings.push(QrSizeReading { px, ttf_joined, woff2_joined, ttf_split, woff2_split })
+    }
+
+    let ok: Vec<bool> = Vec.with_capacity(readings.len())
+    let wrong = false
+    let drawn = false
+    let split_reads = segs.is_none()
+    for rd in readings {
+        ok.push(rd.ttf_joined == .Reads && (rd.woff2_joined ?? QrReading.Reads) == .Reads)
+        if rd.ttf_joined == .OtherData
+            || rd.woff2_joined == .Some(QrReading.OtherData)
+            || rd.ttf_split == .Some(QrReading.OtherData)
+            || rd.woff2_split == .Some(QrReading.OtherData) {
+            wrong = true
+        }
+        if rd.ttf_joined != .NotDrawn { drawn = true }
+        if rd.ttf_split == .Some(QrReading.Reads) && (rd.woff2_split ?? QrReading.Reads) == .Reads { split_reads = true }
+    }
+    let rec_px: u32 = 0
+    if ok[3] {
+        rec_px = 512
+        if ok[2] {
+            rec_px = 256
+            if ok[1] { rec_px = if ok[0] { 64 } else { 128 } }
+        }
+    } else if ok[4] {
+        rec_px = 1024
+    }
+    let status = if wrong {
+        "wrong-data"
+    } else if !drawn {
+        "not-rendered"
+    } else if rec_px == 0 {
+        "unreadable"
+    } else if rec_px == 1024 {
+        "enlarged-only"
+    } else {
+        "readable"
+    }
+
+    let mode = r.output.drawing_mode_str()
+    let advice = match mode {
+        "reveal" => "Hide the code in a solid character such as '■', enlarge it (widthEm), centre it (centerEm), and set inkColor to a light page colour.",
+        "overlay" => "Make the drawing wider (widthEm), or shorten the QR text.",
+        _ => "Shorten the QR URL/text or use ECC level M or L to reduce module density.",
+    }
+    match status {
+        "wrong-data" => qr_note(mut diags, r.id, .Error, "QR_WRONG_DATA", "The rendered QR code of rule '${r.id}' was read as another text.", advice),
+        "not-rendered" => qr_note(mut diags, r.id, .Error, "QR_RENDER_FAILED", "The QR code of rule '${r.id}' could not be rendered at any size.", ""),
+        "unreadable" => qr_note(mut diags, r.id, .Error, "QR_DECODE_FAILED", "Rendered QR glyph for rule '${r.id}' could not be decoded even at 1024 px.", advice),
+        "enlarged-only" => qr_note(mut diags, r.id, .Warning, "QR_READS_ONLY_ENLARGED", "The QR code of rule '${r.id}' can only be read at 1024 px, not at 512 px or less.", advice),
+        _ => {},
+    }
+    if rec_px > 0 && !split_reads {
+        qr_note(mut diags, r.id, .Warning, "QR_SPLIT_DECODE_FAILED", "The QR code of rule '${r.id}' can be read when the word is drawn in one go, but not when its segments are drawn separately.", advice)
+    }
+
+    let parts: Vec<QrPartReading> = []
+    let suggested: Option<u32> = .None
+    if segs is .Some(sg) && rec_px > 0 {
+        let probe_px = std.num.clamp<u32>(rec_px, 256, 512)
+        let layer_reads = false
+        for item in partial_inputs(sg) {
+            let reads = read_qr_in_font(cfg, ttf_bytes, item.1, probe_px, bg, value) == .Reads
+            if reads && item.0 == "segment" { layer_reads = true }
+            parts.push(QrPartReading { kind: item.0.clone(), segments: item.1.clone(), reads })
+        }
+        if layer_reads && r.output.composition_view() is .Some(.Overlay { seed, .. }) {
+            if (try bglyph.qr.encode_qr(std.bytes.of_str(value), ecc)).ok() is .Some(mat) {
+                suggested = suggest_overlay_seed(mat, seed, value)
+            }
+            qr_note(
+                mut diags,
+                r.id,
+                .Warning,
+                "QR_LAYER_READS_ALONE",
+                "One half of the overlaid QR code of rule '${r.id}' can already be read without the other.",
+                if suggested is .Some(sd) { "Use another seed, for example $sd." } else { "Use another seed, or a lower ECC level." },
+            )
+        }
+    }
+
+    QrSizeCheck {
+        rule_id: r.id.clone(),
+        expected: value.clone(),
+        drawing_mode: mode.clone(),
+        status,
+        px_64: ok[0],
+        px_128: ok[1],
+        px_256: ok[2],
+        px_512: ok[3],
+        px_1024: ok[4],
+        recommended_min_px: rec_px,
+        readings: move readings,
+        parts: move parts,
+        suggested_seed: suggested,
+    }
+}
+
+priv fn qr_note(
+    mut diags: Vec<bglyph.model.Diagnostic>,
+    rule_id: str,
+    severity: bglyph.model.Severity,
+    code: str,
+    message: str,
+    suggestion: str,
+) {
+    diags.push(bglyph.model.Diagnostic {
+        severity,
+        code: code.clone(),
+        rule_id: rule_id.clone(),
+        field: "output.value",
+        message: message.clone(),
+        suggestion: suggestion.clone(),
+    })
+}
+
+/// Reads `bmp`, or repeats the known reading of an identical picture.
+priv fn read_unless_same(
+    bmp: view Option<bglyph.platform.RenderedBitmap>,
+    known: view Option<bglyph.platform.RenderedBitmap>,
+    known_reading: QrReading,
+    expected: str,
+) -> QrReading needs { bglyph.platform.PlatformSys } {
+    let .Some(b) = bmp else { return .NotDrawn }
+    if known is .Some(k) {
+        if b.width == k.width && b.height == k.height && count_differing_rgba_pixels(b, k) == 0 { return known_reading }
+    }
+    read_qr_bitmap(b, expected)
+}
+
 pub fn verify_built_fonts_with_passphrases(
     project_dir: str,
     proj: view bglyph.model.Project,
@@ -1348,6 +1703,7 @@ pub fn verify_built_fonts_with_passphrases(
     }
 
     let active_units = collect_active_trigger_units_for_project(proj)
+    let shaper_cfg = resolve_shaper_env_config()
 
     if renderer_backend == "none" {
         diags.push(bglyph.model.Diagnostic {
@@ -1397,12 +1753,9 @@ pub fn verify_built_fonts_with_passphrases(
         for r in proj.rules {
             if r.input.is_empty() || r.input.contains("\n") { continue }
 
-            if r.output is .Image { composition: .Some(comp), .. } {
-                let (mode_name, segs): (str, Vec<str>) = match comp {
-                    .Slices { segments, .. } => ("slices", segments.clone()),
-                    .Overlay { segments, .. } => ("overlay", [segments[0].clone(), segments[1].clone()]),
-                    .Reveal { segments, .. } => ("reveal", segments.clone()),
-                }
+            if r.output.composition_view() is .Some(comp) {
+                let mode_name = comp.mode_str()
+                let segs: Vec<str> = comp.segments_view().to_owned()
 
                 let split_on = match shape_segments_any(ttf_bytes, segs, true) {
                     .Ok(v) => v,
@@ -1533,14 +1886,7 @@ pub fn verify_built_fonts_with_passphrases(
                 }
 
                 // Measure isolated shape preservation & isolated advance delta separately per segment
-                let iso_bg: u32 = match comp {
-                    .Reveal { ink_color, .. } => if bglyph.model.parse_opaque_hex_rgb(ink_color) is .Some(pair) {
-                        pair.1
-                    } else {
-                        0xFFFFFFu32
-                    },
-                    _ => 0xFFFFFFu32,
-                }
+                let iso_bg = page_color_for(r.output)
                 let iso_fg = contrasting_fg_for_bg(iso_bg)
                 let iso_shape_eq: Vec<bool> = Vec.with_capacity(segs.len())
                 let iso_ink_diff: Vec<u64> = Vec.with_capacity(segs.len())
@@ -1612,7 +1958,7 @@ pub fn verify_built_fonts_with_passphrases(
                                 code: "COMPOSITION_RENDER_VERIFY_FAILED",
                                 rule_id: r.id.clone(),
                                 field: "output.composition",
-                                message: "Image slices rule '${r.id}' failed split-run rendered verification.",
+                                message: "Sliced rule '${r.id}' failed split-run rendered verification.",
                                 suggestion: "",
                             })
                         }
@@ -1709,6 +2055,10 @@ pub fn verify_built_fonts_with_passphrases(
                     rendered_effect_verified: effect_ok,
                     rendered_metric_px: metric_px,
                 })
+                // How the parts fit together and whether the result can be read are separate questions
+                if r.output is .Qr { value, ecc, .. } {
+                    qr_checks.push(check_qr_rule(shaper_cfg, r, value, ecc, ttf_bytes, woff2_bytes, mut diags))
+                }
                 continue
             }
 
@@ -1800,51 +2150,8 @@ pub fn verify_built_fonts_with_passphrases(
                 rules_verified_count += 1
             }
 
-            // Enabled QR rule: render at 64, 128, 256, and 512 px from the generated font and decode via quirc!
-            if r.output is .Qr { value, .. } {
-                let ok64 = if render_font_any_rgba(ttf_bytes, r.input, 64, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
-                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
-                } else { false }
-                let ok128 = if render_font_any_rgba(ttf_bytes, r.input, 128, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
-                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
-                } else { false }
-                let ok256 = if render_font_any_rgba(ttf_bytes, r.input, 256, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
-                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
-                } else { false }
-                let ok512 = if render_font_any_rgba(ttf_bytes, r.input, 512, true, 0xFFFFFF, 0x000000) is .Ok(bmp) {
-                    ((try bglyph.platform.decode_qr_from_rgba(bmp)).ok() ?? .None) == .Some(value.clone())
-                } else { false }
-
-                let rec_px: u32 = if ok64 && ok128 && ok256 && ok512 {
-                    64
-                } else if ok128 && ok256 && ok512 {
-                    128
-                } else if ok256 && ok512 {
-                    256
-                } else if ok512 {
-                    512
-                } else {
-                    0
-                }
-                if rec_px == 0 {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "QR_DECODE_FAILED",
-                        rule_id: r.id.clone(),
-                        field: "output.value",
-                        message: "Rendered QR glyph for rule '${r.id}' could not be decoded even at 512 px.",
-                        suggestion: "Shorten the QR URL/text or use ECC level M or L to reduce module density.",
-                    })
-                }
-                qr_checks.push(QrSizeCheck {
-                    rule_id: r.id.clone(),
-                    expected: value.clone(),
-                    px_64: ok64,
-                    px_128: ok128,
-                    px_256: ok256,
-                    px_512: ok512,
-                    recommended_min_px: rec_px,
-                })
+            if r.output is .Qr { value, ecc, .. } {
+                qr_checks.push(check_qr_rule(shaper_cfg, r, value, ecc, ttf_bytes, woff2_bytes, mut diags))
             }
         }
     }
@@ -1857,10 +2164,10 @@ pub fn verify_built_fonts_with_passphrases(
             hb_checked = true
             for r in proj.rules {
                 if !r.enabled || r.input.is_empty() || r.input.contains("\n") { continue }
-                let hb_targets: Vec<str> = if r.output is .Image { composition: .Some(comp), .. } {
+                let hb_targets: Vec<str> = if r.output.composition_view() is .Some(comp) {
                     match comp {
                         .Slices { segments, .. } => segments.clone(),
-                        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+                        .Overlay { .. } => comp.segments_view().to_owned(),
                         .Reveal { segments, advance_adjust_em, .. } => {
                             let req: Vec<str> = []
                             for si in 0..segments.len() {

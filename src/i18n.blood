@@ -62,8 +62,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "cli.help.usage",
-            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1/v2/v3), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
-            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1/v2/v3）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1 to v4), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
+            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1〜v4）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
         },
         Entry {
             key: "cli.help.attachments",
@@ -122,13 +122,13 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.schema_version",
-            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1, 2, and 3.",
-            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1 / 2 / 3 に対応しています。",
+            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1, 2, 3, and 4.",
+            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1 / 2 / 3 / 4 に対応しています。",
         },
         Entry {
             key: "diag.schema_version.fix",
-            en: "Set \"schemaVersion\": 1, 2, or 3, or upgrade BloodyGlyphantom without overwriting the file.",
-            ja: "ファイルを上書きせず、\"schemaVersion\" に 1 / 2 / 3 を使用するか新しいバージョンを利用してください。",
+            en: "Set \"schemaVersion\": 1, 2, 3, or 4, or upgrade BloodyGlyphantom without overwriting the file.",
+            ja: "ファイルを上書きせず、\"schemaVersion\" に 1 / 2 / 3 / 4 を使用するか新しいバージョンを利用してください。",
         },
         Entry {
             key: "diag.empty_family",
@@ -572,23 +572,63 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.comp.desc_standard",
-            en: "The whole word becomes one image.",
-            ja: "言葉全体が1枚の画像に変わります。",
+            en: "The whole word changes at once.",
+            ja: "言葉を全部打つと、まるごと変わります。",
         },
         Entry {
             key: "gui.comp.desc_slices",
-            en: "The image is cut into strips, one for each part of the word. They join up when the word is complete.",
-            ja: "画像を縦に切り分け、言葉の各部分に割り当てます。全部そろうと1枚の絵になります。",
+            en: "It is cut into strips, one for each part of the word. They join up when the word is complete.",
+            ja: "縦に切り分けて、言葉の各部分に割り当てます。全部そろうと1つにつながります。",
         },
         Entry {
             key: "gui.comp.desc_overlay",
-            en: "Two patterns that mean nothing alone overlap to show the picture.",
-            ja: "1つずつではただの模様に見え、2つ重なると絵が浮かびます。",
+            en: "Two patterns that mean nothing alone overlap to show it.",
+            ja: "1つずつではただの模様に見え、2つ重なると浮かび上がります。",
         },
         Entry {
             key: "gui.comp.desc_reveal",
-            en: "A tiny picture hides inside a thick stroke. It shows when the text is enlarged.",
-            ja: "文字の太い線の中に小さな絵を隠します。拡大すると見えます。",
+            en: "It hides, very small, inside a thick stroke. It shows when the text is enlarged.",
+            ja: "文字の太い線の中に小さく隠します。拡大すると見えます。",
+        },
+        Entry {
+            key: "gui.comp.desc_overlay_pieces",
+            en: "The strokes are shared out as small pieces between two parts. Together they are complete again.",
+            ja: "線を細かいかけらにして2つに分けます。重なると元の形に戻ります。",
+        },
+        Entry {
+            key: "gui.comp.desc_overlay_qr",
+            en: "The black squares of the QR code are shared out between two parts. Together they form a code that can be read.",
+            ja: "QR コードの黒いマスを2つに分けます。2つ重なると、読み取れる QR コードになります。",
+        },
+        Entry {
+            key: "gui.comp.desc_reveal_qr",
+            en: "A small QR code hides inside a solid character such as ■. It can be read when the text is enlarged.",
+            ja: "■ のように塗りつぶされた文字の中に、小さな QR コードを隠します。拡大すると読み取れます。",
+        },
+        Entry {
+            key: "gui.comp.overlay_how",
+            en: "How it is shared out",
+            ja: "分け方",
+        },
+        Entry {
+            key: "gui.comp.overlay_dots",
+            en: "Dots",
+            ja: "点の模様",
+        },
+        Entry {
+            key: "gui.comp.overlay_pieces",
+            en: "Pieces",
+            ja: "かけら",
+        },
+        Entry {
+            key: "gui.comp.overlay_next_split",
+            en: "Share It Out Differently",
+            ja: "別の分け方にする",
+        },
+        Entry {
+            key: "gui.comp.overlay_two_parts",
+            en: "Overlay uses two parts, so the word is now split as {0}.",
+            ja: "「重ねる」は2つの部分を使うので、区切りを「{0}」にしました。",
         },
         Entry {
             key: "gui.comp.overlay_next",
@@ -596,9 +636,64 @@ pub fn catalog() -> Vec<Entry> {
             ja: "別の模様にする",
         },
         Entry {
+            key: "gui.qr.checking",
+            en: "Checking whether the QR code can be read…",
+            ja: "QRコードが読めるか確かめています…",
+        },
+        Entry {
+            key: "gui.qr.phone_hint",
+            en: "Tested with the reader built into this app. Try it once with a phone as well.",
+            ja: "このアプリの読み取り機能で確かめた結果です。スマホでも一度試してください。",
+        },
+        Entry {
+            key: "gui.qr.unreadable",
+            en: "The QR code cannot be read",
+            ja: "QRコードが読めません",
+        },
+        Entry {
+            key: "gui.qr.other_data",
+            en: "The QR code reads as something else",
+            ja: "QRコードが別の内容として読まれます",
+        },
+        Entry {
+            key: "gui.qr.enlarged_only",
+            en: "The QR code can only be read when enlarged to 1024 px",
+            ja: "1024px まで大きくしたときだけ読めました",
+        },
+        Entry {
+            key: "gui.qr.split_unreadable",
+            en: "Where each part is drawn separately, the QR code cannot be read",
+            ja: "区切りごとに描くアプリでは、QRコードが読めません",
+        },
+        Entry {
+            key: "gui.qr.half_reads",
+            en: "One half can be read on its own",
+            ja: "片方の言葉だけでも読めてしまいます",
+        },
+        Entry {
+            key: "gui.qr.half_reads_fix",
+            en: "Press \"Share It Out Differently\" below to divide the squares another way.",
+            ja: "下の「別の分け方にする」を押すと、マスの分け方が変わります。",
+        },
+        Entry {
+            key: "gui.qr.advice_plain",
+            en: "Make the QR content shorter, so that each square gets larger.",
+            ja: "QRコードの内容を短くすると、1マスが大きくなって読みやすくなります。",
+        },
+        Entry {
+            key: "gui.qr.advice_overlay",
+            en: "Raise the width, or make the QR content shorter.",
+            ja: "横幅を広げるか、QRコードの内容を短くしてください。",
+        },
+        Entry {
+            key: "gui.qr.advice_reveal",
+            en: "Hide it in a wide black character such as ■, raise its width, or make the QR content shorter.",
+            ja: "■ のような広く黒い文字に隠すか、横幅を広げるか、内容を短くしてください。",
+        },
+        Entry {
             key: "gui.comp.reveal_place_hd",
-            en: "Position of the picture",
-            ja: "絵の位置と大きさ",
+            en: "Position and size",
+            ja: "隠す位置と大きさ",
         },
         Entry {
             key: "gui.comp.reveal_adv_hint",
@@ -707,7 +802,7 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.preview.run_nearmiss_desc",
-            en: "Checks that similar words do not show the full picture.",
+            en: "Checks that similar words do not show the full result.",
             ja: "似た言葉を打ったときの見え方を確かめます。",
         },
         Entry {
@@ -732,8 +827,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.preview.zoom_to_image",
-            en: "Go to Picture",
-            ja: "絵の場所へ",
+            en: "Go to It",
+            ja: "隠した場所へ",
         },
         Entry {
             key: "gui.preview.zoom_close",
@@ -862,8 +957,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.diag.reveal_small",
-            en: "The picture in '{0}' is very small. Zoom in to check that it is readable.",
-            ja: "「{0}」の絵はとても小さく入ります。拡大して、絵とわかるか確かめてください。",
+            en: "What is hidden in '{0}' is very small. Zoom in to check that it is readable.",
+            ja: "「{0}」に隠したものはとても小さく入ります。拡大して読めるか確かめてください。",
         },
         Entry {
             key: "gui.att.pick_out",
@@ -1782,13 +1877,38 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.schema_v3_composition.fix",
-            en: "Set \"schemaVersion\": 3 in project/change/proposal JSON when using image composition modes (slices, overlay, or reveal).",
-            ja: "複数区間の画像描画方式（slices / overlay / reveal）を使用する場合は JSON の \"schemaVersion\" を 3 に設定してください。",
+            en: "Set \"schemaVersion\": 3 in project/change/proposal JSON when an image uses slices, overlay, or reveal (4 for text, URLs, and QR codes).",
+            ja: "画像に slices / overlay / reveal を使う場合は JSON の \"schemaVersion\" を 3 に設定してください（文章・URL・QRコードに使う場合は 4）。",
+        },
+        Entry {
+            key: "diag.schema_v4_composition",
+            en: "schemaVersion {0} cannot store output.composition for output.type '{2}' (found on rule '{1}'); before schemaVersion 4 only images can be split, overlaid, or hidden.",
+            ja: "schemaVersion {0} では、output.type '{2}' に output.composition を指定できません（ルール '{1}'）。画像以外を分割・重ねる・文字に隠す方式で描くには schemaVersion 4 が必要です。",
+        },
+        Entry {
+            key: "diag.schema_v4_composition.fix",
+            en: "Set \"schemaVersion\": 4 in the project/change/proposal JSON.",
+            ja: "project / changes / proposal JSON の \"schemaVersion\" を 4 に設定してください。",
+        },
+        Entry {
+            key: "diag.schema_v4_algorithm",
+            en: "schemaVersion {0} cannot store output.composition.algorithm (found on rule '{1}').",
+            ja: "schemaVersion {0} では output.composition.algorithm を保存できません（ルール '{1}'）。",
+        },
+        Entry {
+            key: "diag.overlay_halftone_qr",
+            en: "Rule '{0}' overlays a QR code with the dot pattern (algorithm 'halftone'), which QR readers cannot read.",
+            ja: "ルール '{0}' は QR コードに点模様（algorithm 'halftone'）を使っています。この方式の QR コードは読み取れません。",
+        },
+        Entry {
+            key: "diag.overlay_halftone_qr.fix",
+            en: "Use \"algorithm\": \"partition\", or leave algorithm out.",
+            ja: "\"algorithm\": \"partition\" を使うか、algorithm を省略してください。",
         },
         Entry {
             key: "diag.comp_unknown_mode",
             en: "Unknown composition mode '{0}' on rule '{1}' (expected 'slices', 'overlay', or 'reveal').",
-            ja: "ルール '{1}' の画像合成方式 '{0}' は未対応です（'slices' / 'overlay' / 'reveal' のいずれかを指定してください）。",
+            ja: "ルール '{1}' の描画方式 '{0}' は未対応です（'slices' / 'overlay' / 'reveal' のいずれかを指定してください）。",
         },
         Entry {
             key: "diag.comp_bad_arg",
@@ -1817,7 +1937,7 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.comp_zero_slice",
-            en: "Image slice {0} ('{1}') in rule '{2}' rounded to zero advance width ({3} font units). Zero-width slices are rejected.",
+            en: "Slice {0} ('{1}') in rule '{2}' rounded to zero advance width ({3} font units). Zero-width slices are rejected.",
             ja: "ルール '{2}' の分割スライス {0}（'{1}'）の送り幅が {3} フォント単位（幅ゼロ）になりました。幅ゼロの断片は生成できません。",
         },
         Entry {
@@ -1896,9 +2016,99 @@ pub fn catalog() -> Vec<Entry> {
             ja: "カラー表を持たない通常の静的 TrueType 書体（または COLR v0 / CPAL v0 書体）を使うか、方式を①分割・②重ね模様・通常の合字に変更してください。",
         },
         Entry {
+            key: "diag.comp_segment_count",
+            en: "Mode '{1}' of rule '{0}' needs {2} segments, but {3} are given.",
+            ja: "ルール '{0}' の描画方式 '{1}' には {2} 個の区間が必要ですが、{3} 個になっています。",
+        },
+        Entry {
+            key: "diag.comp_segment_count.fix",
+            en: "Set composition.segments to exactly 2 parts for 'overlay', or to 2 or more for 'slices' and 'reveal'.",
+            ja: "composition.segments を、'overlay' ではちょうど 2 個、'slices' と 'reveal' では 2 個以上にしてください。",
+        },
+        Entry {
+            key: "diag.drawing_too_complex",
+            en: "The drawing of rule '{0}' has more outlines or points than one glyph can hold.",
+            ja: "ルール '{0}' の図形は、1つの字形に入る輪郭数・点数の上限を超えています。",
+        },
+        Entry {
+            key: "diag.drawing_too_complex.fix",
+            en: "Shorten the text, use a simpler picture, or split the input into more parts with 'slices'.",
+            ja: "文字列を短くするか、単純な画像にするか、'slices' で区間を増やしてください。",
+        },
+        Entry {
+            key: "diag.drawing_too_large",
+            en: "The drawing of rule '{0}' is larger than the coordinates of a font allow.",
+            ja: "ルール '{0}' の図形が、フォントで扱える座標の範囲を超えています。",
+        },
+        Entry {
+            key: "diag.drawing_too_large.fix",
+            en: "Shorten the text, or make the drawing narrower (widthEm).",
+            ja: "文字列を短くするか、図形の幅（widthEm）を小さくしてください。",
+        },
+        Entry {
+            key: "diag.drawing_failed",
+            en: "The drawing of rule '{0}' could not be made: {1}.",
+            ja: "ルール '{0}' の図形を作れませんでした: {1}。",
+        },
+        Entry {
+            key: "diag.drawing_blank",
+            en: "The output of rule '{0}' has no visible characters, so nothing will appear.",
+            ja: "ルール '{0}' の出力には見える文字がないため、何も表示されません。",
+        },
+        Entry {
+            key: "diag.drawing_needs_shaping",
+            en: "The output of rule '{0}' contains characters that a font normally joins, reorders, or stacks. Split, overlaid, and hidden text sets every character on its own.",
+            ja: "ルール '{0}' の出力には、ふつうは前後とつながったり重なったりする文字が含まれています。分割・重ねる・文字に隠す方式では、1文字ずつ並べて描きます。",
+        },
+        Entry {
+            key: "diag.drawing_needs_shaping.fix",
+            en: "Use the standard mode for this text, or check the result in the preview.",
+            ja: "この文字列には standard（そのまま）を使うか、プレビューで見た目を確かめてください。",
+        },
+        Entry {
+            key: "diag.overlay_text_too_fine",
+            en: "The text of rule '{0}' is so long that the overlay draws it with only about {1} rows per em, which is hard to read.",
+            ja: "ルール '{0}' の文字列が長いため、重ね合わせでは 1em あたり約 {1} 段の粗さになり、読みにくくなります。",
+        },
+        Entry {
+            key: "diag.overlay_text_too_fine.fix",
+            en: "Shorten the text, use algorithm 'partition', or choose 'slices'.",
+            ja: "文字列を短くするか、algorithm を 'partition' にするか、'slices' を選んでください。",
+        },
+        Entry {
+            key: "diag.reveal_qr_contrast",
+            en: "The hidden QR code of rule '{0}' is painted in {1}, which is too dark for its light squares.",
+            ja: "ルール '{0}' の隠した QR コードは {1} で塗られます。明るいマスの色としては暗すぎます。",
+        },
+        Entry {
+            key: "diag.reveal_qr_contrast.fix",
+            en: "Set inkColor to the light background colour of the page, for example #FFFFFF.",
+            ja: "inkColor を、表示するページの明るい背景色（例: #FFFFFF）にしてください。",
+        },
+        Entry {
+            key: "diag.reveal_qr_uncovered",
+            en: "About {1}% of the dark squares of the QR code hidden by rule '{0}' lie outside the strokes, so readers will probably fail.",
+            ja: "ルール '{0}' の隠した QR コードは、黒いマスの約 {1}% が文字の線からはみ出しています。読み取れない可能性が高いです。",
+        },
+        Entry {
+            key: "diag.reveal_qr_uncovered.fix",
+            en: "Hide it in a solid character such as '■', make it smaller, or move it (centerEm, widthEm).",
+            ja: "「■」のように塗りつぶされた文字を使うか、小さくするか、位置（centerEm・widthEm）を変えてください。",
+        },
+        Entry {
+            key: "diag.reveal_uncovered",
+            en: "About {1}% of the drawing hidden by rule '{0}' lies outside the strokes and will not show.",
+            ja: "ルール '{0}' の隠した図形の約 {1}% が文字の線からはみ出していて、見えません。",
+        },
+        Entry {
+            key: "diag.reveal_uncovered.fix",
+            en: "Make it smaller, or move it onto a thick stroke (centerEm, widthEm).",
+            ja: "小さくするか、太い線の上へ動かしてください（centerEm・widthEm）。",
+        },
+        Entry {
             key: "gui.comp.mode_label",
-            en: "How the image appears",
-            ja: "画像の見せ方",
+            en: "How it appears",
+            ja: "見せ方",
         },
         Entry {
             key: "gui.comp.mode_standard",
@@ -1952,8 +2162,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.comp.overlay_polarity",
-            en: "Image tone",
-            ja: "絵の明るさ",
+            en: "Tone",
+            ja: "浮かぶ形の明るさ",
         },
         Entry {
             key: "gui.comp.pol_light_on_dark",
@@ -1967,8 +2177,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.comp.width_em",
-            en: "Image width",
-            ja: "画像の幅",
+            en: "Width",
+            ja: "横幅",
         },
         Entry {
             key: "gui.comp.reveal_center_x",
@@ -1987,8 +2197,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.comp.reveal_ink",
-            en: "Picture color",
-            ja: "絵の色",
+            en: "Color",
+            ja: "隠すものの色",
         },
         Entry {
             key: "gui.comp.reveal_adv_hd",
@@ -2007,7 +2217,7 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.comp.reveal_drag_hint",
-            en: "You can also drag the picture in the magnified preview.",
+            en: "You can also drag it in the magnified preview.",
             ja: "拡大プレビューの中をドラッグしても動かせます。",
         },
         Entry {

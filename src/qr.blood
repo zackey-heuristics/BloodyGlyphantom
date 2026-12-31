@@ -688,6 +688,9 @@ pub fn encode_qr(payload: [u8], ecc: QrEcc) -> QrMatrix fails { QrError } {
     }
 }
 
+/// Light modules a QR code needs on every side to be read reliably.
+pub const QUIET_ZONE_MODULES: u32 = 4
+
 /// Encodes a UTF-8 string into a QR matrix and converts it to a TrueType glyph outline
 /// with at least 4 modules of quiet zone on all four sides.
 pub fn qr_to_glyph(
@@ -698,7 +701,7 @@ pub fn qr_to_glyph(
     ascent: i16,
     descent: i16,
 ) -> (QrMatrix, bglyph.contour.GlyphOutline) fails { QrError, bglyph.contour.ContourError } {
-    let qz = if quiet_zone < 4 { 4 } else { quiet_zone }
+    let qz = std.num.max<u32>(quiet_zone, QUIET_ZONE_MODULES)
     let mat = encode_qr(std.bytes.of_str(text), ecc)?
     let outline = bglyph.contour.bitmap_to_outline(
         mat.modules,

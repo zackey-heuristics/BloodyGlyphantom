@@ -322,8 +322,11 @@ CSS の `@font-face` のみ、あるいはプレイヤーが OS のローカル�
 | 方式 | JavaScript | 全文一致時のみ発火か | `<textarea>` や OS エディタ直接入力 | 向いている用途 |
 |---|---|---|---|---|
 | **`bglyph-shaper.js`（レシピ E）** | 必要（外部依存ゼロの同梱 JS） | **はい**（1 行を単一 run として厳密に `GSUB` 評価。`COLR` v0 / `CPAL` v0 色レイヤー描画にも対応） | 隣接モニター枠（`bindInputPreview`）で対応 | Web 物語ページで一般文への副作用ゼロのまま `管理番号A-031` や `あなたは誰ですか` を全ブラウザ統一発火させたい場合 |
-| **Schema v3 複数区間画像合成（① `slices` / ② `overlay` / ③ `reveal`）** | **不要**（純 CSS `@font-face`・フォント単体） | **いいえ**（区間ごとの局所置換・配置の合成） | **そのまま対応**（`liga`・③は `COLR` v0 対応環境） | JS 無効ページ、フォントファイル単体配布、分割ボックス演出、文字の黒画の中に微細な絵を潜ませる演出（③ `reveal`） |
+| **複数区間の描画方式（① `slices` / ② `overlay` / ③ `reveal`。文章・URL・画像・QRコード）** | **不要**（純 CSS `@font-face`・フォント単体） | **いいえ**（区間ごとの局所置換・配置の合成） | **そのまま対応**（`liga`・③は `COLR` v0 対応環境） | JS 無効ページ、フォントファイル単体配布、分割ボックス演出、文字の黒画の中に微細な絵を潜ませる演出（③ `reveal`） |
 
+- **2 つの言葉がそろうと読める QRコード：** `overlay` を QRコードに使うと、「旧市庁舎」だけ、「B2」だけではただの模様で、「旧市庁舎B2」と続けて書いたときだけスマートフォンで読めるコードになります。明るい背景に暗い文字色で、`verify` が示す推奨サイズ以上（例のコードでは 128 px 以上）で表示してください。片方の層から内容を推測できないことは保証しないので、秘密を守る用途には使わず、演出として使ってください。
+- **黒い四角に潜む QRコード：** `reveal` で `■` の中に隠せます。`■` は `inkColor` と同じ背景色の上に置いてください。
+- 16 通りの設定例は [`examples/06-all-sixteen.json`](../examples/06-all-sixteen.json) にあります。
 - JS を 1 行も使わない純 CSS 比較ページのリファレンスとして [`examples/composition-browser/index.html`](../examples/composition-browser/index.html) を同梱しています（`bglyph-shaper.js` とは完全に分離しており、ブラウザ本来のシェーピングと `COLR` v0 描画を検証できます）。
 - ③ `reveal` を純 CSS で物語ページに載せる際は、要素の `background-color` をルールの `inkColor` と厳密に一致させ（例：`inkColor: "#FFFFFF"` なら `background: #ffffff; color: #111111;`）、`letter-spacing: 0` および `white-space: nowrap` を指定して字間や改行による位置ずれを防いでください。
 

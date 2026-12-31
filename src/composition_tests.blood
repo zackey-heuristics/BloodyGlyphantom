@@ -185,17 +185,14 @@ test "02-overlay: 2x2 subcell visual cryptography invariant (2-of-4 per plane, 2
         assert mask.grid_width == 40 && mask.grid_height == 18
 
         // Direct verification of 32-bit LCG & 2x2 subcell coverage invariant!
-        let ov_res = match try bglyph.contour.build_overlay_planes(
+        let .Ok(layers) = try bglyph.contour.split_halftone(
             mask.dark,
             mask.grid_width,
             mask.grid_height,
             217015u32,
             true, // light-on-dark
-            .Some(1.875),
-            2048,
-            1802,
-            -246,
-        ) {
+        ) else { assert false; return }
+        let ov_res = match try bglyph.contour.place_overlay_layers(move layers, .Some(1.875), 0.85, 2048, 1802, -246) {
             .Ok(r) => r,
             .Err(_) => { assert false; return },
         }
@@ -260,8 +257,9 @@ test "02-overlay: 2x2 subcell visual cryptography invariant (2-of-4 per plane, 2
             threshold: 144,
             composition: .Some(.Overlay {
                 segments: ["旧市庁舎", "B2"],
+                algorithm: .None,
                 seed: 999999,
-                polarity: .LightOnDark,
+                polarity: .Some(.LightOnDark),
                 width_em: .Some(bglyph.model.FiniteF64.from_f64(1.875)),
                 extra_json: [],
             }),
@@ -621,7 +619,7 @@ test "compatibility, segment conflicts & equivalence sharing, Schema v1/v2/v3 fa
             id: "plain-tsuho",
             enabled: true,
             input: "通報",
-            output: .Text { value: "緊急連絡", extra_json: [] },
+            output: .Text { value: "緊急連絡", composition: .None, extra_json: [] },
             extra_json: [],
         })
         let crep2 = bglyph.compiler.validate_project("examples", std_vs_rev, .En)
@@ -733,8 +731,9 @@ test "compatibility, segment conflicts & equivalence sharing, Schema v1/v2/v3 fa
                             threshold: 128,
                             composition: .Some(.Overlay {
                                 segments: ["管理室", "K7"],
+                                algorithm: .None,
                                 seed: 888123,
-                                polarity: .DarkOnLight,
+                                polarity: .Some(.DarkOnLight),
                                 width_em: .Some(bglyph.model.FiniteF64.from_f64(1.5)),
                                 extra_json: [],
                             }),

@@ -570,7 +570,7 @@ priv fn parse_change_op(
 }
 
 pub fn parse_change_request(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<ChangeRequest, bglyph.model.Diagnostic> {
-    parse_change_request_with_max_schema(text, source_name, 3, lang)
+    parse_change_request_with_max_schema(text, source_name, bglyph.model.MAX_SCHEMA_VERSION, lang)
 }
 
 pub fn parse_change_request_with_max_schema(
@@ -963,16 +963,9 @@ priv fn upgraded_project_schema_version(
     rules: [bglyph.model.Rule],
     attachments: [bglyph.model.ProjectAttachment],
 ) -> u64 {
-    if prev_sv >= 3 {
-        return 3
-    }
-    for r in rules {
-        if bglyph.model.rule_output_has_composition(r.output) {
-            return 3
-        }
-    }
-    if prev_sv >= 2 {
-        return 2
+    let v = std.num.max<u64>(prev_sv, bglyph.model.rules_schema_version(rules))
+    if v >= 2 {
+        return v
     }
     for a in attachments {
         if a.protection == .Passphrase {
@@ -1234,8 +1227,8 @@ pub fn write_change_op_json_for_schema(
 
 pub fn write_change_op_json(mut w: std.json.Writer, op: view ChangeOp) {
     let sv: u64 = match op {
-        .Add { rule } => if bglyph.model.rule_output_has_composition(rule.output) { 3 } else { 1 },
-        .Update { patch, .. } => if patch.output is .Some(o) && bglyph.model.rule_output_has_composition(o) { 3 } else { 1 },
+        .Add { rule } => bglyph.model.rule_output_schema_version(rule.output),
+        .Update { patch, .. } => if patch.output is .Some(o) { bglyph.model.rule_output_schema_version(o) } else { 1 },
         .AddAttachment { attachment, .. } => if attachment.protection == .Passphrase { 2 } else { 1 },
         .UpdateAttachment { patch, .. } => if patch.protection.is_some() { 2 } else { 1 },
         _ => 1,
@@ -1301,11 +1294,16 @@ pub fn write_rule_diff_json_for_schema(
     }
 }
 
+priv fn diff_rules_schema_version(diff: view RuleDiffEntry) -> u64 {
+    let before: u64 = if diff.before is .Some(b) { bglyph.model.rule_output_schema_version(b.output) } else { 1 }
+    let after: u64 = if diff.after is .Some(a) { bglyph.model.rule_output_schema_version(a.output) } else { 1 }
+    std.num.max<u64>(before, after)
+}
+
 pub fn write_rule_diff_json(mut w: std.json.Writer, diff: view RuleDiffEntry) {
-    let sv: u64 = if diff.before is .Some(rb) && bglyph.model.rule_output_has_composition(rb.output) {
-        3
-    } else if diff.after is .Some(ra) && bglyph.model.rule_output_has_composition(ra.output) {
-        3
+    let rules_sv = diff_rules_schema_version(diff)
+    let sv: u64 = if rules_sv >= 2 {
+        rules_sv
     } else if diff.protection_removed {
         2
     } else if diff.att_before is .Some(ab) && ab.protection == .Passphrase {
@@ -1356,7 +1354,7 @@ pub fn encode_proposal_pretty(prop: view Proposal) -> str {
 }
 
 pub fn parse_proposal(text: str, source_name: str, lang: bglyph.i18n.Lang) -> Result<Proposal, bglyph.model.Diagnostic> {
-    parse_proposal_with_max_schema(text, source_name, 3, lang)
+    parse_proposal_with_max_schema(text, source_name, bglyph.model.MAX_SCHEMA_VERSION, lang)
 }
 
 pub fn parse_proposal_with_max_schema(
@@ -1528,32 +1526,27 @@ priv fn effective_proposal_schema_version(
     ops: [ChangeOp],
     diffs: [RuleDiffEntry],
 ) -> u64 {
-    if req_sv >= 3
-        || bglyph.model.effective_project_schema_version(base_proj) >= 3
-        || bglyph.model.effective_project_schema_version(next_proj) >= 3
-    {
-        return 3
-    }
+    let v = std.num.max<u64>(
+        req_sv,
+        std.num.max<u64>(
+            bglyph.model.effective_project_schema_version(base_proj),
+            bglyph.model.effective_project_schema_version(next_proj),
+        ),
+    )
     for op in ops {
         match op {
-            .Add { rule } => {
-                if bglyph.model.rule_output_has_composition(rule.output) { return 3 }
-            },
+            .Add { rule } => { v = std.num.max<u64>(v, bglyph.model.rule_output_schema_version(rule.output)) },
             .Update { patch, .. } => {
-                if patch.output is .Some(o) && bglyph.model.rule_output_has_composition(o) { return 3 }
+                if patch.output is .Some(o) { v = std.num.max<u64>(v, bglyph.model.rule_output_schema_version(o)) }
             },
             _ => {},
         }
     }
     for d in diffs {
-        if d.before is .Some(rb) && bglyph.model.rule_output_has_composition(rb.output) { return 3 }
-        if d.after is .Some(ra) && bglyph.model.rule_output_has_composition(ra.output) { return 3 }
+        v = std.num.max<u64>(v, diff_rules_schema_version(d))
     }
-    if req_sv >= 2
-        || bglyph.model.effective_project_schema_version(base_proj) >= 2
-        || bglyph.model.effective_project_schema_version(next_proj) >= 2
-    {
-        return 2
+    if v >= 2 {
+        return v
     }
     for op in ops {
         match op {

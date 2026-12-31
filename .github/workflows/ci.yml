@@ -375,5 +375,7 @@ jobs:
           path: |
             artifacts/test-${{ matrix.artifact_id }}.log
             artifacts/ui-bench-${{ matrix.artifact_id }}.txt
+            artifacts/output-modes-${{ matrix.artifact_id }}.md
+            artifacts/output-modes-${{ matrix.artifact_id }}/
           if-no-files-found: ignore
           retention-days: 14

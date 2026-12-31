@@ -606,11 +606,11 @@ pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs {
         let out: bglyph.model.RuleOutput = if idx % 25 == 0 {
             .Image { path: "assets/plan.png", threshold: (120 + (idx % 60)).to_u8(), composition: .None, extra_json: [] }
         } else if idx % 10 == 0 {
-            .Qr { value: "https://example.com/archive/$idx", ecc: .M, extra_json: [] }
+            .Qr { value: "https://example.com/archive/$idx", ecc: .M, composition: .None, extra_json: [] }
         } else if idx % 4 == 0 {
-            .Url { value: "https://example.com/doc/$idx", extra_json: [] }
+            .Url { value: "https://example.com/doc/$idx", composition: .None, extra_json: [] }
         } else {
-            .Text { value: "調査記録第$d3$d2$d1$d0番の保管庫を確認してください。", extra_json: [] }
+            .Text { value: "調査記録第$d3$d2$d1$d0番の保管庫を確認してください。", composition: .None, extra_json: [] }
         }
         proj.rules.push(bglyph.model.Rule {
             id: "rule_$idx",
@@ -634,7 +634,7 @@ pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs {
                     id: "bench_reply",
                     enabled: true,
                     input: "あなたはだれですか",
-                    output: .Text { value: "まだ、覚えていたんですね。", extra_json: [] },
+                    output: .Text { value: "まだ、覚えていたんですね。", composition: .None, extra_json: [] },
                     extra_json: [],
                 },
             },
@@ -1095,8 +1095,9 @@ priv fn generate_composition_bench_project(base_dir: str) -> str needs { std.sys
             threshold: 144,
             composition: .Some(.Overlay {
                 segments: ["管理室", "B2"],
+                algorithm: .None,
                 seed: 217015,
-                polarity: .LightOnDark,
+                polarity: .Some(.LightOnDark),
                 width_em: .Some(bglyph.model.FiniteF64.from_f64(1.875)),
                 extra_json: [],
             }),
@@ -1143,7 +1144,7 @@ priv fn run_composition_bench_suite(proj_path: str) needs {
     std.tasks.Tasks,
     bglyph.platform.PlatformSys,
 } {
-    write_out_str("\n=== SCHEMA v3 MULTI-SEGMENT COMPOSITION & HIGH-DPI ZOOM LOUPE BENCHMARK ===\n")
+    write_out_str("\n=== DRAWING MODES & HIGH-DPI ZOOM LOUPE BENCHMARK ===\n")
 
     scope {
         let mailbox = std.sync.Shared.new_mutex(bglyph.gui.WorkerMailbox.new())
@@ -1232,6 +1233,63 @@ priv fn run_composition_bench_suite(proj_path: str) needs {
             }
             let settle_ns = std.perf.now_ns() - t_last
             print_stats_row(summarize_samples("C2. 32x Loupe Drag [UI/ev]  ", settle_ns, move burst_ui, s.perf_stats))
+        }
+
+        // C3. Every output with every drawing mode: 32 switches of one or the other, ending in all 16 combinations
+        let _ = step_async_turn_and_settle(mut s, .SelectRule { index: reveal_idx - 1 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        {
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            for i in 0..iters {
+                let pair = i / 2
+                let msg: bglyph.gui.Msg = if (i % 2) == 0 {
+                    .SetRuleDrawingMode { mode_idx: pair % 4 }
+                } else {
+                    .SetRuleOutputKind { kind_idx: (pair + pair / 4) % 4 }
+                }
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, move msg, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            let snap = s.perf_stats
+            print_stats_row(summarize_samples("C3. Output/mode switch [UI] ", ui_samples[0], move ui_samples, snap))
+            print_stats_row(summarize_samples("    Output/mode [Preview]   ", pv_samples[0], move pv_samples, snap))
+        }
+
+        // C4. Rapid width drag on an overlaid QR code
+        let _ = step_async_turn_and_settle(mut s, .SetRuleOutputKind { kind_idx: 3 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+        let _ = step_async_turn_and_settle(mut s, .SetRuleDrawingMode { mode_idx: 2 }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        {
+            let burst_ui: Vec<u64> = Vec.with_capacity(iters)
+            let t_last: u64 = 0
+            for i in 0..iters {
+                let (u_ns, _) = step_async_turn_and_settle(
+                    mut s,
+                    .SetRuleOverlayWidthSlider { val: 1.0f32 + (i.to_f32() * 0.03f32) },
+                    mut scene,
+                    mut fake_shell,
+                    mailbox,
+                    wake_sink,
+                    done_ch,
+                    false,
+                )
+                burst_ui.push(u_ns)
+                t_last = std.perf.now_ns()
+            }
+            while s.preview_computing {
+                let _ = done_ch.recv_timeout(10_000_000_000)
+                if bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0) {
+                    s.pending_main_bitmap = .None
+                    s.pending_base_bitmap = .None
+                    s.pending_zoom_bitmap = .None
+                    scene.invalidate()
+                    let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+                }
+            }
+            let settle_ns = std.perf.now_ns() - t_last
+            print_stats_row(summarize_samples("C4. 32x QR width drag [UI]  ", settle_ns, move burst_ui, s.perf_stats))
         }
 
         std.sync.Shared.with_mutex(mailbox) { mut mb =>

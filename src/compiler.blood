@@ -20,12 +20,17 @@ pub struct PlannedLogicalRuleSummary {
     pub rule_id: str
     pub enabled: bool
     pub output_kind: str
+    /// `slices`, `overlay`, `reveal`, or `standard` for images; `none` for other outputs drawn normally.
     pub composition_mode: str
+    /// The same for every output: `standard`, `slices`, `overlay`, or `reveal`.
+    pub drawing_mode: str
     pub input: str
     pub total_orig_advance_units: i32
     pub total_effective_advance_units: i32
     pub appended_glyph_ids: Vec<u16>
     pub slice_cuts_units: Vec<i32>
+    /// The algorithm in effect, also when the project leaves it out.
+    pub overlay_algorithm: Option<str>
     pub overlay_seed: Option<u32>
     pub overlay_polarity: Option<str>
     pub overlay_bounds_units: Option<[i32; 4]>
@@ -33,6 +38,10 @@ pub struct PlannedLogicalRuleSummary {
     pub reveal_local_center_units: Option<[i32; 2]>
     pub reveal_size_units: Option<[i32; 2]>
     pub reveal_ink_color: Option<str>
+    /// Modules along one side of a QR code, without its margin.
+    pub qr_modules: Option<u32>
+    /// Side of one module in font units. Readers need a few pixels per module.
+    pub qr_module_units: Option<f64>
     pub segments: Vec<PlannedSegmentSummary>
 }
 
@@ -42,6 +51,7 @@ pub fn write_planned_rule_summary_json(mut w: std.json.Writer, s: view PlannedLo
         w.field_bool("enabled", s.enabled)
         w.field_str("outputKind", s.output_kind)
         w.field_str("compositionMode", s.composition_mode)
+        w.field_str("drawingMode", s.drawing_mode)
         w.field_str("input", s.input)
         w.field_i64("totalOrigAdvanceUnits", s.total_orig_advance_units.to_i64())
         w.field_i64("totalEffectiveAdvanceUnits", s.total_effective_advance_units.to_i64())
@@ -54,6 +64,9 @@ pub fn write_planned_rule_summary_json(mut w: std.json.Writer, s: view PlannedLo
             w.array { mut w =>
                 for c in s.slice_cuts_units { w.i64(c.to_i64()) }
             }
+        }
+        if s.overlay_algorithm is .Some(alg) {
+            w.field_str("overlayAlgorithm", alg)
         }
         if s.overlay_seed is .Some(sd) {
             w.field_u64("overlaySeed", sd.to_u64())
@@ -94,6 +107,13 @@ pub fn write_planned_rule_summary_json(mut w: std.json.Writer, s: view PlannedLo
         if s.reveal_ink_color is .Some(ic) {
             w.field_str("revealInkColor", ic)
         }
+        if s.qr_modules is .Some(n) {
+            w.field_u64("qrModules", n.to_u64())
+        }
+        if s.qr_module_units is .Some(mu) {
+            w.key("qrModuleUnits")
+            bglyph.model.write_clean_json_num(mut w, bglyph.model.FiniteF64.from_f64(std.f64.round(mu * 1000.0) / 1000.0))
+        }
         w.key("segments")
         w.array { mut w =>
             for seg in s.segments {
@@ -126,6 +146,7 @@ pub struct ValidationReport {
 
 pub struct CompiledTtf {
     pub ttf_bytes: Vec<u8>
+    pub units_per_em: u16
     pub base_metadata: bglyph.ttf_core.FontLicenseMetadata
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub appended_glyph_count: u64
@@ -175,6 +196,7 @@ priv struct CachedBaseFontEntry {
 pub struct CompileCache {
     priv base_entry: Option<CachedBaseFontEntry>
     priv qr_cache: Map<str, bglyph.contour.GlyphOutline>
+    priv qr_matrix_cache: Map<str, bglyph.qr.QrMatrix>
     priv image_cache: Map<str, bglyph.image_glyph.ImageGlyphResult>
     priv mask_cache: Map<str, bglyph.image_glyph.BinaryImageMask>
     /// Live preview only: drawn in place of an image file that does not exist.
@@ -187,6 +209,7 @@ pub fn new_compile_cache() -> CompileCache {
     CompileCache {
         base_entry: .None,
         qr_cache: Map.new(),
+        qr_matrix_cache: Map.new(),
         image_cache: Map.new(),
         mask_cache: Map.new(),
         missing_image_stand_in: .None,
@@ -844,12 +867,9 @@ priv fn map_string_gids_with_cmap(
     let ok = true
     for ch in text.chars() {
         let u: u32 = ch
-        if (try cmap.get(u)).ok() is .Some(gid) {
-            if gid == 0 {
-                ok = false
-            } else {
-                gids.push(gid)
-            }
+        let gid = (try cmap.get(u)).ok() ?? 0u16
+        if gid != 0 {
+            gids.push(gid)
         } else {
             ok = false
             let hex = hex_codepoint(u)
@@ -1236,19 +1256,45 @@ priv fn alloc_appended_gid(
     .Some(gid)
 }
 
+/// Everything the substitution rules of one font are collected in.
+priv struct UnitRegistry {
+    units: Vec<RegisteredUnit>
+    by_str: Map<str, u64>
+    by_gid_key: Map<str, u64>
+    active_triggers: Vec<ActiveTriggerPlan>
+    appended_glyphs: Vec<bglyph.ttf_core.AppendedGlyph>
+    multi_ligs: Vec<bglyph.ttf_minimal.LigRule>
+    single_triggers: Vec<(u16, u16)>
+    single_expansions: Vec<(u16, u16)>
+    multi_expansions: Vec<bglyph.ttf_minimal.ExpandRule>
+    colr_specs: Vec<bglyph.ttf_core.ColrV0GlyphSpec>
+    next_gid: u32
+    upem: u16
+    rule_summaries: Vec<PlannedLogicalRuleSummary>
+    active_logical_rule_count: u64
+}
+
+priv fn new_unit_registry(num_glyphs: u16, upem: u16) -> UnitRegistry {
+    UnitRegistry {
+        units: [],
+        by_str: Map.new(),
+        by_gid_key: Map.new(),
+        active_triggers: [],
+        appended_glyphs: [],
+        multi_ligs: [],
+        single_triggers: [],
+        single_expansions: [],
+        multi_expansions: [],
+        colr_specs: [],
+        next_gid: if num_glyphs > 0 { num_glyphs.to_u32() } else { 1000 },
+        upem,
+        rule_summaries: [],
+        active_logical_rule_count: 0,
+    }
+}
+
 priv fn register_and_allocate_unit(
-    mut units: Vec<RegisteredUnit>,
-    mut by_str: Map<str, u64>,
-    mut by_gid_key: Map<str, u64>,
-    mut active_triggers: Vec<ActiveTriggerPlan>,
-    mut appended_glyphs: Vec<bglyph.ttf_core.AppendedGlyph>,
-    mut multi_ligs: Vec<bglyph.ttf_minimal.LigRule>,
-    mut single_triggers: Vec<(u16, u16)>,
-    mut single_expansions: Vec<(u16, u16)>,
-    mut multi_expansions: Vec<bglyph.ttf_minimal.ExpandRule>,
-    mut colr_specs: Vec<bglyph.ttf_core.ColrV0GlyphSpec>,
-    mut next_gid: u32,
-    upem: u16,
+    mut reg: UnitRegistry,
     allocate_gsub: bool,
     rule_idx: u64,
     rule_id: str,
@@ -1279,25 +1325,25 @@ priv fn register_and_allocate_unit(
         ""
     }
 
-    let hit_idx_opt: Option<u64> = if (try by_str.get(seg_str.clone())).ok() is .Some(ix) {
+    let hit_idx_opt: Option<u64> = if (try reg.by_str.get(seg_str.clone())).ok() is .Some(ix) {
         .Some(ix)
-    } else if !gkey.is_empty() && ((try by_gid_key.get(gkey.clone())).ok() is .Some(gix)) {
+    } else if !gkey.is_empty() && ((try reg.by_gid_key.get(gkey.clone())).ok() is .Some(gix)) {
         .Some(gix)
     } else {
         .None
     }
 
     if hit_idx_opt is .Some(prev_ix) {
-        let prev_same_rule = units[prev_ix].rule_idx == rule_idx
-        let prev_is_comp = units[prev_ix].is_composition
-        let prev_rule_id = units[prev_ix].rule_id.clone()
-        let prev_seg_str = units[prev_ix].seg_str.clone()
-        let prev_role = units[prev_ix].role_desc.clone()
-        let eq_action = units[prev_ix].action == action
+        let prev_same_rule = reg.units[prev_ix].rule_idx == rule_idx
+        let prev_is_comp = reg.units[prev_ix].is_composition
+        let prev_rule_id = reg.units[prev_ix].rule_id.clone()
+        let prev_seg_str = reg.units[prev_ix].seg_str.clone()
+        let prev_role = reg.units[prev_ix].role_desc.clone()
+        let eq_action = reg.units[prev_ix].action == action
 
         if prev_same_rule {
             if eq_action {
-                return units[prev_ix].allocated_target_gids.clone()
+                return reg.units[prev_ix].allocated_target_gids.clone()
             } else {
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Error,
@@ -1352,7 +1398,7 @@ priv fn register_and_allocate_unit(
                         suggestion: "",
                     })
                 }
-                return units[prev_ix].allocated_target_gids.clone()
+                return reg.units[prev_ix].allocated_target_gids.clone()
             } else {
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Error,
@@ -1383,8 +1429,8 @@ priv fn register_and_allocate_unit(
             },
             .ReplaceWithOutline { outline } => {
                 if alloc_appended_gid(
-                    mut appended_glyphs,
-                    mut next_gid,
+                    mut reg.appended_glyphs,
+                    mut reg.next_gid,
                     .SimpleOutline { outline: outline.clone() },
                     rule_id.clone(),
                     field_path.clone(),
@@ -1393,20 +1439,20 @@ priv fn register_and_allocate_unit(
                     rule_appended_ids.push(fgid)
                     target_gids.push(fgid)
                     if seg_gids.len() >= 2 {
-                        multi_ligs.push(bglyph.ttf_minimal.LigRule {
+                        reg.multi_ligs.push(bglyph.ttf_minimal.LigRule {
                             trigger_gids: seg_gids.clone(),
                             target_gid: fgid,
                         })
                     } else {
-                        single_triggers.push((seg_gids[0], fgid))
+                        reg.single_triggers.push((seg_gids[0], fgid))
                     }
                 }
             },
             .ExpandToBaseGids { dst_gids } => {
                 if alloc_appended_gid(
-                    mut appended_glyphs,
-                    mut next_gid,
-                    .SimpleOutline { outline: bglyph.contour.empty_outline(upem) },
+                    mut reg.appended_glyphs,
+                    mut reg.next_gid,
+                    .SimpleOutline { outline: bglyph.contour.empty_outline(reg.upem) },
                     rule_id.clone(),
                     field_path.clone(),
                     mut diags,
@@ -1414,17 +1460,17 @@ priv fn register_and_allocate_unit(
                     rule_appended_ids.push(mid_gid)
                     target_gids = dst_gids.clone()
                     if seg_gids.len() >= 2 {
-                        multi_ligs.push(bglyph.ttf_minimal.LigRule {
+                        reg.multi_ligs.push(bglyph.ttf_minimal.LigRule {
                             trigger_gids: seg_gids.clone(),
                             target_gid: mid_gid,
                         })
                     } else {
-                        single_triggers.push((seg_gids[0], mid_gid))
+                        reg.single_triggers.push((seg_gids[0], mid_gid))
                     }
                     if dst_gids.len() == 1 {
-                        single_expansions.push((mid_gid, dst_gids[0]))
+                        reg.single_expansions.push((mid_gid, dst_gids[0]))
                     } else if dst_gids.len() >= 2 {
-                        multi_expansions.push(bglyph.ttf_minimal.ExpandRule {
+                        reg.multi_expansions.push(bglyph.ttf_minimal.ExpandRule {
                             src_gid: mid_gid,
                             dst_gids: dst_gids.clone(),
                         })
@@ -1433,8 +1479,8 @@ priv fn register_and_allocate_unit(
             },
             .RevealAdjustLast { last_base_gid, adjusted_last_adv } => {
                 if alloc_appended_gid(
-                    mut appended_glyphs,
-                    mut next_gid,
+                    mut reg.appended_glyphs,
+                    mut reg.next_gid,
                     .CloneBaseGlyphWithAdvance {
                         src_base_gid: last_base_gid,
                         advance_width: adjusted_last_adv,
@@ -1445,12 +1491,12 @@ priv fn register_and_allocate_unit(
                 ) is .Some(adj_gid) {
                     rule_appended_ids.push(adj_gid)
                     if seg_gids.len() == 1 {
-                        single_triggers.push((seg_gids[0], adj_gid))
+                        reg.single_triggers.push((seg_gids[0], adj_gid))
                         target_gids.push(adj_gid)
                     } else {
                         if alloc_appended_gid(
-                            mut appended_glyphs,
-                            mut next_gid,
+                            mut reg.appended_glyphs,
+                            mut reg.next_gid,
                             .SimpleOutline { outline: bglyph.contour.empty_outline(0) },
                             rule_id.clone(),
                             field_path.clone(),
@@ -1463,11 +1509,11 @@ priv fn register_and_allocate_unit(
                             }
                             exp.push(adj_gid)
                             target_gids = exp.clone()
-                            multi_ligs.push(bglyph.ttf_minimal.LigRule {
+                            reg.multi_ligs.push(bglyph.ttf_minimal.LigRule {
                                 trigger_gids: seg_gids.clone(),
                                 target_gid: mid_gid,
                             })
-                            multi_expansions.push(bglyph.ttf_minimal.ExpandRule {
+                            reg.multi_expansions.push(bglyph.ttf_minimal.ExpandRule {
                                 src_gid: mid_gid,
                                 dst_gids: move exp,
                             })
@@ -1477,24 +1523,24 @@ priv fn register_and_allocate_unit(
             },
             .RevealPrependStencil { stencil_outline, ink_rgb } => {
                 let layer_opt = alloc_appended_gid(
-                    mut appended_glyphs,
-                    mut next_gid,
+                    mut reg.appended_glyphs,
+                    mut reg.next_gid,
                     .SimpleOutline { outline: stencil_outline.clone() },
                     rule_id.clone(),
                     field_path.clone(),
                     mut diags,
                 )
                 let base_colr_opt = alloc_appended_gid(
-                    mut appended_glyphs,
-                    mut next_gid,
+                    mut reg.appended_glyphs,
+                    mut reg.next_gid,
                     .SimpleOutline { outline: bglyph.contour.empty_outline(0) },
                     rule_id.clone(),
                     field_path.clone(),
                     mut diags,
                 )
                 let mid_opt = alloc_appended_gid(
-                    mut appended_glyphs,
-                    mut next_gid,
+                    mut reg.appended_glyphs,
+                    mut reg.next_gid,
                     .SimpleOutline { outline: bglyph.contour.empty_outline(0) },
                     rule_id.clone(),
                     field_path.clone(),
@@ -1504,24 +1550,24 @@ priv fn register_and_allocate_unit(
                     rule_appended_ids.push(layer_gid)
                     rule_appended_ids.push(colr_base_gid)
                     rule_appended_ids.push(mid_gid)
-                    colr_specs.push(bglyph.ttf_core.ColrV0GlyphSpec {
+                    reg.colr_specs.push(bglyph.ttf_core.ColrV0GlyphSpec {
                         base_gid: colr_base_gid,
                         layer_gid,
                         rgb: ink_rgb,
                     })
                     if seg_gids.len() >= 2 {
-                        multi_ligs.push(bglyph.ttf_minimal.LigRule {
+                        reg.multi_ligs.push(bglyph.ttf_minimal.LigRule {
                             trigger_gids: seg_gids.clone(),
                             target_gid: mid_gid,
                         })
                     } else {
-                        single_triggers.push((seg_gids[0], mid_gid))
+                        reg.single_triggers.push((seg_gids[0], mid_gid))
                     }
                     let exp: Vec<u16> = Vec.with_capacity(seg_gids.len() + 1)
                     exp.push(colr_base_gid)
                     for g in seg_gids { exp.push(g) }
                     target_gids = exp.clone()
-                    multi_expansions.push(bglyph.ttf_minimal.ExpandRule {
+                    reg.multi_expansions.push(bglyph.ttf_minimal.ExpandRule {
                         src_gid: mid_gid,
                         dst_gids: move exp,
                     })
@@ -1532,20 +1578,20 @@ priv fn register_and_allocate_unit(
         target_gids = seg_gids.clone()
     }
 
-    let new_unit_idx = units.len()
-    by_str.insert(seg_str.clone(), new_unit_idx)
+    let new_unit_idx = reg.units.len()
+    reg.by_str.insert(seg_str.clone(), new_unit_idx)
     if !gkey.is_empty() {
-        by_gid_key.insert(gkey.clone(), new_unit_idx)
+        reg.by_gid_key.insert(gkey.clone(), new_unit_idx)
     }
     if !(action is .PreserveBase) && !seg_gids.is_empty() {
-        active_triggers.push(ActiveTriggerPlan {
+        reg.active_triggers.push(ActiveTriggerPlan {
             rule_idx,
             rule_id: rule_id.clone(),
             input_str: seg_str.clone(),
             input_gids: seg_gids.clone(),
         })
     }
-    units.push(RegisteredUnit {
+    reg.units.push(RegisteredUnit {
         rule_idx,
         rule_id: rule_id.clone(),
         is_composition,
@@ -1656,1271 +1702,1308 @@ priv fn load_cached_or_fresh_binary_mask(
     }
 }
 
-priv fn plan_rules_unified(
-    project_dir: str,
-    proj: view bglyph.model.Project,
-    base_rel_path: str,
+priv fn note(
+    mut diags: Vec<bglyph.model.Diagnostic>,
+    severity: bglyph.model.Severity,
+    code: str,
+    rule_id: str,
+    field: str,
+    message: str,
+    suggestion: str,
+) {
+    diags.push(bglyph.model.Diagnostic {
+        severity,
+        code: code.clone(),
+        rule_id: rule_id.clone(),
+        field: field.clone(),
+        message: message.clone(),
+        suggestion: suggestion.clone(),
+    })
+}
+
+// --- Checks shared by the full planner and the UI thread's in-memory validation ---
+
+priv fn check_rule_id(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    mut seen_ids: Set<str>,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if rule.id.trim().is_empty() {
+        note(mut diags, .Error, "EMPTY_RULE_ID", "", "$field_base.id", bglyph.i18n.tr(lang, "diag.empty_rule_id"), "")
+    } else if !seen_ids.insert(rule.id.clone()) {
+        note(
+            mut diags, .Error, "DUPLICATE_RULE_ID", rule.id, "$field_base.id",
+            bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
+            bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
+        )
+    }
+}
+
+/// Checks the input of an enabled rule. Returns `false` when the rule cannot be planned at all.
+priv fn check_rule_input(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    reg: view UnitRegistry,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> bool {
+    if rule.input.is_empty() {
+        note(
+            mut diags, .Error, "EMPTY_TRIGGER", rule.id, "$field_base.input",
+            bglyph.i18n.fmt(lang, "diag.empty_trigger", [rule.id.clone()]),
+            bglyph.i18n.tr(lang, "diag.empty_trigger.fix"),
+        )
+        return false
+    }
+    if rule.input.contains("\n") || rule.input.contains("\r") {
+        note(
+            mut diags, .Error, "MULTILINE_TRIGGER", rule.id, "$field_base.input",
+            bglyph.i18n.fmt(lang, "diag.multiline_trigger", [rule.id.clone()]),
+            bglyph.i18n.tr(lang, "diag.multiline_trigger.fix"),
+        )
+        return false
+    }
+
+    if !bglyph.model.rule_output_has_composition(rule.output) {
+        match classify_trigger_run_compat(rule.input) {
+            .WebShaperOnly => {
+                let alt = suggest_single_script_trigger(rule.input)
+                note(
+                    mut diags, .Warning, "MIXED_SCRIPT_RUN_WARNING", rule.id, "$field_base.input",
+                    bglyph.i18n.fmt(lang, "diag.mixed_script", [rule.input.clone(), rule.id.clone()]),
+                    bglyph.i18n.fmt(lang, "diag.mixed_script.fix", [alt]),
+                )
+            },
+            .MacSafariOrWebShaperOnly => {
+                note(
+                    mut diags, .Info, "KANJI_KANA_BLINK_RUN_HINT", rule.id, "$field_base.input",
+                    bglyph.i18n.fmt(lang, "diag.kanji_kana_run", [rule.input.clone(), rule.id.clone()]),
+                    bglyph.i18n.tr(lang, "diag.kanji_kana_run.fix"),
+                )
+            },
+            _ => {},
+        }
+    }
+    let has_combining = false
+    for ch in rule.input.chars() {
+        if is_variation_or_combining(ch) { has_combining = true }
+    }
+    if has_combining {
+        note(
+            mut diags, .Warning, "COMBINING_OR_VARIATION_INPUT", rule.id, "$field_base.input",
+            bglyph.i18n.fmt(lang, "diag.norm_combining", [rule.input.clone(), rule.id.clone()]),
+            "",
+        )
+    }
+    if sample_unconflated_variant(rule.input) is .Some(variant_ex) {
+        if !reg.by_str.contains(variant_ex) {
+            note(
+                mut diags, .Info, "NORMALIZATION_VARIANT_HINT", rule.id, "$field_base.input",
+                bglyph.i18n.fmt(lang, "diag.norm_variant", [rule.input.clone(), rule.id.clone(), variant_ex.clone()]),
+                bglyph.i18n.fmt(lang, "diag.norm_variant.fix", [variant_ex]),
+            )
+        }
+    }
+    true
+}
+
+priv fn map_rule_input(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    cmap_opt: Option<view Map<u32, u16>>,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<Vec<u16>> {
+    if cmap_opt is .Some(cm) {
+        map_string_gids_with_cmap(cm, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
+    } else {
+        .None
+    }
+}
+
+/// Identifies what an output shows, so that two rules can tell whether they draw the same thing.
+priv fn output_signature(output: view bglyph.model.RuleOutput) -> str {
+    match output {
+        .Text { value, .. } => "line:$value",
+        .Url { value, .. } => "line:$value",
+        .Image { path, threshold, .. } => "img:$path:$threshold",
+        .Qr { value, ecc, .. } => "qr:${ecc.as_str()}:$value",
+    }
+}
+
+priv fn output_label(output: view bglyph.model.RuleOutput) -> str {
+    match output {
+        .Text { value, .. } => "text('$value')",
+        .Url { value, .. } => "url('$value')",
+        .Image { path, .. } => "image('$path')",
+        .Qr { value, .. } => "qr('$value')",
+    }
+}
+
+/// Everything about an output's own content that can be checked without reading files.
+priv struct OutputContent {
+    /// Whether the content can be drawn.
+    usable: bool
+    /// The glyphs of a text or URL.
+    line_gids: Vec<u16>
+}
+
+priv fn check_output_content(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    cmap_opt: Option<view Map<u32, u16>>,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> OutputContent {
+    if rule.output is .Image { path, .. } {
+        let safe = bglyph.model.is_safe_relative_path(path)
+        if !safe {
+            note(
+                mut diags, .Error, "UNSAFE_ASSET_PATH", rule.id, "$field_base.output.path",
+                bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [path.clone()]),
+                bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+            )
+        }
+        return OutputContent { usable: safe, line_gids: [] }
+    }
+
+    let value_field = "$field_base.output.value"
+    let value = match rule.output {
+        .Text { value, .. } => value.clone(),
+        .Url { value, .. } => value.clone(),
+        .Qr { value, .. } => value.clone(),
+        .Image { .. } => "",
+    }
+    if value.is_empty() {
+        note(
+            mut diags, .Error, "EMPTY_OUTPUT_VALUE", rule.id, value_field,
+            bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
+            "",
+        )
+        return OutputContent { usable: false, line_gids: [] }
+    }
+    if rule.output is .Qr { .. } {
+        return OutputContent { usable: true, line_gids: [] }
+    }
+    if rule.output is .Url { .. } && !value.starts_with("https://") && !value.starts_with("http://") {
+        note(
+            mut diags, .Warning, "URL_SCHEME_WARNING", rule.id, value_field,
+            bglyph.i18n.fmt(lang, "diag.url_scheme", [value.clone(), rule.id.clone()]),
+            "",
+        )
+    }
+    if cmap_opt is .Some(cm) {
+        if map_string_gids_with_cmap(cm, value, rule.id, value_field, false, lang, mut diags) is .Some(gids) {
+            if gids.len() <= MAX_EXPANSION_GLYPHS {
+                return OutputContent { usable: true, line_gids: gids }
+            }
+            note(
+                mut diags, .Error, "OUTPUT_TEXT_TOO_LONG", rule.id, value_field,
+                bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${gids.len()}", "$MAX_EXPANSION_GLYPHS"]),
+                bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
+            )
+        }
+    }
+    OutputContent { usable: false, line_gids: [] }
+}
+
+priv fn empty_rule_summary(rule: view bglyph.model.Rule) -> PlannedLogicalRuleSummary {
+    let mode = rule.output.drawing_mode_str()
+    let has_mode_label = bglyph.model.rule_output_has_composition(rule.output) || rule.output is .Image { .. }
+    PlannedLogicalRuleSummary {
+        rule_id: rule.id.clone(),
+        enabled: rule.enabled,
+        output_kind: rule.output.kind_str(),
+        composition_mode: if has_mode_label { mode.clone() } else { "none" },
+        drawing_mode: mode,
+        input: rule.input.clone(),
+        total_orig_advance_units: 0,
+        total_effective_advance_units: 0,
+        appended_glyph_ids: [],
+        slice_cuts_units: [],
+        overlay_algorithm: if rule.output.overlay_algorithm() is .Some(alg) { .Some(alg.as_str()) } else { .None },
+        overlay_seed: .None,
+        overlay_polarity: .None,
+        overlay_bounds_units: .None,
+        reveal_global_center_units: .None,
+        reveal_local_center_units: .None,
+        reveal_size_units: .None,
+        reveal_ink_color: .None,
+        qr_modules: .None,
+        qr_module_units: .None,
+        segments: [],
+    }
+}
+
+/// Registers a rule that replaces its whole input at once. With `allocate`, the rule also gets its
+/// glyphs and a summary; without, it only takes part in the conflict checks.
+priv fn register_standard_rule(
+    mut reg: UnitRegistry,
+    allocate: bool,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    input_gids: Option<Vec<u16>>,
+    move action: SubstActionSpec,
+    effective_advance: i32,
+    h_advances: [u16],
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    let appended_ids: Vec<u16> = []
+    let base_gids: Vec<u16> = if input_gids is .Some(ig) { ig.clone() } else { [] }
+    let orig_adv = sum_gids_advance(base_gids, h_advances, reg.upem)
+    let action_kind = if action is .ExpandToBaseGids { .. } { "text_expand" } else { "single_ligature" }
+    let target_gids = register_and_allocate_unit(
+        mut reg, allocate, rule_idx, rule.id, "$field_base.input", false,
+        rule.input, input_gids, output_label(rule.output), move action,
+        mut appended_ids, lang, mut diags,
+    )
+    if !allocate || target_gids.is_empty() { return }
+    reg.active_logical_rule_count += 1
+    let summary = empty_rule_summary(rule)
+    summary.total_orig_advance_units = orig_adv
+    summary.total_effective_advance_units = effective_advance
+    summary.appended_glyph_ids = move appended_ids
+    summary.segments.push(PlannedSegmentSummary {
+        index: 0,
+        text: rule.input.clone(),
+        base_gids,
+        action_kind,
+        target_gids,
+        orig_advance_units: orig_adv,
+        effective_advance_units: effective_advance,
+        run_compat: classify_trigger_run_compat(rule.input).as_str(),
+    })
+    reg.rule_summaries.push(move summary)
+}
+
+/// How the segments before the last one move the text, and where the hidden drawing goes.
+priv struct RevealFrame {
+    /// One per segment before the last.
+    actions: Vec<SubstActionSpec>
+    adjusted_advs: Vec<i32>
+    valid: bool
+    global_center: [i32; 2]
+    local_center: [i32; 2]
+    width_units: i32
+    ink_hex: str
+    ink_rgb: u32
+}
+
+/// The segments of a composition, checked and mapped to glyphs. The same for every kind of output.
+priv struct CompositionFrame {
+    segments: Vec<str>
+    gids: Vec<Option<Vec<u16>>>
+    all_mapped: bool
+    orig_advs: Vec<i32>
+    reveal: Option<RevealFrame>
+}
+
+priv fn warn_single_char_segment(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    k: u64,
+    segment: str,
+    mode: str,
+    effect: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if char_len_of(segment) != 1 { return }
+    note(
+        mut diags, .Warning, "SINGLE_CHAR_SEGMENT_COLLATERAL", rule.id, "$field_base.output.composition.segments[$k]",
+        bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [segment.clone(), rule.id.clone(), mode.clone(), effect.clone()]),
+        "",
+    )
+}
+
+priv fn frame_composition(
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    comp: view bglyph.model.Composition,
     cmap_opt: Option<view Map<u32, u16>>,
     h_advances: [u16],
-    num_glyphs: u16,
+    upem: u16,
+    base_rel_path: str,
+    colr_incompat_opt: Option<str>,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<CompositionFrame> {
+    let segments: Vec<str> = comp.segments_view().to_owned()
+    let n = segments.len()
+    let mode = comp.mode_str()
+    let comp_field = "$field_base.output.composition"
+    let count_ok = if comp is .Overlay { .. } { n == 2 } else { n >= 2 }
+    if !count_ok {
+        note(
+            mut diags, .Error, "INVALID_COMPOSITION_SEGMENTS", rule.id, "$comp_field.segments",
+            bglyph.i18n.fmt(lang, "diag.comp_segment_count", [rule.id.clone(), mode.clone(), if comp is .Overlay { .. } { "2" } else { "2+" }, "$n"]),
+            bglyph.i18n.tr(lang, "diag.comp_segment_count.fix"),
+        )
+        return .None
+    }
+    if comp is .Slices { weights: .Some(ws), .. } {
+        if ws.len() != n {
+            note(
+                mut diags, .Error, "INVALID_COMPOSITION_ARG", rule.id, "$comp_field.weights",
+                bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights", rule.id.clone(), "${ws.len()} != $n"]),
+                "",
+            )
+            return .None
+        }
+    }
+    if !validate_composition_segments_structure(rule.id, field_base, rule.input, segments, lang, mut diags) {
+        return .None
+    }
+
+    let gids: Vec<Option<Vec<u16>>> = Vec.with_capacity(n)
+    let orig_advs: Vec<i32> = Vec.with_capacity(n)
+    let all_mapped = cmap_opt.is_some()
+    for k in 0..n {
+        let seg_gids: Option<Vec<u16>> = if cmap_opt is .Some(cm) {
+            map_string_gids_with_cmap(cm, segments[k], rule.id, "$comp_field.segments[$k]", true, lang, mut diags)
+        } else {
+            .None
+        }
+        if seg_gids is .Some(sg) {
+            orig_advs.push(sum_gids_advance(sg, h_advances, upem))
+        } else {
+            orig_advs.push(0)
+            all_mapped = false
+        }
+        gids.push(seg_gids)
+    }
+
+    let reveal: Option<RevealFrame> = match comp {
+        .Slices { .. } => {
+            let effect = if lang == .Ja { "その区間の絵の断片として描画されます" } else { "render as an isolated slice of the drawing" }
+            for k in 0..n { warn_single_char_segment(rule, field_base, k, segments[k], mode, effect, lang, mut diags) }
+            .None
+        },
+        .Overlay { .. } => {
+            let effect = if rule.output.overlay_algorithm() == .Some(.Partition) {
+                if lang == .Ja { "黒いマスの約半分だけの模様として描画されます" } else { "render as about half of the drawing's dark cells" }
+            } else {
+                if lang == .Ja { "50% 被覆の点模様グリフとして描画されます" } else { "render as a 50%-coverage dot pattern share" }
+            }
+            for k in 0..n { warn_single_char_segment(rule, field_base, k, segments[k], mode, effect, lang, mut diags) }
+            .None
+        },
+        .Reveal { advance_adjust_em, center_em, width_em, ink_color, .. } => {
+            if colr_incompat_opt is .Some(reason) {
+                note(
+                    mut diags, .Error, "INCOMPATIBLE_BASE_COLOR_TABLE", rule.id, "font.base",
+                    bglyph.i18n.fmt(lang, "diag.comp_colr_incompatible", [base_rel_path.clone(), reason.clone(), rule.id.clone()]),
+                    bglyph.i18n.tr(lang, "diag.comp_colr_incompatible.fix"),
+                )
+                return .None
+            }
+            let em = upem.to_f64()
+            let last = n - 1
+            let actions: Vec<SubstActionSpec> = Vec.with_capacity(last)
+            let adjusted_advs: Vec<i32> = Vec.with_capacity(last)
+            let valid = true
+            let prior_sum: i32 = 0
+            for k in 0..last {
+                let delta = if k < advance_adjust_em.len() {
+                    std.f64.round(advance_adjust_em[k].val() * em).to_i32()
+                } else {
+                    0i32
+                }
+                if delta != 0 {
+                    warn_single_char_segment(
+                        rule, field_base, k, segments[k], mode,
+                        if lang == .Ja { "元の字形のまま直後の文字位置（送り幅）が変化します" } else { "preserve its glyph shape while shifting following glyph position" },
+                        lang, mut diags,
+                    )
+                }
+                if gids[k] is .Some(sg) && !sg.is_empty() {
+                    let last_gid = sg[sg.len() - 1]
+                    let glyph_adv = sum_gids_advance([last_gid], h_advances, upem) + delta
+                    let seg_adv = orig_advs[k] + delta
+                    if glyph_adv < 0 || glyph_adv > 65535 || seg_adv <= 0 {
+                        valid = false
+                        note(
+                            mut diags, .Error, "INVALID_REVEAL_ADVANCE", rule.id, "$comp_field.advanceAdjustEm[$k]",
+                            bglyph.i18n.fmt(lang, "diag.comp_reveal_bad_advance", [segments[k].clone(), rule.id.clone(), "$glyph_adv"]),
+                            "",
+                        )
+                        actions.push(.PreserveBase)
+                    } else if delta == 0 {
+                        actions.push(.PreserveBase)
+                    } else {
+                        actions.push(.RevealAdjustLast { last_base_gid: last_gid, adjusted_last_adv: glyph_adv.to_u16() })
+                    }
+                    prior_sum += seg_adv
+                    adjusted_advs.push(seg_adv)
+                } else {
+                    let est = char_len_of(segments[k]).to_i32() * upem.to_i32() + delta
+                    prior_sum += est
+                    adjusted_advs.push(est)
+                    actions.push(if delta == 0 { .PreserveBase } else { .LightOpaque { token: "reveal_adj:${segments[k]}:$delta" } })
+                }
+            }
+            warn_single_char_segment(
+                rule, field_base, last, segments[last], mode,
+                if lang == .Ja { "手前の位置へマスク色レイヤーを重ねて描画します" } else { "emit the background-colored reveal stencil behind preceding text" },
+                lang, mut diags,
+            )
+            let ink = bglyph.model.parse_opaque_hex_rgb(ink_color.clone()) ?? ("#FFFFFF", 0xFFFFFFu32)
+            let cx = std.f64.round(center_em[0].val() * em).to_i32()
+            let cy = std.f64.round(center_em[1].val() * em).to_i32()
+            .Some(RevealFrame {
+                actions: move actions,
+                adjusted_advs: move adjusted_advs,
+                valid,
+                global_center: [cx, cy],
+                local_center: [cx - prior_sum, cy],
+                width_units: std.num.max<i32>(1, std.f64.round(width_em.val() * em).to_i32()),
+                ink_hex: ink.0,
+                ink_rgb: ink.1,
+            })
+        },
+    }
+
+    .Some(CompositionFrame { segments, gids: move gids, all_mapped, orig_advs: move orig_advs, reveal: move reveal })
+}
+
+priv fn segment_role(comp: view bglyph.model.Composition, frame: view CompositionFrame, k: u64, label: str) -> str {
+    let n = frame.segments.len()
+    let seg = frame.segments[k].clone()
+    match comp {
+        .Slices { .. } => "slices[${k + 1}/$n]($label)",
+        .Overlay { .. } => "overlay[plane ${k + 1}/2]($label)",
+        .Reveal { .. } => if k + 1 == n {
+            "reveal[final stencil '$seg']($label)"
+        } else if frame.reveal is .Some(rf) && rf.actions[k] is .PreserveBase {
+            "reveal[preserve '$seg']"
+        } else {
+            "reveal[advanceAdjust '$seg']"
+        },
+    }
+}
+
+/// Lets the segments of a composition take part in the conflict checks without drawing them. Tokens
+/// describe every setting that changes a segment's glyph.
+priv fn register_undrawn_composition(
+    mut reg: UnitRegistry,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    comp: view bglyph.model.Composition,
+    frame: view CompositionFrame,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    let sig = output_signature(rule.output)
+    let label = output_label(rule.output)
+    let n = frame.segments.len()
+    let shape = match comp {
+        .Slices { weights, .. } => {
+            let w_sig = ""
+            if weights is .Some(ws) {
+                for w in ws { w_sig.push("${w.bits},") }
+            } else {
+                w_sig = "equal"
+            }
+            "slices:$n:$w_sig"
+        },
+        .Overlay { seed, polarity, width_em, .. } => {
+            let alg = if rule.output.overlay_algorithm() is .Some(a) { a.as_str() } else { "" }
+            let pol = if polarity is .Some(p) { p.as_str() } else { "" }
+            let w_sig = if width_em is .Some(w) { "${w.bits}" } else { "default" }
+            "overlay:$alg:$seed:$pol:$w_sig"
+        },
+        .Reveal { .. } => if frame.reveal is .Some(rf) {
+            "reveal:${rf.local_center[0]}:${rf.local_center[1]}:${rf.width_units}:${rf.ink_hex}"
+        } else {
+            "reveal"
+        },
+    }
+    let unused_ids: Vec<u16> = []
+    for k in 0..n {
+        let action: SubstActionSpec = if frame.reveal is .Some(rf) && k + 1 < n {
+            rf.actions[k].clone()
+        } else {
+            .LightOpaque { token: "$shape:$k:$sig" }
+        }
+        let _ = register_and_allocate_unit(
+            mut reg, false, rule_idx, rule.id, "$field_base.output.composition.segments[$k]", true,
+            frame.segments[k], frame.gids[k].clone(), segment_role(comp, frame, k, label), move action,
+            mut unused_ids, lang, mut diags,
+        )
+    }
+}
+
+// --- Drawing ---
+
+priv fn report_image_error(
+    err: bglyph.image_glyph.ImageGlyphError,
+    path: str,
+    rule_id: str,
+    field_base: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    let (code, key) = match err {
+        .UnsupportedFormat => ("UNSUPPORTED_IMAGE_FORMAT", "diag.image_format"),
+        .ContourFailed { err: contour_err } => {
+            report_contour_error(contour_err, rule_id, field_base, [], lang, mut diags)
+            return
+        },
+        _ => ("CORRUPT_IMAGE_ASSET", "diag.image_corrupt"),
+    }
+    note(mut diags, .Error, code, rule_id, "$field_base.output.path", bglyph.i18n.fmt(lang, key, [path.clone(), rule_id.clone()]), "")
+}
+
+priv fn report_contour_error(
+    err: bglyph.contour.ContourError,
+    rule_id: str,
+    field_base: str,
+    segments: [str],
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    match err {
+        .ZeroWidthSlice { index } => note(
+            mut diags, .Error, "ZERO_WIDTH_SLICE", rule_id, "$field_base.output.composition.weights",
+            bglyph.i18n.fmt(lang, "diag.comp_zero_slice", [
+                "${index + 1}",
+                if index < segments.len() { segments[index].clone() } else { "" },
+                rule_id.clone(),
+                "0",
+            ]),
+            bglyph.i18n.tr(lang, "diag.comp_zero_slice.fix"),
+        ),
+        .TooManyContours { .. } | .TooManyPoints { .. } => note(
+            mut diags, .Error, "DRAWING_TOO_COMPLEX", rule_id, "$field_base.output",
+            bglyph.i18n.fmt(lang, "diag.drawing_too_complex", [rule_id.clone()]),
+            bglyph.i18n.tr(lang, "diag.drawing_too_complex.fix"),
+        ),
+        .CoordinateOverflow => note(
+            mut diags, .Error, "DRAWING_TOO_LARGE", rule_id, "$field_base.output",
+            bglyph.i18n.fmt(lang, "diag.drawing_too_large", [rule_id.clone()]),
+            bglyph.i18n.tr(lang, "diag.drawing_too_large.fix"),
+        ),
+        _ => note(
+            mut diags, .Error, "DRAWING_FAILED", rule_id, "$field_base.output",
+            bglyph.i18n.fmt(lang, "diag.drawing_failed", [rule_id.clone(), "$err"]),
+            "",
+        ),
+    }
+}
+
+/// The matrix of a QR output, or `.None` after reporting that the value does not fit.
+priv fn load_qr_matrix(
+    mut cache: CompileCache,
+    use_cache: bool,
+    value: str,
+    ecc: bglyph.qr.QrEcc,
+    rule_id: str,
+    field_base: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<bglyph.qr.QrMatrix> {
+    let key = "${ecc.as_str()}:$value"
+    if use_cache && (try cache.qr_matrix_cache.get(key)).ok() is .Some(hit) {
+        return .Some(hit)
+    }
+    let fresh = (try bglyph.qr.encode_qr(std.bytes.of_str(value), ecc)).ok()
+    if fresh is .Some(mat) {
+        if use_cache { cache.qr_matrix_cache.insert(key, mat.clone()) }
+    } else {
+        note(
+            mut diags, .Error, "QR_PAYLOAD_TOO_LARGE", rule_id, "$field_base.output.value",
+            bglyph.i18n.fmt(lang, "diag.qr_too_large", [rule_id.clone(), "${value.len()}", ecc.as_str()]),
+            bglyph.i18n.tr(lang, "diag.qr_too_large.fix"),
+        )
+    }
+    fresh
+}
+
+/// The outline a QR code or an image has when it is drawn normally. `.None` after reporting why not.
+priv fn draw_whole_outline(
+    mut cache: CompileCache,
+    use_cache: bool,
+    project_dir: str,
+    rule: view bglyph.model.Rule,
+    field_base: str,
     upem: u16,
     ascent: i16,
     descent: i16,
-    colr_incompat_opt: Option<str>,
-    read_assets_from_disk: bool,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<bglyph.contour.GlyphOutline> needs { std.sys.Fs } fails { bglyph.contour.ContourError } {
+    match rule.output {
+        .Qr { value, ecc, .. } => {
+            let key = "${ecc.as_str()}:$upem:$ascent:$descent:$value"
+            if use_cache && (try cache.qr_cache.get(key)).ok() is .Some(hit) {
+                return .Some(hit)
+            }
+            let .Some(mat) = load_qr_matrix(mut cache, use_cache, value, ecc, rule.id, field_base, lang, mut diags) else {
+                return .None
+            }
+            let outline = bglyph.contour.bitmap_to_outline(
+                mat.modules, mat.size, mat.size, bglyph.qr.QUIET_ZONE_MODULES, upem, ascent, descent,
+            )?
+            if use_cache { cache.qr_cache.insert(key, outline.clone()) }
+            .Some(outline)
+        },
+        .Image { path, threshold, .. } => {
+            let .Some(img_bytes) = read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) else {
+                return .None
+            }
+            match load_cached_or_fresh_image_glyph(mut cache, use_cache, img_bytes, threshold, upem, ascent, descent) {
+                .Ok(res) => {
+                    if res.empty_after_threshold { warn_empty_image(rule.id, field_base, path, threshold, lang, mut diags) }
+                    if res.high_complexity {
+                        note(
+                            mut diags, .Warning, "IMAGE_HIGH_COMPLEXITY", rule.id, "$field_base.output.path",
+                            bglyph.i18n.fmt(lang, "diag.image_complex", [
+                                path.clone(), rule.id.clone(), "${res.outline.point_count()}", "${res.outline.contour_count()}",
+                            ]),
+                            bglyph.i18n.tr(lang, "diag.image_complex.fix"),
+                        )
+                    }
+                    .Some(res.outline)
+                },
+                .Err(e) => {
+                    report_image_error(e, path, rule.id, field_base, lang, mut diags)
+                    .None
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn warn_empty_image(
+    rule_id: str,
+    field_base: str,
+    path: str,
+    threshold: u8,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    note(
+        mut diags, .Warning, "IMAGE_EMPTY_AFTER_THRESHOLD", rule_id, "$field_base.output.threshold",
+        bglyph.i18n.fmt(lang, "diag.image_empty", [path.clone(), rule_id.clone(), "$threshold"]),
+        bglyph.i18n.tr(lang, "diag.image_empty.fix"),
+    )
+}
+
+/// An image as cells of at most `max_dim` columns and rows. `.None` after reporting why not.
+priv fn load_image_cells(
+    mut cache: CompileCache,
+    use_cache: bool,
+    project_dir: str,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    max_dim: u32,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<bglyph.drawing.CellDrawing> needs { std.sys.Fs } {
+    let .Image { path, threshold, .. } = rule.output else { return .None }
+    let .Some(img_bytes) = read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) else {
+        return .None
+    }
+    match load_cached_or_fresh_binary_mask(mut cache, use_cache, img_bytes, threshold, max_dim) {
+        .Ok(mask) => {
+            if mask.dark_pixels == 0 { warn_empty_image(rule.id, field_base, path, threshold, lang, mut diags) }
+            .Some(bglyph.drawing.CellDrawing { dark: mask.dark, grid_w: mask.grid_width, grid_h: mask.grid_height })
+        },
+        .Err(e) => {
+            report_image_error(e, path, rule.id, field_base, lang, mut diags)
+            .None
+        },
+    }
+}
+
+/// The line of a text or URL output, set in the base font.
+priv fn draw_output_line(
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    line_gids: [u16],
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> bglyph.drawing.LineDrawing {
+    let line = bglyph.drawing.draw_glyph_line(base, bglyph.drawing.with_font_advances(base, line_gids))
+    let field = "$field_base.output.value"
+    if line.is_blank() {
+        note(mut diags, .Warning, "DRAWING_BLANK", rule.id, field, bglyph.i18n.fmt(lang, "diag.drawing_blank", [rule.id.clone()]), "")
+    }
+    let shaped = match rule.output {
+        .Text { value, .. } => bglyph.drawing.needs_shaping(value),
+        .Url { value, .. } => bglyph.drawing.needs_shaping(value),
+        _ => false,
+    }
+    if shaped {
+        note(
+            mut diags, .Warning, "DRAWING_NEEDS_SHAPING", rule.id, field,
+            bglyph.i18n.fmt(lang, "diag.drawing_needs_shaping", [rule.id.clone()]),
+            bglyph.i18n.tr(lang, "diag.drawing_needs_shaping.fix"),
+        )
+    }
+    line
+}
+
+/// The glyphs a composition puts in place of its segments.
+priv struct DrawnComposition {
+    /// One per segment.
+    actions: Vec<SubstActionSpec>
+    effective_advs: Vec<i32>
+    slice_cuts: Vec<i32>
+    overlay_bounds: Option<[i32; 4]>
+    reveal_size: Option<[i32; 2]>
+    /// Modules per side and the side of one module, for a QR code.
+    qr_scale: Option<(u32, f64)>
+}
+
+/// Modules per side of a normally drawn QR code and the side of one module, from its outline: the ink
+/// spans the code exactly, and the advance has the margin on both sides as well.
+priv fn qr_scale_of_outline(outline: view bglyph.contour.GlyphOutline) -> Option<(u32, f64)> {
+    let ink = outline.x_max.to_i32() - outline.x_min.to_i32()
+    let margin = outline.advance_width.to_i32() - ink
+    if ink <= 0 || margin <= 0 { return .None }
+    let margin_modules = (bglyph.qr.QUIET_ZONE_MODULES * 2).to_f64()
+    let n = std.f64.round(margin_modules * ink.to_f64() / margin.to_f64())
+    .Some((n.to_u32(), outline.advance_width.to_f64() / (n + margin_modules)))
+}
+
+/// The same for a code that fills `width_units` with its margin.
+priv fn qr_scale_of_width(mat: view bglyph.qr.QrMatrix, width_units: i32) -> Option<(u32, f64)> {
+    .Some((mat.size, width_units.to_f64() / (mat.size + bglyph.qr.QUIET_ZONE_MODULES * 2).to_f64()))
+}
+
+/// Draws the content of a rule in the mode its composition asks for. `.None` after reporting why not.
+priv fn draw_composition(
+    mut cache: CompileCache,
+    use_cache: bool,
+    project_dir: str,
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    comp: view bglyph.model.Composition,
+    frame: view CompositionFrame,
+    line_gids: [u16],
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<DrawnComposition> needs { std.sys.Fs } fails { bglyph.contour.ContourError } {
+    match comp {
+        .Slices { weights, .. } => {
+            let shares: Vec<f64> = Vec.with_capacity(frame.segments.len())
+            if weights is .Some(ws) {
+                for w in ws { shares.push(w.val()) }
+            } else {
+                for _ in frame.segments { shares.push(1.0) }
+            }
+            let is_line = rule.output is .Text { .. } || rule.output is .Url { .. }
+            let qr_scale: Option<(u32, f64)> = .None
+            let (parts, cuts) = if is_line {
+                let line = draw_output_line(base, rule, field_base, line_gids, lang, mut diags)
+                let cuts = bglyph.contour.slice_cuts(line.width, shares, .None)?
+                (bglyph.contour.slice_polygons(bglyph.drawing.line_polygons(line), cuts)?, cuts)
+            } else {
+                let .Some(whole) = draw_whole_outline(
+                    mut cache, use_cache, project_dir, rule, field_base, base.upem, base.ascent, base.descent, lang, mut diags,
+                )? else {
+                    return .None
+                }
+                let width = whole.advance_width.to_i32()
+                let cuts = if rule.output is .Qr { value, ecc, .. } {
+                    // Cut between modules, never through them
+                    let .Some(mat) = load_qr_matrix(mut cache, use_cache, value, ecc, rule.id, field_base, lang, mut diags) else {
+                        return .None
+                    }
+                    qr_scale = qr_scale_of_outline(whole)
+                    let lines = bglyph.contour.grid_lines(0, width.to_i64(), mat.size + bglyph.qr.QUIET_ZONE_MODULES * 2, false)
+                    bglyph.contour.slice_cuts(width, shares, .Some(lines))?
+                } else {
+                    bglyph.contour.slice_cuts(width, shares, .None)?
+                }
+                (bglyph.contour.slice_polygons(bglyph.contour.outline_to_polygons(whole), cuts)?, cuts)
+            }
+            let actions: Vec<SubstActionSpec> = Vec.with_capacity(parts.len())
+            let advs: Vec<i32> = Vec.with_capacity(parts.len())
+            for p in parts {
+                advs.push(p.advance_width.to_i32())
+                actions.push(.ReplaceWithOutline { outline: p.clone() })
+            }
+            .Some(DrawnComposition {
+                actions: move actions,
+                effective_advs: move advs,
+                slice_cuts: cuts,
+                overlay_bounds: .None,
+                reveal_size: .None,
+                qr_scale,
+            })
+        },
+        .Overlay { seed, polarity, width_em, .. } => {
+            let partition = rule.output.overlay_algorithm() == .Some(.Partition)
+            let height_em: f64 = 0.85
+            let matrix: Option<bglyph.qr.QrMatrix> = .None
+            let cells = match rule.output {
+                .Image { .. } => {
+                    // Shared-out cells need far fewer edges than dots, so the picture can be finer
+                    let max_dim: u32 = if partition { 192 } else { bglyph.image_glyph.DEFAULT_MAX_GRID_DIM }
+                    let .Some(c) = load_image_cells(mut cache, use_cache, project_dir, rule, field_base, max_dim, lang, mut diags) else {
+                        return .None
+                    }
+                    c
+                },
+                .Qr { value, ecc, .. } => {
+                    let .Some(mat) = load_qr_matrix(mut cache, use_cache, value, ecc, rule.id, field_base, lang, mut diags) else {
+                        return .None
+                    }
+                    height_em = 1.0
+                    let c = bglyph.drawing.qr_cells(mat, bglyph.qr.QUIET_ZONE_MODULES, false)
+                    matrix = .Some(mat)
+                    c
+                },
+                _ => {
+                    let line = draw_output_line(base, rule, field_base, line_gids, lang, mut diags)
+                    let set_width_em = std.f64.max(1.0, line.width.to_f64()) / base.upem.to_f64()
+                    let scale = if width_em is .Some(w) { w.val() / set_width_em } else { 1.0 }
+                    let drawn = if partition {
+                        bglyph.drawing.line_to_cells(line, base, bglyph.drawing.MAX_PARTITION_CELLS, bglyph.drawing.PARTITION_ROWS_PER_EM)
+                    } else {
+                        bglyph.drawing.line_to_cells(line, base, bglyph.drawing.MAX_HALFTONE_CELLS, bglyph.drawing.halftone_rows_per_em(scale))
+                    }
+                    if drawn.rows_per_em < MIN_READABLE_ROWS_PER_EM {
+                        note(
+                            mut diags, .Warning, "OVERLAY_TEXT_TOO_FINE", rule.id, "$field_base.output.value",
+                            bglyph.i18n.fmt(lang, "diag.overlay_text_too_fine", [rule.id.clone(), "${std.f64.floor(drawn.rows_per_em).to_u64()}"]),
+                            bglyph.i18n.tr(lang, "diag.overlay_text_too_fine.fix"),
+                        )
+                    }
+                    height_em = drawn.height_em
+                    drawn.cells
+                },
+            }
+            let layers = if partition {
+                bglyph.contour.split_partition(cells.dark, cells.grid_w, cells.grid_h, seed)?
+            } else {
+                bglyph.contour.split_halftone(cells.dark, cells.grid_w, cells.grid_h, seed, polarity == .Some(.LightOnDark))?
+            }
+            let width: Option<f64> = if width_em is .Some(w) { .Some(w.val()) } else { .None }
+            let ov = bglyph.contour.place_overlay_layers(move layers, width, height_em, base.upem, base.ascent, base.descent)?
+            let advs = [ov.plane0.advance_width.to_i32(), ov.plane1.advance_width.to_i32()]
+            let x0 = ov.origin0_x
+            let x1 = ov.origin0_x + ov.pattern_w_units
+            note(
+                mut diags, .Info, "OVERLAY_OVERHANG_NOTICE", rule.id, "$field_base.output.composition",
+                bglyph.i18n.fmt(lang, "diag.comp_overlay_overhang", [
+                    rule.id.clone(), "$x0", "$x1", "${advs[0] + advs[1]}", frame.segments[0].clone(), frame.segments[1].clone(),
+                ]),
+                "",
+            )
+            .Some(DrawnComposition {
+                actions: [.ReplaceWithOutline { outline: ov.plane0 }, .ReplaceWithOutline { outline: ov.plane1 }],
+                effective_advs: [advs[0], advs[1]],
+                slice_cuts: [],
+                overlay_bounds: .Some([x0, ov.y_top - ov.pattern_h_units, x1, ov.y_top]),
+                reveal_size: .None,
+                qr_scale: if matrix is .Some(m) { qr_scale_of_width(m, ov.pattern_w_units) } else { .None },
+            })
+        },
+        .Reveal { .. } => {
+            let .Some(rf) = frame.reveal else { return .None }
+            note(
+                mut diags, .Info, "REVEAL_INK_COLOR_NOTICE", rule.id, "$field_base.output.composition.inkColor",
+                bglyph.i18n.fmt(lang, "diag.comp_reveal_color_note", [rule.id.clone(), rf.ink_hex.clone()]),
+                "",
+            )
+            let w = rf.width_units
+            let h = w
+            let qr_scale: Option<(u32, f64)> = .None
+            let stencil = match rule.output {
+                .Image { .. } => {
+                    let .Some(c) = load_image_cells(mut cache, use_cache, project_dir, rule, field_base, 128, lang, mut diags) else {
+                        return .None
+                    }
+                    h = std.num.max<i32>(
+                        1,
+                        ((w.to_i64() * c.grid_h.to_i64() * 2 + c.grid_w.to_i64()) / (c.grid_w.to_i64() * 2)).to_i32(),
+                    )
+                    bglyph.contour.build_reveal_stencil_outline(c.dark, c.grid_w, c.grid_h, rf.local_center[0], rf.local_center[1], w, h)?
+                },
+                .Qr { value, ecc, .. } => {
+                    let .Some(mat) = load_qr_matrix(mut cache, use_cache, value, ecc, rule.id, field_base, lang, mut diags) else {
+                        return .None
+                    }
+                    qr_scale = qr_scale_of_width(mat, w)
+                    // Paint the light modules and the margin; the character underneath supplies the dark ones
+                    let c = bglyph.drawing.qr_cells(mat, bglyph.qr.QUIET_ZONE_MODULES, true)
+                    let painted = bglyph.contour.build_reveal_stencil_outline(
+                        c.dark, c.grid_w, c.grid_h, rf.local_center[0], rf.local_center[1], w, h,
+                    )?
+                    check_reveal_ground(base, rule, field_base, frame, rf, .Cells(c), h, lang, mut diags)
+                    if color_luminance(rf.ink_rgb) < 0.6 {
+                        note(
+                            mut diags, .Warning, "REVEAL_QR_LOW_CONTRAST", rule.id, "$field_base.output.composition.inkColor",
+                            bglyph.i18n.fmt(lang, "diag.reveal_qr_contrast", [rule.id.clone(), rf.ink_hex.clone()]),
+                            bglyph.i18n.tr(lang, "diag.reveal_qr_contrast.fix"),
+                        )
+                    }
+                    painted
+                },
+                _ => {
+                    let line = draw_output_line(base, rule, field_base, line_gids, lang, mut diags)
+                    h = bglyph.drawing.scaled_line_height(line, w)
+                    let outline = bglyph.drawing.scale_line_into_glyph(line, rf.local_center[0], rf.local_center[1], w)?
+                    check_reveal_ground(base, rule, field_base, frame, rf, .Line(line), h, lang, mut diags)
+                    outline
+                },
+            }
+            let px_w = std.f64.max(1.0, std.f64.round(w.to_f64() * 128.0 / base.upem.to_f64())).to_i32()
+            let px_h = std.f64.max(1.0, std.f64.round(h.to_f64() * 128.0 / base.upem.to_f64())).to_i32()
+            if px_w < 16 || px_h < 16 {
+                let em_w = if comp is .Reveal { width_em, .. } { width_em.val() } else { 0.0 }
+                note(
+                    mut diags, .Info, "REVEAL_SMALL_STENCIL_HINT", rule.id, "$field_base.output.composition.widthEm",
+                    bglyph.i18n.fmt(lang, "diag.comp_reveal_small", [rule.id.clone(), "$w", "$h", "$em_w", "$px_w", "$px_h"]),
+                    "",
+                )
+            }
+            let actions = rf.actions.clone()
+            let advs = rf.adjusted_advs.clone()
+            actions.push(.RevealPrependStencil { stencil_outline: stencil, ink_rgb: rf.ink_rgb })
+            advs.push(frame.orig_advs[frame.orig_advs.len() - 1])
+            .Some(DrawnComposition {
+                actions: move actions,
+                effective_advs: move advs,
+                slice_cuts: [],
+                overlay_bounds: .None,
+                reveal_size: .Some([w, h]),
+                qr_scale,
+            })
+        },
+    }
+}
+
+/// Fewer rows than this per em make the letters of a text overlay hard to tell apart.
+const MIN_READABLE_ROWS_PER_EM: f64 = 14.0
+
+/// Relative luminance of a colour, `0.0` black to `1.0` white, without gamma correction.
+priv fn color_luminance(rgb: u32) -> f64 {
+    let r = ((rgb >> 16) & 0xFF).to_f64()
+    let g = ((rgb >> 8) & 0xFF).to_f64()
+    let b = (rgb & 0xFF).to_f64()
+    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+}
+
+priv enum HiddenDrawing {
+    /// Cells painted in the background colour; the others must be dark already.
+    Cells(bglyph.drawing.CellDrawing)
+    /// A line of text painted in the background colour on something dark.
+    Line(bglyph.drawing.LineDrawing)
+}
+
+/// A hidden drawing only shows where the characters before it are black. Compares it with their
+/// outlines and warns when parts of it would be lost, or covered by the last segment.
+priv fn check_reveal_ground(
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    frame: view CompositionFrame,
+    rf: view RevealFrame,
+    hidden: view HiddenDrawing,
+    height_units: i32,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if !frame.all_mapped { return }
+    let before: Vec<bglyph.platform.ShapedGlyph> = []
+    let last = frame.segments.len() - 1
+    for k in 0..last {
+        if frame.gids[k] is .Some(sg) {
+            let run = bglyph.drawing.with_font_advances(base, sg)
+            for i in 0..run.len() {
+                let adv = run[i].advance + (if i + 1 == run.len() { rf.adjusted_advs[k] - frame.orig_advs[k] } else { 0 })
+                before.push(bglyph.platform.ShapedGlyph { gid: run[i].gid, advance: adv })
+            }
+        }
+    }
+    let after: Vec<bglyph.platform.ShapedGlyph> = if frame.gids[last] is .Some(sg) { bglyph.drawing.with_font_advances(base, sg) } else { [] }
+    let ground = bglyph.drawing.draw_glyph_line(base, before)
+    let top = bglyph.drawing.draw_glyph_line(base, after)
+
+    let w = rf.width_units.to_f64()
+    let h = height_units.to_f64()
+    let area = bglyph.drawing.CellBox {
+        x_left: rf.global_center[0].to_f64() - w / 2.0,
+        y_top: rf.global_center[1].to_f64() + h / 2.0,
+        width: w,
+        height: h,
+    }
+    let top_area = bglyph.drawing.CellBox { x_left: rf.local_center[0].to_f64() - w / 2.0, y_top: area.y_top, width: w, height: h }
+
+    // Cells that need black under them, cells that must not be covered, and the grid they lie on
+    let (needs_ink, must_stay_clear, grid_w, grid_h, tolerated) = match hidden {
+        .Cells(c) => {
+            let dark: Vec<bool> = Vec.with_capacity(c.dark.len())
+            for painted in c.dark { dark.push(!painted) }
+            (move dark, c.dark.clone(), c.grid_w, c.grid_h, 0.0f64)
+        },
+        .Line(line) => {
+            let cols: u32 = 96
+            let rows = std.num.clamp<i64>(std.f64.round(h / w * 96.0).to_i64(), 1, 96).to_u32()
+            let own = bglyph.drawing.CellBox {
+                x_left: 0.0,
+                y_top: line.ink_y_max,
+                width: line.width.to_f64(),
+                height: line.ink_y_max - line.ink_y_min,
+            }
+            let ink = bglyph.drawing.ink_coverage(line.contours, own, cols, rows)
+            let letters: Vec<bool> = Vec.with_capacity(ink.len())
+            for v in ink { letters.push(v >= 0.3) }
+            (letters.clone(), letters, cols, rows, 0.1f64)
+        },
+    }
+    let under = bglyph.drawing.ink_coverage(ground.contours, area, grid_w, grid_h)
+    let over = bglyph.drawing.ink_coverage(top.contours, top_area, grid_w, grid_h)
+    let checked: u64 = 0
+    let lost: u64 = 0
+    for i in 0..under.len() {
+        if needs_ink[i] { checked += 1 }
+        if (needs_ink[i] && under[i] < 0.5) || (must_stay_clear[i] && over[i] > 0.5) { lost += 1 }
+    }
+    if checked == 0 || lost.to_f64() <= checked.to_f64() * tolerated { return }
+    let percent = std.num.clamp<u64>((lost * 100 + checked - 1) / checked, 1, 100)
+    let is_qr = hidden is .Cells(_)
+    note(
+        mut diags, .Warning, if is_qr { "REVEAL_QR_NOT_COVERED" } else { "REVEAL_NOT_COVERED" }, rule.id,
+        "$field_base.output.composition.centerEm",
+        bglyph.i18n.fmt(lang, if is_qr { "diag.reveal_qr_uncovered" } else { "diag.reveal_uncovered" }, [rule.id.clone(), "$percent"]),
+        bglyph.i18n.tr(lang, if is_qr { "diag.reveal_qr_uncovered.fix" } else { "diag.reveal_uncovered.fix" }),
+    )
+}
+
+/// Plans every rule of the project: what each input is replaced with, and the glyphs that needs.
+priv fn plan_rules_unified(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    base_opt: Option<view bglyph.ttf_core.ParsedBaseFont>,
     mut cache: CompileCache,
     use_cache: bool,
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> CompiledAssemblyPlan needs { std.sys.Fs } {
     let seen_ids: Set<str> = Set.new()
-    let units: Vec<RegisteredUnit> = []
-    let by_str: Map<str, u64> = Map.new()
-    let by_gid_key: Map<str, u64> = Map.new()
-    let active_triggers: Vec<ActiveTriggerPlan> = []
-
-    let appended_glyphs: Vec<bglyph.ttf_core.AppendedGlyph> = []
-    let multi_ligs: Vec<bglyph.ttf_minimal.LigRule> = []
-    let single_triggers: Vec<(u16, u16)> = []
-    let single_expansions: Vec<(u16, u16)> = []
-    let multi_expansions: Vec<bglyph.ttf_minimal.ExpandRule> = []
-    let colr_specs: Vec<bglyph.ttf_core.ColrV0GlyphSpec> = []
-    let rule_summaries: Vec<PlannedLogicalRuleSummary> = Vec.with_capacity(proj.rules.len())
-    let active_logical_rule_count: u64 = 0
-
-    let next_gid: u32 = if num_glyphs > 0 { num_glyphs.to_u32() } else { 1000 }
-
+    let reg = if base_opt is .Some(b) { new_unit_registry(b.num_glyphs, b.upem) } else { new_unit_registry(0, 1000) }
     for i in 0..proj.rules.len() {
         let .Some(rule) = proj.rules.get_view(i) else { continue }
         let field_base = "rules[$i]"
-        let comp_mode_label = match rule.output {
-            .Image { composition, .. } => if composition is .Some(c) { c.mode_str() } else { "standard" },
-            _ => "none",
-        }
-
-        if rule.id.trim().is_empty() {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "EMPTY_RULE_ID",
-                rule_id: "",
-                field: "$field_base.id",
-                message: bglyph.i18n.tr(lang, "diag.empty_rule_id"),
-                suggestion: "",
-            })
-        } else if !seen_ids.insert(rule.id.clone()) {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "DUPLICATE_RULE_ID",
-                rule_id: rule.id.clone(),
-                field: "$field_base.id",
-                message: bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
-            })
-        }
-
+        check_rule_id(rule, field_base, mut seen_ids, lang, mut diags)
         if !rule.enabled {
-            rule_summaries.push(PlannedLogicalRuleSummary {
-                rule_id: rule.id.clone(),
-                enabled: false,
-                output_kind: rule.output.kind_str(),
-                composition_mode: comp_mode_label,
-                input: rule.input.clone(),
-                total_orig_advance_units: 0,
-                total_effective_advance_units: 0,
-                appended_glyph_ids: [],
-                slice_cuts_units: [],
-                overlay_seed: .None,
-                overlay_polarity: .None,
-                overlay_bounds_units: .None,
-                reveal_global_center_units: .None,
-                reveal_local_center_units: .None,
-                reveal_size_units: .None,
-                reveal_ink_color: .None,
-                segments: [],
-            })
+            reg.rule_summaries.push(empty_rule_summary(rule))
             continue
         }
-
-        if rule.input.is_empty() {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "EMPTY_TRIGGER",
-                rule_id: rule.id.clone(),
-                field: "$field_base.input",
-                message: bglyph.i18n.fmt(lang, "diag.empty_trigger", [rule.id.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.empty_trigger.fix"),
-            })
-            continue
-        }
-        if rule.input.contains("\n") || rule.input.contains("\r") {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "MULTILINE_TRIGGER",
-                rule_id: rule.id.clone(),
-                field: "$field_base.input",
-                message: bglyph.i18n.fmt(lang, "diag.multiline_trigger", [rule.id.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.multiline_trigger.fix"),
-            })
-            continue
-        }
-
-        let is_comp_rule = bglyph.model.rule_output_has_composition(rule.output)
-        let has_combining = false
-        for ch in rule.input.chars() {
-            if is_variation_or_combining(ch) { has_combining = true }
-        }
-        if !is_comp_rule {
-            match classify_trigger_run_compat(rule.input) {
-                .WebShaperOnly => {
-                    let alt = suggest_single_script_trigger(rule.input)
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Warning,
-                        code: "MIXED_SCRIPT_RUN_WARNING",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.input",
-                        message: bglyph.i18n.fmt(lang, "diag.mixed_script", [rule.input.clone(), rule.id.clone()]),
-                        suggestion: bglyph.i18n.fmt(lang, "diag.mixed_script.fix", [alt]),
-                    })
-                },
-                .MacSafariOrWebShaperOnly => {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Info,
-                        code: "KANJI_KANA_BLINK_RUN_HINT",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.input",
-                        message: bglyph.i18n.fmt(lang, "diag.kanji_kana_run", [rule.input.clone(), rule.id.clone()]),
-                        suggestion: bglyph.i18n.tr(lang, "diag.kanji_kana_run.fix"),
-                    })
-                },
-                _ => {},
+        if !check_rule_input(rule, field_base, reg, lang, mut diags) { continue }
+        if base_opt is .Some(base) {
+            let cmap_view: Option<view Map<u32, u16>> = .Some(base.cmap)
+            let content = check_output_content(rule, field_base, cmap_view, lang, mut diags)
+            if rule.output.composition_view() is .Some(comp) {
+                plan_composed_rule(
+                    mut reg, mut cache, use_cache, project_dir, base, proj.font.base, i, rule, field_base, comp, content, lang, mut diags,
+                )
+            } else {
+                plan_standard_rule(mut reg, mut cache, use_cache, project_dir, base, i, rule, field_base, content, lang, mut diags)
             }
-        }
-        if has_combining {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Warning,
-                code: "COMBINING_OR_VARIATION_INPUT",
-                rule_id: rule.id.clone(),
-                field: "$field_base.input",
-                message: bglyph.i18n.fmt(lang, "diag.norm_combining", [rule.input.clone(), rule.id.clone()]),
-                suggestion: "",
-            })
-        }
-        if sample_unconflated_variant(rule.input) is .Some(variant_ex) {
-            if !by_str.contains(variant_ex) {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Info,
-                    code: "NORMALIZATION_VARIANT_HINT",
-                    rule_id: rule.id.clone(),
-                    field: "$field_base.input",
-                    message: bglyph.i18n.fmt(lang, "diag.norm_variant", [rule.input.clone(), rule.id.clone(), variant_ex.clone()]),
-                    suggestion: bglyph.i18n.fmt(lang, "diag.norm_variant.fix", [variant_ex]),
-                })
-            }
-        }
-
-        let rule_appended_ids: Vec<u16> = []
-        let seg_summaries: Vec<PlannedSegmentSummary> = []
-
-        match rule.output {
-            .Text { value, .. } => {
-                let igids_opt: Option<Vec<u16>> = if cmap_opt is .Some(cm) {
-                    map_string_gids_with_cmap(cm, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                } else {
-                    .None
-                }
-                if value.is_empty() {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "EMPTY_OUTPUT_VALUE",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.value",
-                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
-                        suggestion: "",
-                    })
-                    let _ = register_and_allocate_unit(
-                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                        mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                        mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                        rule.input.clone(), igids_opt, "text rule", .LightOpaque { token: "invalid:${rule.id}" },
-                        mut rule_appended_ids, lang, mut diags,
-                    )
-                } else if cmap_opt is .Some(cm) {
-                    if map_string_gids_with_cmap(cm, value, rule.id, "$field_base.output.value", false, lang, mut diags) is .Some(ogids) {
-                        if ogids.len() > MAX_EXPANSION_GLYPHS {
-                            diags.push(bglyph.model.Diagnostic {
-                                severity: .Error,
-                                code: "OUTPUT_TEXT_TOO_LONG",
-                                rule_id: rule.id.clone(),
-                                field: "$field_base.output.value",
-                                message: bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${ogids.len()}", "$MAX_EXPANSION_GLYPHS"]),
-                                suggestion: bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
-                            })
-                        } else {
-                            let orig_adv = if igids_opt is .Some(ig) { sum_gids_advance(ig, h_advances, upem) } else { 0 }
-                            let eff_adv = sum_gids_advance(ogids, h_advances, upem)
-                            let tgids = register_and_allocate_unit(
-                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                mut next_gid, upem, read_assets_from_disk, i, rule.id.clone(), "$field_base.input", false,
-                                rule.input.clone(), igids_opt.clone(), "text('${value}')", .ExpandToBaseGids { dst_gids: ogids },
-                                mut rule_appended_ids, lang, mut diags,
-                            )
-                            if !tgids.is_empty() {
-                                active_logical_rule_count += 1
-                                seg_summaries.push(PlannedSegmentSummary {
-                                    index: 0,
-                                    text: rule.input.clone(),
-                                    base_gids: igids_opt ?? [],
-                                    action_kind: "text_expand",
-                                    target_gids: tgids,
-                                    orig_advance_units: orig_adv,
-                                    effective_advance_units: eff_adv,
-                                    run_compat: classify_trigger_run_compat(rule.input).as_str(),
-                                })
-                                rule_summaries.push(PlannedLogicalRuleSummary {
-                                    rule_id: rule.id.clone(),
-                                    enabled: true,
-                                    output_kind: "text",
-                                    composition_mode: "none",
-                                    input: rule.input.clone(),
-                                    total_orig_advance_units: orig_adv,
-                                    total_effective_advance_units: eff_adv,
-                                    appended_glyph_ids: move rule_appended_ids,
-                                    slice_cuts_units: [],
-                                    overlay_seed: .None,
-                                    overlay_polarity: .None,
-                                    overlay_bounds_units: .None,
-                                    reveal_global_center_units: .None,
-                                    reveal_local_center_units: .None,
-                                    reveal_size_units: .None,
-                                    reveal_ink_color: .None,
-                                    segments: move seg_summaries,
-                                })
-                            }
-                        }
-                    }
-                } else {
-                    let _ = register_and_allocate_unit(
-                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                        mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                        mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                        rule.input.clone(), .None, "text('${value}')", .LightOpaque { token: "text:${value}" },
-                        mut rule_appended_ids, lang, mut diags,
-                    )
-                }
-            },
-            .Url { value, .. } => {
-                let igids_opt: Option<Vec<u16>> = if cmap_opt is .Some(cm) {
-                    map_string_gids_with_cmap(cm, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                } else {
-                    .None
-                }
-                if value.is_empty() {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "EMPTY_OUTPUT_VALUE",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.value",
-                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
-                        suggestion: "",
-                    })
-                    let _ = register_and_allocate_unit(
-                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                        mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                        mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                        rule.input.clone(), igids_opt, "url rule", .LightOpaque { token: "invalid:${rule.id}" },
-                        mut rule_appended_ids, lang, mut diags,
-                    )
-                } else {
-                    if !value.starts_with("https://") && !value.starts_with("http://") {
-                        diags.push(bglyph.model.Diagnostic {
-                            severity: .Warning,
-                            code: "URL_SCHEME_WARNING",
-                            rule_id: rule.id.clone(),
-                            field: "$field_base.output.value",
-                            message: bglyph.i18n.fmt(lang, "diag.url_scheme", [value.clone(), rule.id.clone()]),
-                            suggestion: "",
-                        })
-                    }
-                    if cmap_opt is .Some(cm) {
-                        if map_string_gids_with_cmap(cm, value, rule.id, "$field_base.output.value", false, lang, mut diags) is .Some(ogids) {
-                            if ogids.len() > MAX_EXPANSION_GLYPHS {
-                                diags.push(bglyph.model.Diagnostic {
-                                    severity: .Error,
-                                    code: "OUTPUT_TEXT_TOO_LONG",
-                                    rule_id: rule.id.clone(),
-                                    field: "$field_base.output.value",
-                                    message: bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${ogids.len()}", "$MAX_EXPANSION_GLYPHS"]),
-                                    suggestion: bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
-                                })
-                            } else {
-                                let orig_adv = if igids_opt is .Some(ig) { sum_gids_advance(ig, h_advances, upem) } else { 0 }
-                                let eff_adv = sum_gids_advance(ogids, h_advances, upem)
-                                let tgids = register_and_allocate_unit(
-                                    mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                    mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                    mut next_gid, upem, read_assets_from_disk, i, rule.id.clone(), "$field_base.input", false,
-                                    rule.input.clone(), igids_opt.clone(), "url('${value}')", .ExpandToBaseGids { dst_gids: ogids },
-                                    mut rule_appended_ids, lang, mut diags,
-                                )
-                                if !tgids.is_empty() {
-                                    active_logical_rule_count += 1
-                                    seg_summaries.push(PlannedSegmentSummary {
-                                        index: 0,
-                                        text: rule.input.clone(),
-                                        base_gids: igids_opt ?? [],
-                                        action_kind: "text_expand",
-                                        target_gids: tgids,
-                                        orig_advance_units: orig_adv,
-                                        effective_advance_units: eff_adv,
-                                        run_compat: classify_trigger_run_compat(rule.input).as_str(),
-                                    })
-                                    rule_summaries.push(PlannedLogicalRuleSummary {
-                                        rule_id: rule.id.clone(),
-                                        enabled: true,
-                                        output_kind: "url",
-                                        composition_mode: "none",
-                                        input: rule.input.clone(),
-                                        total_orig_advance_units: orig_adv,
-                                        total_effective_advance_units: eff_adv,
-                                        appended_glyph_ids: move rule_appended_ids,
-                                        slice_cuts_units: [],
-                                        overlay_seed: .None,
-                                        overlay_polarity: .None,
-                                        overlay_bounds_units: .None,
-                                        reveal_global_center_units: .None,
-                                        reveal_local_center_units: .None,
-                                        reveal_size_units: .None,
-                                        reveal_ink_color: .None,
-                                        segments: move seg_summaries,
-                                    })
-                                }
-                            }
-                        }
-                    } else {
-                        let _ = register_and_allocate_unit(
-                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                            mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                            mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                            rule.input.clone(), .None, "url('${value}')", .LightOpaque { token: "url:${value}" },
-                            mut rule_appended_ids, lang, mut diags,
-                        )
-                    }
-                }
-            },
-            .Qr { value, ecc, .. } => {
-                let igids_opt: Option<Vec<u16>> = if cmap_opt is .Some(cm) {
-                    map_string_gids_with_cmap(cm, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                } else {
-                    .None
-                }
-                if value.is_empty() {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "EMPTY_OUTPUT_VALUE",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.value",
-                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
-                        suggestion: "",
-                    })
-                    let _ = register_and_allocate_unit(
-                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                        mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                        mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                        rule.input.clone(), igids_opt, "qr rule", .LightOpaque { token: "invalid:${rule.id}" },
-                        mut rule_appended_ids, lang, mut diags,
-                    )
-                } else if !read_assets_from_disk {
-                    let _ = register_and_allocate_unit(
-                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                        mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                        mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                        rule.input.clone(), igids_opt, "qr('${value}')", .LightOpaque { token: "qr:${ecc.as_str()}:${value}" },
-                        mut rule_appended_ids, lang, mut diags,
-                    )
-                } else {
-                    let qkey = "${ecc.as_str()}:$upem:$ascent:$descent:$value"
-                    let qr_outline_opt: Option<bglyph.contour.GlyphOutline> = if use_cache {
-                        if (try cache.qr_cache.get(qkey.clone())).ok() is .Some(qhit) {
-                            .Some(qhit)
-                        } else {
-                            let qpair: Option<(bglyph.qr.QrMatrix, bglyph.contour.GlyphOutline)> =
-                                try bglyph.qr.qr_to_glyph(value, ecc, 4, upem, ascent, descent)
-                            if qpair is .Some(qp) {
-                                cache.qr_cache.insert(qkey, qp.1.clone())
-                                .Some(qp.1)
-                            } else {
-                                .None
-                            }
-                        }
-                    } else {
-                        let qpair: Option<(bglyph.qr.QrMatrix, bglyph.contour.GlyphOutline)> =
-                            try bglyph.qr.qr_to_glyph(value, ecc, 4, upem, ascent, descent)
-                        if qpair is .Some(qp) { .Some(qp.1) } else { .None }
-                    }
-                    match qr_outline_opt {
-                        .Some(qout) => {
-                            let orig_adv = if igids_opt is .Some(ig) { sum_gids_advance(ig, h_advances, upem) } else { 0 }
-                            let eff_adv = qout.advance_width.to_i32()
-                            let tgids = register_and_allocate_unit(
-                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                mut next_gid, upem, true, i, rule.id.clone(), "$field_base.input", false,
-                                rule.input.clone(), igids_opt.clone(), "qr('${value}')", .ReplaceWithOutline { outline: qout },
-                                mut rule_appended_ids, lang, mut diags,
-                            )
-                            if !tgids.is_empty() {
-                                active_logical_rule_count += 1
-                                seg_summaries.push(PlannedSegmentSummary {
-                                    index: 0,
-                                    text: rule.input.clone(),
-                                    base_gids: igids_opt ?? [],
-                                    action_kind: "single_ligature",
-                                    target_gids: tgids,
-                                    orig_advance_units: orig_adv,
-                                    effective_advance_units: eff_adv,
-                                    run_compat: classify_trigger_run_compat(rule.input).as_str(),
-                                })
-                                rule_summaries.push(PlannedLogicalRuleSummary {
-                                    rule_id: rule.id.clone(),
-                                    enabled: true,
-                                    output_kind: "qr",
-                                    composition_mode: "none",
-                                    input: rule.input.clone(),
-                                    total_orig_advance_units: orig_adv,
-                                    total_effective_advance_units: eff_adv,
-                                    appended_glyph_ids: move rule_appended_ids,
-                                    slice_cuts_units: [],
-                                    overlay_seed: .None,
-                                    overlay_polarity: .None,
-                                    overlay_bounds_units: .None,
-                                    reveal_global_center_units: .None,
-                                    reveal_local_center_units: .None,
-                                    reveal_size_units: .None,
-                                    reveal_ink_color: .None,
-                                    segments: move seg_summaries,
-                                })
-                            }
-                        },
-                        .None => {
-                            diags.push(bglyph.model.Diagnostic {
-                                severity: .Error,
-                                code: "QR_PAYLOAD_TOO_LARGE",
-                                rule_id: rule.id.clone(),
-                                field: "$field_base.output.value",
-                                message: bglyph.i18n.fmt(lang, "diag.qr_too_large", [rule.id.clone(), "${value.len()}", ecc.as_str()]),
-                                suggestion: bglyph.i18n.tr(lang, "diag.qr_too_large.fix"),
-                            })
-                        },
-                    }
-                }
-            },
-            .Image { path, threshold, composition, .. } => {
-                let path_safe = bglyph.model.is_safe_relative_path(path)
-                if !path_safe {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "UNSAFE_ASSET_PATH",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.path",
-                        message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [path.clone()]),
-                        suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-                    })
-                }
-
-                match composition {
-                    .None => {
-                        let igids_opt: Option<Vec<u16>> = if cmap_opt is .Some(cm) {
-                            map_string_gids_with_cmap(cm, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                        } else {
-                            .None
-                        }
-                        if !read_assets_from_disk || !path_safe {
-                            let _ = register_and_allocate_unit(
-                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                                rule.input.clone(), igids_opt, "image('$path')", .LightOpaque { token: "img:$path:$threshold" },
-                                mut rule_appended_ids, lang, mut diags,
-                            )
-                        } else {
-                            if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
-                                match load_cached_or_fresh_image_glyph(mut cache, use_cache, img_bytes, threshold, upem, ascent, descent) {
-                                    .Ok(res) => {
-                                        if res.empty_after_threshold {
-                                            diags.push(bglyph.model.Diagnostic {
-                                                severity: .Warning,
-                                                code: "IMAGE_EMPTY_AFTER_THRESHOLD",
-                                                rule_id: rule.id.clone(),
-                                                field: "$field_base.output.threshold",
-                                                message: bglyph.i18n.fmt(lang, "diag.image_empty", [path.clone(), rule.id.clone(), "$threshold"]),
-                                                suggestion: bglyph.i18n.tr(lang, "diag.image_empty.fix"),
-                                            })
-                                        }
-                                        if res.high_complexity {
-                                            let pts = res.outline.point_count()
-                                            let cnts = res.outline.contour_count()
-                                            diags.push(bglyph.model.Diagnostic {
-                                                severity: .Warning,
-                                                code: "IMAGE_HIGH_COMPLEXITY",
-                                                rule_id: rule.id.clone(),
-                                                field: "$field_base.output.path",
-                                                message: bglyph.i18n.fmt(lang, "diag.image_complex", [path.clone(), rule.id.clone(), "$pts", "$cnts"]),
-                                                suggestion: bglyph.i18n.tr(lang, "diag.image_complex.fix"),
-                                            })
-                                        }
-                                        let orig_adv = if igids_opt is .Some(ig) { sum_gids_advance(ig, h_advances, upem) } else { 0 }
-                                        let eff_adv = res.outline.advance_width.to_i32()
-                                        let tgids = register_and_allocate_unit(
-                                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                            mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                            mut next_gid, upem, true, i, rule.id.clone(), "$field_base.input", false,
-                                            rule.input.clone(), igids_opt.clone(), "image('$path')", .ReplaceWithOutline { outline: res.outline },
-                                            mut rule_appended_ids, lang, mut diags,
-                                        )
-                                        if !tgids.is_empty() {
-                                            active_logical_rule_count += 1
-                                            seg_summaries.push(PlannedSegmentSummary {
-                                                index: 0,
-                                                text: rule.input.clone(),
-                                                base_gids: igids_opt ?? [],
-                                                action_kind: "single_ligature",
-                                                target_gids: tgids,
-                                                orig_advance_units: orig_adv,
-                                                effective_advance_units: eff_adv,
-                                                run_compat: classify_trigger_run_compat(rule.input).as_str(),
-                                            })
-                                            rule_summaries.push(PlannedLogicalRuleSummary {
-                                                rule_id: rule.id.clone(),
-                                                enabled: true,
-                                                output_kind: "image",
-                                                composition_mode: "standard",
-                                                input: rule.input.clone(),
-                                                total_orig_advance_units: orig_adv,
-                                                total_effective_advance_units: eff_adv,
-                                                appended_glyph_ids: move rule_appended_ids,
-                                                slice_cuts_units: [],
-                                                overlay_seed: .None,
-                                                overlay_polarity: .None,
-                                                overlay_bounds_units: .None,
-                                                reveal_global_center_units: .None,
-                                                reveal_local_center_units: .None,
-                                                reveal_size_units: .None,
-                                                reveal_ink_color: .None,
-                                                segments: move seg_summaries,
-                                            })
-                                        }
-                                    },
-                                    .Err(ierr) => match ierr {
-                                        .UnsupportedFormat => diags.push(bglyph.model.Diagnostic {
-                                            severity: .Error,
-                                            code: "UNSUPPORTED_IMAGE_FORMAT",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.path",
-                                            message: bglyph.i18n.fmt(lang, "diag.image_format", [path.clone(), rule.id.clone()]),
-                                            suggestion: "",
-                                        }),
-                                        _ => diags.push(bglyph.model.Diagnostic {
-                                            severity: .Error,
-                                            code: "CORRUPT_IMAGE_ASSET",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.path",
-                                            message: bglyph.i18n.fmt(lang, "diag.image_corrupt", [path.clone(), rule.id.clone()]),
-                                            suggestion: "",
-                                        }),
-                                    },
-                                }
-                            }
-                        }
-                    },
-                    .Some(comp) => {
-                        let segs_view = comp.segments_view()
-                        if !validate_composition_segments_structure(rule.id, field_base, rule.input, segs_view, lang, mut diags) {
-                            continue
-                        }
-
-                        // Map every segment through cmap
-                        let all_seg_gids: Vec<Option<Vec<u16>>> = Vec.with_capacity(segs_view.len())
-                        let all_mapped_ok = cmap_opt.is_some()
-                        for k in 0..segs_view.len() {
-                            if cmap_opt is .Some(cm) {
-                                let sg_opt = map_string_gids_with_cmap(
-                                    cm,
-                                    segs_view[k],
-                                    rule.id,
-                                    "$field_base.output.composition.segments[$k]",
-                                    true,
-                                    lang,
-                                    mut diags,
-                                )
-                                if sg_opt.is_none() { all_mapped_ok = false }
-                                all_seg_gids.push(sg_opt)
-                            } else {
-                                all_seg_gids.push(.None)
-                            }
-                        }
-
-                        match comp {
-                            .Slices { segments, weights, .. } => {
-                                let w_floats: Vec<f64> = Vec.with_capacity(segments.len())
-                                let w_sig = ""
-                                if weights is .Some(ws) {
-                                    for wi in 0..ws.len() {
-                                        if wi > 0 { w_sig.push(",") }
-                                        w_sig.push("${ws[wi].bits}")
-                                        w_floats.push(ws[wi].val())
-                                    }
-                                } else {
-                                    w_sig = "equal"
-                                    for _ in 0..segments.len() { w_floats.push(1.0) }
-                                }
-
-                                for k in 0..segments.len() {
-                                    if char_len_of(segments[k]) == 1 {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Warning,
-                                            code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.composition.segments[$k]",
-                                            message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                                segments[k].clone(),
-                                                rule.id.clone(),
-                                                "slices",
-                                                if lang == .Ja { "その区間の絵の断片として描画されます" } else { "render as an isolated image slice fragment" },
-                                            ]),
-                                            suggestion: "",
-                                        })
-                                    }
-                                }
-
-                                if !read_assets_from_disk || !path_safe {
-                                    for k in 0..segments.len() {
-                                        let _ = register_and_allocate_unit(
-                                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                            mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                            mut next_gid, upem, false, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                            segments[k].clone(), all_seg_gids[k].clone(), "slices[${k + 1}/${segments.len()}]('$path')",
-                                            .LightOpaque { token: "slices:$path:$threshold:${segments.len()}:$w_sig:$k" },
-                                            mut rule_appended_ids, lang, mut diags,
-                                        )
-                                    }
-                                } else {
-                                    if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
-                                        match load_cached_or_fresh_image_glyph(mut cache, use_cache, img_bytes, threshold, upem, ascent, descent) {
-                                            .Ok(res) => {
-                                                if res.empty_after_threshold {
-                                                    diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Warning,
-                                                        code: "IMAGE_EMPTY_AFTER_THRESHOLD",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.threshold",
-                                                        message: bglyph.i18n.fmt(lang, "diag.image_empty", [path.clone(), rule.id.clone(), "$threshold"]),
-                                                        suggestion: bglyph.i18n.tr(lang, "diag.image_empty.fix"),
-                                                    })
-                                                }
-                                                if res.high_complexity {
-                                                    let pts = res.outline.point_count()
-                                                    let cnts = res.outline.contour_count()
-                                                    diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Warning,
-                                                        code: "IMAGE_HIGH_COMPLEXITY",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.path",
-                                                        message: bglyph.i18n.fmt(lang, "diag.image_complex", [path.clone(), rule.id.clone(), "$pts", "$cnts"]),
-                                                        suggestion: bglyph.i18n.tr(lang, "diag.image_complex.fix"),
-                                                    })
-                                                }
-                                                match try bglyph.contour.slice_outline_by_weights(res.outline, w_floats) {
-                                                    .Ok(sliced_pair) => {
-                                                        let slice_outlines = sliced_pair.0
-                                                        let cuts = sliced_pair.1
-                                                        let total_orig: i32 = 0
-                                                        let total_eff: i32 = 0
-                                                        let all_ok = all_mapped_ok
-                                                        for k in 0..segments.len() {
-                                                            let orig_a = if all_seg_gids[k] is .Some(sg) { sum_gids_advance(sg, h_advances, upem) } else { 0 }
-                                                            let eff_a = slice_outlines[k].advance_width.to_i32()
-                                                            total_orig += orig_a
-                                                            total_eff += eff_a
-                                                            let tg = register_and_allocate_unit(
-                                                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                                                mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                                                mut next_gid, upem, all_mapped_ok, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                                                segments[k].clone(), all_seg_gids[k].clone(), "slices[${k + 1}/${segments.len()}]",
-                                                                .ReplaceWithOutline { outline: slice_outlines[k].clone() },
-                                                                mut rule_appended_ids, lang, mut diags,
-                                                            )
-                                                            if tg.is_empty() { all_ok = false }
-                                                            seg_summaries.push(PlannedSegmentSummary {
-                                                                index: k,
-                                                                text: segments[k].clone(),
-                                                                base_gids: all_seg_gids[k].clone() ?? [],
-                                                                action_kind: "slice_glyph",
-                                                                target_gids: tg,
-                                                                orig_advance_units: orig_a,
-                                                                effective_advance_units: eff_a,
-                                                                run_compat: classify_trigger_run_compat(segments[k]).as_str(),
-                                                            })
-                                                        }
-                                                        if all_ok { active_logical_rule_count += 1 }
-                                                        rule_summaries.push(PlannedLogicalRuleSummary {
-                                                            rule_id: rule.id.clone(),
-                                                            enabled: true,
-                                                            output_kind: "image",
-                                                            composition_mode: "slices",
-                                                            input: rule.input.clone(),
-                                                            total_orig_advance_units: total_orig,
-                                                            total_effective_advance_units: total_eff,
-                                                            appended_glyph_ids: move rule_appended_ids,
-                                                            slice_cuts_units: move cuts,
-                                                            overlay_seed: .None,
-                                                            overlay_polarity: .None,
-                                                            overlay_bounds_units: .None,
-                                                            reveal_global_center_units: .None,
-                                                            reveal_local_center_units: .None,
-                                                            reveal_size_units: .None,
-                                                            reveal_ink_color: .None,
-                                                            segments: move seg_summaries,
-                                                        })
-                                                    },
-                                                    .Err(cerr) => match cerr {
-                                                        .ZeroWidthSlice { index } => diags.push(bglyph.model.Diagnostic {
-                                                            severity: .Error,
-                                                            code: "ZERO_WIDTH_SLICE",
-                                                            rule_id: rule.id.clone(),
-                                                            field: "$field_base.output.composition.weights",
-                                                            message: bglyph.i18n.fmt(lang, "diag.comp_zero_slice", [
-                                                                "${index + 1}",
-                                                                segments[index].clone(),
-                                                                rule.id.clone(),
-                                                                "0",
-                                                            ]),
-                                                            suggestion: bglyph.i18n.tr(lang, "diag.comp_zero_slice.fix"),
-                                                        }),
-                                                        _ => diags.push(bglyph.model.Diagnostic {
-                                                            severity: .Error,
-                                                            code: "CORRUPT_IMAGE_ASSET",
-                                                            rule_id: rule.id.clone(),
-                                                            field: "$field_base.output.composition",
-                                                            message: "Failed to slice image outline ($cerr).",
-                                                            suggestion: "",
-                                                        }),
-                                                    },
-                                                }
-                                            },
-                                            .Err(ierr) => match ierr {
-                                                .UnsupportedFormat => diags.push(bglyph.model.Diagnostic {
-                                                    severity: .Error,
-                                                    code: "UNSUPPORTED_IMAGE_FORMAT",
-                                                    rule_id: rule.id.clone(),
-                                                    field: "$field_base.output.path",
-                                                    message: bglyph.i18n.fmt(lang, "diag.image_format", [path.clone(), rule.id.clone()]),
-                                                    suggestion: "",
-                                                }),
-                                                _ => diags.push(bglyph.model.Diagnostic {
-                                                    severity: .Error,
-                                                    code: "CORRUPT_IMAGE_ASSET",
-                                                    rule_id: rule.id.clone(),
-                                                    field: "$field_base.output.path",
-                                                    message: bglyph.i18n.fmt(lang, "diag.image_corrupt", [path.clone(), rule.id.clone()]),
-                                                    suggestion: "",
-                                                }),
-                                            },
-                                        }
-                                    }
-                                }
-                            },
-                            .Overlay { segments, seed, polarity, width_em, .. } => {
-                                let w_opt_f64: Option<f64> = if width_em is .Some(wf) { .Some(wf.val()) } else { .None }
-                                let w_sig = if width_em is .Some(wf) { "${wf.bits}" } else { "default" }
-                                for k in 0..2u64 {
-                                    if char_len_of(segments[k]) == 1 {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Warning,
-                                            code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.composition.segments[$k]",
-                                            message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                                segments[k].clone(),
-                                                rule.id.clone(),
-                                                "overlay",
-                                                if lang == .Ja { "50% 被覆の点模様グリフとして描画されます" } else { "render as a 50%-coverage dot pattern share" },
-                                            ]),
-                                            suggestion: "",
-                                        })
-                                    }
-                                }
-
-                                if !read_assets_from_disk || !path_safe {
-                                    for k in 0..2u64 {
-                                        let _ = register_and_allocate_unit(
-                                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                            mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                            mut next_gid, upem, false, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                            segments[k].clone(), all_seg_gids[k].clone(), "overlay[plane ${k + 1}/2]('$path')",
-                                            .LightOpaque { token: "overlay:$path:$threshold:$seed:${polarity.as_str()}:$w_sig:$k" },
-                                            mut rule_appended_ids, lang, mut diags,
-                                        )
-                                    }
-                                } else {
-                                    if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
-                                        match load_cached_or_fresh_binary_mask(mut cache, use_cache, img_bytes, threshold, bglyph.image_glyph.DEFAULT_MAX_GRID_DIM) {
-                                            .Ok(mask) => {
-                                                if mask.dark_pixels == 0 {
-                                                    diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Warning,
-                                                        code: "IMAGE_EMPTY_AFTER_THRESHOLD",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.threshold",
-                                                        message: bglyph.i18n.fmt(lang, "diag.image_empty", [path.clone(), rule.id.clone(), "$threshold"]),
-                                                        suggestion: bglyph.i18n.tr(lang, "diag.image_empty.fix"),
-                                                    })
-                                                }
-                                                match try bglyph.contour.build_overlay_planes(
-                                                    mask.dark,
-                                                    mask.grid_width,
-                                                    mask.grid_height,
-                                                    seed,
-                                                    polarity == .LightOnDark,
-                                                    w_opt_f64,
-                                                    upem,
-                                                    ascent,
-                                                    descent,
-                                                ) {
-                                                    .Ok(ov) => {
-                                                        let planes: [bglyph.contour.GlyphOutline; 2] = [ov.plane0, ov.plane1]
-                                                        let total_eff = planes[0].advance_width.to_i32() + planes[1].advance_width.to_i32()
-                                                        let gx0 = ov.origin0_x
-                                                        let gx1 = ov.origin0_x + ov.pattern_w_units
-                                                        let gy1 = ov.y_top
-                                                        let gy0 = ov.y_top - ov.pattern_h_units
-
-                                                        diags.push(bglyph.model.Diagnostic {
-                                                            severity: .Info,
-                                                            code: "OVERLAY_OVERHANG_NOTICE",
-                                                            rule_id: rule.id.clone(),
-                                                            field: "$field_base.output.composition",
-                                                            message: bglyph.i18n.fmt(lang, "diag.comp_overlay_overhang", [
-                                                                rule.id.clone(),
-                                                                "$gx0",
-                                                                "$gx1",
-                                                                "$total_eff",
-                                                                segments[0].clone(),
-                                                                segments[1].clone(),
-                                                            ]),
-                                                            suggestion: "",
-                                                        })
-
-                                                        let total_orig: i32 = 0
-                                                        let all_ok = all_mapped_ok
-                                                        for k in 0..2u64 {
-                                                            let orig_a = if all_seg_gids[k] is .Some(sg) { sum_gids_advance(sg, h_advances, upem) } else { 0 }
-                                                            let eff_a = planes[k].advance_width.to_i32()
-                                                            total_orig += orig_a
-                                                            let tg = register_and_allocate_unit(
-                                                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                                                mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                                                mut next_gid, upem, all_mapped_ok, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                                                segments[k].clone(), all_seg_gids[k].clone(), "overlay[plane ${k + 1}/2]",
-                                                                .ReplaceWithOutline { outline: planes[k].clone() },
-                                                                mut rule_appended_ids, lang, mut diags,
-                                                            )
-                                                            if tg.is_empty() { all_ok = false }
-                                                            seg_summaries.push(PlannedSegmentSummary {
-                                                                index: k,
-                                                                text: segments[k].clone(),
-                                                                base_gids: all_seg_gids[k].clone() ?? [],
-                                                                action_kind: "overlay_plane",
-                                                                target_gids: tg,
-                                                                orig_advance_units: orig_a,
-                                                                effective_advance_units: eff_a,
-                                                                run_compat: classify_trigger_run_compat(segments[k]).as_str(),
-                                                            })
-                                                        }
-                                                        if all_ok { active_logical_rule_count += 1 }
-                                                        rule_summaries.push(PlannedLogicalRuleSummary {
-                                                            rule_id: rule.id.clone(),
-                                                            enabled: true,
-                                                            output_kind: "image",
-                                                            composition_mode: "overlay",
-                                                            input: rule.input.clone(),
-                                                            total_orig_advance_units: total_orig,
-                                                            total_effective_advance_units: total_eff,
-                                                            appended_glyph_ids: move rule_appended_ids,
-                                                            slice_cuts_units: [],
-                                                            overlay_seed: .Some(seed),
-                                                            overlay_polarity: .Some(polarity.as_str()),
-                                                            overlay_bounds_units: .Some([gx0, gy0, gx1, gy1]),
-                                                            reveal_global_center_units: .None,
-                                                            reveal_local_center_units: .None,
-                                                            reveal_size_units: .None,
-                                                            reveal_ink_color: .None,
-                                                            segments: move seg_summaries,
-                                                        })
-                                                    },
-                                                    .Err(cerr) => diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Error,
-                                                        code: "CORRUPT_IMAGE_ASSET",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.composition",
-                                                        message: "Failed to build overlay pattern planes ($cerr).",
-                                                        suggestion: "",
-                                                    }),
-                                                }
-                                            },
-                                            .Err(ierr) => match ierr {
-                                                .UnsupportedFormat => diags.push(bglyph.model.Diagnostic {
-                                                    severity: .Error,
-                                                    code: "UNSUPPORTED_IMAGE_FORMAT",
-                                                    rule_id: rule.id.clone(),
-                                                    field: "$field_base.output.path",
-                                                    message: bglyph.i18n.fmt(lang, "diag.image_format", [path.clone(), rule.id.clone()]),
-                                                    suggestion: "",
-                                                }),
-                                                _ => diags.push(bglyph.model.Diagnostic {
-                                                    severity: .Error,
-                                                    code: "CORRUPT_IMAGE_ASSET",
-                                                    rule_id: rule.id.clone(),
-                                                    field: "$field_base.output.path",
-                                                    message: bglyph.i18n.fmt(lang, "diag.image_corrupt", [path.clone(), rule.id.clone()]),
-                                                    suggestion: "",
-                                                }),
-                                            },
-                                        }
-                                    }
-                                }
-                            },
-                            .Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, .. } => {
-                                if colr_incompat_opt is .Some(reason) {
-                                    diags.push(bglyph.model.Diagnostic {
-                                        severity: .Error,
-                                        code: "INCOMPATIBLE_BASE_COLOR_TABLE",
-                                        rule_id: rule.id.clone(),
-                                        field: "font.base",
-                                        message: bglyph.i18n.fmt(lang, "diag.comp_colr_incompatible", [
-                                            base_rel_path.clone(),
-                                            reason.clone(),
-                                            rule.id.clone(),
-                                        ]),
-                                        suggestion: bglyph.i18n.tr(lang, "diag.comp_colr_incompatible.fix"),
-                                    })
-                                    continue
-                                }
-
-                                let parsed_ink = bglyph.model.parse_opaque_hex_rgb(ink_color.clone()) ?? ("#FFFFFF", 0xFFFFFFu32)
-                                let ink_rgb = parsed_ink.1
-                                let n_segs = segments.len()
-                                let last_ix = n_segs - 1
-
-                                diags.push(bglyph.model.Diagnostic {
-                                    severity: .Info,
-                                    code: "REVEAL_INK_COLOR_NOTICE",
-                                    rule_id: rule.id.clone(),
-                                    field: "$field_base.output.composition.inkColor",
-                                    message: bglyph.i18n.fmt(lang, "diag.comp_reveal_color_note", [rule.id.clone(), parsed_ink.0.clone()]),
-                                    suggestion: "",
-                                })
-
-                                // Compute adjusted advances of preceding segments 0 .. N-2
-                                let prior_adj_sum: i32 = 0
-                                let total_orig: i32 = 0
-                                let total_eff: i32 = 0
-                                let adv_valid = true
-                                let nonfinal_actions: Vec<SubstActionSpec> = Vec.with_capacity(last_ix)
-                                let nonfinal_orig_advs: Vec<i32> = Vec.with_capacity(last_ix)
-                                let nonfinal_eff_advs: Vec<i32> = Vec.with_capacity(last_ix)
-
-                                for k in 0..last_ix {
-                                    let delta_u = std.f64.round(advance_adjust_em[k].val() * upem.to_f64()).to_i32()
-                                    if delta_u != 0 && char_len_of(segments[k]) == 1 {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Warning,
-                                            code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.composition.segments[$k]",
-                                            message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                                segments[k].clone(),
-                                                rule.id.clone(),
-                                                "reveal",
-                                                if lang == .Ja { "元の字形のまま直後の文字位置（送り幅）が変化します" } else { "preserve its glyph shape while shifting following glyph position" },
-                                            ]),
-                                            suggestion: "",
-                                        })
-                                    }
-                                    if all_seg_gids[k] is .Some(sg) && !sg.is_empty() {
-                                        let orig_seg_adv = sum_gids_advance(sg, h_advances, upem)
-                                        let last_g = sg[sg.len() - 1]
-                                        let orig_last_adv = if last_g.to_u64() < h_advances.len() {
-                                            h_advances[last_g.to_u64()].to_i32()
-                                        } else {
-                                            upem.to_i32()
-                                        }
-                                        let adj_last_i32 = orig_last_adv + delta_u
-                                        let adj_seg_adv = orig_seg_adv + delta_u
-                                        if adj_last_i32 < 0 || adj_last_i32 > 65535 || adj_seg_adv <= 0 {
-                                            adv_valid = false
-                                            diags.push(bglyph.model.Diagnostic {
-                                                severity: .Error,
-                                                code: "INVALID_REVEAL_ADVANCE",
-                                                rule_id: rule.id.clone(),
-                                                field: "$field_base.output.composition.advanceAdjustEm[$k]",
-                                                message: bglyph.i18n.fmt(lang, "diag.comp_reveal_bad_advance", [
-                                                    segments[k].clone(),
-                                                    rule.id.clone(),
-                                                    "$adj_last_i32",
-                                                ]),
-                                                suggestion: "",
-                                            })
-                                            nonfinal_actions.push(.PreserveBase)
-                                        } else if delta_u == 0 {
-                                            nonfinal_actions.push(.PreserveBase)
-                                        } else {
-                                            nonfinal_actions.push(.RevealAdjustLast {
-                                                last_base_gid: last_g,
-                                                adjusted_last_adv: adj_last_i32.to_u16(),
-                                            })
-                                        }
-                                        prior_adj_sum += adj_seg_adv
-                                        total_orig += orig_seg_adv
-                                        total_eff += adj_seg_adv
-                                        nonfinal_orig_advs.push(orig_seg_adv)
-                                        nonfinal_eff_advs.push(adj_seg_adv)
-                                    } else {
-                                        let est_adv = (char_len_of(segments[k]).to_i32() * upem.to_i32()) + delta_u
-                                        prior_adj_sum += est_adv
-                                        nonfinal_orig_advs.push(0)
-                                        nonfinal_eff_advs.push(est_adv)
-                                        if delta_u == 0 {
-                                            nonfinal_actions.push(.PreserveBase)
-                                        } else {
-                                            nonfinal_actions.push(.LightOpaque { token: "reveal_adj:${segments[k]}:$delta_u" })
-                                        }
-                                    }
-                                }
-
-                                if char_len_of(segments[last_ix]) == 1 {
-                                    diags.push(bglyph.model.Diagnostic {
-                                        severity: .Warning,
-                                        code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                        rule_id: rule.id.clone(),
-                                        field: "$field_base.output.composition.segments[$last_ix]",
-                                        message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                            segments[last_ix].clone(),
-                                            rule.id.clone(),
-                                            "reveal",
-                                            if lang == .Ja { "手前の位置へマスク色レイヤーを重ねて描画します" } else { "emit the background-colored reveal stencil behind preceding text" },
-                                        ]),
-                                        suggestion: "",
-                                    })
-                                }
-
-                                let global_cx = std.f64.round(center_em[0].val() * upem.to_f64()).to_i32()
-                                let global_cy = std.f64.round(center_em[1].val() * upem.to_f64()).to_i32()
-                                let local_cx = global_cx - prior_adj_sum
-                                let local_cy = global_cy
-                                let w_units = std.num.max<i32>(1, std.f64.round(width_em.val() * upem.to_f64()).to_i32())
-
-                                if !read_assets_from_disk || !path_safe || !adv_valid {
-                                    for k in 0..last_ix {
-                                        let role = if nonfinal_actions[k] is .PreserveBase {
-                                            "reveal[preserve '${segments[k]}']"
-                                        } else {
-                                            "reveal[advanceAdjust '${segments[k]}']"
-                                        }
-                                        let _ = register_and_allocate_unit(
-                                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                            mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                            mut next_gid, upem, false, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                            segments[k].clone(), all_seg_gids[k].clone(), role,
-                                            nonfinal_actions[k].clone(),
-                                            mut rule_appended_ids, lang, mut diags,
-                                        )
-                                    }
-                                    let _ = register_and_allocate_unit(
-                                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                        mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                        mut next_gid, upem, false, i, rule.id.clone(), "$field_base.output.composition.segments[$last_ix]", true,
-                                        segments[last_ix].clone(), all_seg_gids[last_ix].clone(), "reveal[final stencil '${segments[last_ix]}']",
-                                        .LightOpaque { token: "reveal_stencil:$path:$threshold:$local_cx:$local_cy:$w_units:${parsed_ink.0}" },
-                                        mut rule_appended_ids, lang, mut diags,
-                                    )
-                                } else {
-                                    if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
-                                        match load_cached_or_fresh_binary_mask(mut cache, use_cache, img_bytes, threshold, 128u32) {
-                                            .Ok(mask) => {
-                                                if mask.dark_pixels == 0 {
-                                                    diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Warning,
-                                                        code: "IMAGE_EMPTY_AFTER_THRESHOLD",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.threshold",
-                                                        message: bglyph.i18n.fmt(lang, "diag.image_empty", [path.clone(), rule.id.clone(), "$threshold"]),
-                                                        suggestion: bglyph.i18n.tr(lang, "diag.image_empty.fix"),
-                                                    })
-                                                }
-                                                let h_units = std.num.max<i32>(
-                                                    1,
-                                                    ((w_units.to_i64() * mask.grid_height.to_i64() * 2 + mask.grid_width.to_i64()) / (mask.grid_width.to_i64() * 2)).to_i32(),
-                                                )
-                                                let approx_128_w = std.f64.max(1.0, std.f64.round(w_units.to_f64() * 128.0 / upem.to_f64())).to_i32()
-                                                let approx_128_h = std.f64.max(1.0, std.f64.round(h_units.to_f64() * 128.0 / upem.to_f64())).to_i32()
-                                                if approx_128_w < 16 || approx_128_h < 16 {
-                                                    diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Info,
-                                                        code: "REVEAL_SMALL_STENCIL_HINT",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.composition.widthEm",
-                                                        message: bglyph.i18n.fmt(lang, "diag.comp_reveal_small", [
-                                                            rule.id.clone(),
-                                                            "$w_units",
-                                                            "$h_units",
-                                                            "${width_em.val()}",
-                                                            "$approx_128_w",
-                                                            "$approx_128_h",
-                                                        ]),
-                                                        suggestion: "",
-                                                    })
-                                                }
-
-                                                match try bglyph.contour.build_reveal_stencil_outline(
-                                                    mask.dark,
-                                                    mask.grid_width,
-                                                    mask.grid_height,
-                                                    local_cx,
-                                                    local_cy,
-                                                    w_units,
-                                                    h_units,
-                                                ) {
-                                                    .Ok(stencil_outline) => {
-                                                        let all_ok = all_mapped_ok
-                                                        for k in 0..last_ix {
-                                                            let is_pres = nonfinal_actions[k] is .PreserveBase
-                                                            let role = if is_pres {
-                                                                "reveal[preserve '${segments[k]}']"
-                                                            } else {
-                                                                "reveal[advanceAdjust '${segments[k]}']"
-                                                            }
-                                                            let tg = register_and_allocate_unit(
-                                                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                                                mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                                                mut next_gid, upem, all_mapped_ok, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                                                segments[k].clone(), all_seg_gids[k].clone(), role,
-                                                                nonfinal_actions[k].clone(),
-                                                                mut rule_appended_ids, lang, mut diags,
-                                                            )
-                                                            if !is_pres && tg.is_empty() { all_ok = false }
-                                                            seg_summaries.push(PlannedSegmentSummary {
-                                                                index: k,
-                                                                text: segments[k].clone(),
-                                                                base_gids: all_seg_gids[k].clone() ?? [],
-                                                                action_kind: if is_pres { "preserve" } else { "adjust_advance" },
-                                                                target_gids: tg,
-                                                                orig_advance_units: nonfinal_orig_advs[k],
-                                                                effective_advance_units: nonfinal_eff_advs[k],
-                                                                run_compat: classify_trigger_run_compat(segments[k]).as_str(),
-                                                            })
-                                                        }
-
-                                                        let final_orig_adv = if all_seg_gids[last_ix] is .Some(fsg) {
-                                                            sum_gids_advance(fsg, h_advances, upem)
-                                                        } else {
-                                                            0
-                                                        }
-                                                        total_orig += final_orig_adv
-                                                        total_eff += final_orig_adv
-                                                        let final_tg = register_and_allocate_unit(
-                                                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                                            mut appended_glyphs, mut multi_ligs, mut single_triggers, mut single_expansions, mut multi_expansions, mut colr_specs,
-                                                            mut next_gid, upem, all_mapped_ok, i, rule.id.clone(), "$field_base.output.composition.segments[$last_ix]", true,
-                                                            segments[last_ix].clone(), all_seg_gids[last_ix].clone(), "reveal[final stencil '${segments[last_ix]}']",
-                                                            .RevealPrependStencil { stencil_outline, ink_rgb },
-                                                            mut rule_appended_ids, lang, mut diags,
-                                                        )
-                                                        if final_tg.is_empty() { all_ok = false }
-                                                        seg_summaries.push(PlannedSegmentSummary {
-                                                            index: last_ix,
-                                                            text: segments[last_ix].clone(),
-                                                            base_gids: all_seg_gids[last_ix].clone() ?? [],
-                                                            action_kind: "reveal_stencil_prepend",
-                                                            target_gids: final_tg,
-                                                            orig_advance_units: final_orig_adv,
-                                                            effective_advance_units: final_orig_adv,
-                                                            run_compat: classify_trigger_run_compat(segments[last_ix]).as_str(),
-                                                        })
-
-                                                        if all_ok { active_logical_rule_count += 1 }
-                                                        rule_summaries.push(PlannedLogicalRuleSummary {
-                                                            rule_id: rule.id.clone(),
-                                                            enabled: true,
-                                                            output_kind: "image",
-                                                            composition_mode: "reveal",
-                                                            input: rule.input.clone(),
-                                                            total_orig_advance_units: total_orig,
-                                                            total_effective_advance_units: total_eff,
-                                                            appended_glyph_ids: move rule_appended_ids,
-                                                            slice_cuts_units: [],
-                                                            overlay_seed: .None,
-                                                            overlay_polarity: .None,
-                                                            overlay_bounds_units: .None,
-                                                            reveal_global_center_units: .Some([global_cx, global_cy]),
-                                                            reveal_local_center_units: .Some([local_cx, local_cy]),
-                                                            reveal_size_units: .Some([w_units, h_units]),
-                                                            reveal_ink_color: .Some(parsed_ink.0),
-                                                            segments: move seg_summaries,
-                                                        })
-                                                    },
-                                                    .Err(cerr) => diags.push(bglyph.model.Diagnostic {
-                                                        severity: .Error,
-                                                        code: "CORRUPT_IMAGE_ASSET",
-                                                        rule_id: rule.id.clone(),
-                                                        field: "$field_base.output.composition",
-                                                        message: "Failed to position in-glyph reveal stencil ($cerr).",
-                                                        suggestion: "",
-                                                    }),
-                                                }
-                                            },
-                                            .Err(ierr) => match ierr {
-                                                .UnsupportedFormat => diags.push(bglyph.model.Diagnostic {
-                                                    severity: .Error,
-                                                    code: "UNSUPPORTED_IMAGE_FORMAT",
-                                                    rule_id: rule.id.clone(),
-                                                    field: "$field_base.output.path",
-                                                    message: bglyph.i18n.fmt(lang, "diag.image_format", [path.clone(), rule.id.clone()]),
-                                                    suggestion: "",
-                                                }),
-                                                _ => diags.push(bglyph.model.Diagnostic {
-                                                    severity: .Error,
-                                                    code: "CORRUPT_IMAGE_ASSET",
-                                                    rule_id: rule.id.clone(),
-                                                    field: "$field_base.output.path",
-                                                    message: bglyph.i18n.fmt(lang, "diag.image_corrupt", [path.clone(), rule.id.clone()]),
-                                                    suggestion: "",
-                                                }),
-                                            },
-                                        }
-                                    }
-                                }
-                            },
-                        }
-                    },
-                }
-            },
+        } else {
+            register_rule_undrawn(mut reg, i, rule, field_base, .None, [], proj.font.base, .None, lang, mut diags)
         }
     }
 
     // Analyze prefix & suffix-prefix overlaps across all active substituted units in O(N * L)
-    analyze_overlapping_triggers(active_triggers, lang, mut diags)
+    analyze_overlapping_triggers(reg.active_triggers, lang, mut diags)
 
     CompiledAssemblyPlan {
-        appended_glyphs: move appended_glyphs,
-        multi_ligs: move multi_ligs,
-        single_triggers: move single_triggers,
-        single_expansions: move single_expansions,
-        multi_expansions: move multi_expansions,
-        colr_specs: move colr_specs,
-        rule_summaries: move rule_summaries,
-        active_logical_rule_count,
+        appended_glyphs: reg.appended_glyphs,
+        multi_ligs: reg.multi_ligs,
+        single_triggers: reg.single_triggers,
+        single_expansions: reg.single_expansions,
+        multi_expansions: reg.multi_expansions,
+        colr_specs: reg.colr_specs,
+        rule_summaries: reg.rule_summaries,
+        active_logical_rule_count: reg.active_logical_rule_count,
     }
+}
+
+priv fn plan_standard_rule(
+    mut reg: UnitRegistry,
+    mut cache: CompileCache,
+    use_cache: bool,
+    project_dir: str,
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    content: view OutputContent,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) needs { std.sys.Fs } {
+    let input_gids = map_rule_input(rule, field_base, .Some(base.cmap), lang, mut diags)
+    if !content.usable {
+        register_standard_rule(
+            mut reg, false, rule_idx, rule, field_base, input_gids, .LightOpaque { token: output_signature(rule.output) }, 0,
+            base.h_advances, lang, mut diags,
+        )
+        return
+    }
+    if !content.line_gids.is_empty() {
+        let adv = sum_gids_advance(content.line_gids, base.h_advances, base.upem)
+        register_standard_rule(
+            mut reg, true, rule_idx, rule, field_base, input_gids, .ExpandToBaseGids { dst_gids: content.line_gids.clone() }, adv,
+            base.h_advances, lang, mut diags,
+        )
+        return
+    }
+    match try draw_whole_outline(
+        mut cache, use_cache, project_dir, rule, field_base, base.upem, base.ascent, base.descent, lang, mut diags,
+    ) {
+        .Ok(.Some(outline)) => {
+            let adv = outline.advance_width.to_i32()
+            let scale: Option<(u32, f64)> = if rule.output is .Qr { .. } { qr_scale_of_outline(outline) } else { .None }
+            let summaries_before = reg.rule_summaries.len()
+            register_standard_rule(
+                mut reg, true, rule_idx, rule, field_base, input_gids, .ReplaceWithOutline { outline }, adv,
+                base.h_advances, lang, mut diags,
+            )
+            if reg.rule_summaries.len() > summaries_before { set_qr_scale(mut reg.rule_summaries[summaries_before], scale) }
+        },
+        .Ok(.None) => {},
+        .Err(e) => report_contour_error(e, rule.id, field_base, [], lang, mut diags),
+    }
+}
+
+priv fn plan_composed_rule(
+    mut reg: UnitRegistry,
+    mut cache: CompileCache,
+    use_cache: bool,
+    project_dir: str,
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    base_rel_path: str,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    comp: view bglyph.model.Composition,
+    content: view OutputContent,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) needs { std.sys.Fs } {
+    let .Some(frame) = frame_composition(
+        rule, field_base, comp, .Some(base.cmap), base.h_advances, base.upem, base_rel_path,
+        base.colr_incompatible_reason.clone(), lang, mut diags,
+    ) else {
+        return
+    }
+    let placeable = if frame.reveal is .Some(rf) { rf.valid } else { true }
+    if !content.usable || !placeable {
+        register_undrawn_composition(mut reg, rule_idx, rule, field_base, comp, frame, lang, mut diags)
+        return
+    }
+    let drawn = match try draw_composition(
+        mut cache, use_cache, project_dir, base, rule, field_base, comp, frame, content.line_gids, lang, mut diags,
+    ) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => return,
+        .Err(e) => {
+            report_contour_error(e, rule.id, field_base, frame.segments, lang, mut diags)
+            return
+        },
+    }
+
+    let label = output_label(rule.output)
+    let summary = empty_rule_summary(rule)
+    let appended_ids: Vec<u16> = []
+    let all_ok = frame.all_mapped
+    for k in 0..frame.segments.len() {
+        let action = drawn.actions[k].clone()
+        let preserved = action is .PreserveBase
+        let action_kind = match action {
+            .PreserveBase => "preserve",
+            .RevealAdjustLast { .. } => "adjust_advance",
+            .RevealPrependStencil { .. } => "reveal_stencil_prepend",
+            _ => if comp is .Overlay { .. } { "overlay_plane" } else { "slice_glyph" },
+        }
+        let target_gids = register_and_allocate_unit(
+            mut reg, frame.all_mapped, rule_idx, rule.id, "$field_base.output.composition.segments[$k]", true,
+            frame.segments[k], frame.gids[k].clone(), segment_role(comp, frame, k, label), move action,
+            mut appended_ids, lang, mut diags,
+        )
+        if !preserved && target_gids.is_empty() { all_ok = false }
+        summary.total_orig_advance_units += frame.orig_advs[k]
+        summary.total_effective_advance_units += drawn.effective_advs[k]
+        summary.segments.push(PlannedSegmentSummary {
+            index: k,
+            text: frame.segments[k].clone(),
+            base_gids: frame.gids[k].clone() ?? [],
+            action_kind,
+            target_gids,
+            orig_advance_units: frame.orig_advs[k],
+            effective_advance_units: drawn.effective_advs[k],
+            run_compat: classify_trigger_run_compat(frame.segments[k]).as_str(),
+        })
+    }
+    if all_ok { reg.active_logical_rule_count += 1 }
+    summary.appended_glyph_ids = move appended_ids
+    summary.slice_cuts_units = drawn.slice_cuts
+    set_qr_scale(mut summary, drawn.qr_scale)
+    if comp is .Overlay { seed, polarity, .. } {
+        summary.overlay_seed = .Some(seed)
+        summary.overlay_polarity = if polarity is .Some(p) { .Some(p.as_str()) } else { .None }
+        summary.overlay_bounds_units = drawn.overlay_bounds
+    }
+    if frame.reveal is .Some(rf) {
+        summary.reveal_global_center_units = .Some(rf.global_center)
+        summary.reveal_local_center_units = .Some(rf.local_center)
+        summary.reveal_size_units = drawn.reveal_size
+        summary.reveal_ink_color = .Some(rf.ink_hex.clone())
+    }
+    reg.rule_summaries.push(move summary)
+}
+
+priv fn set_qr_scale(mut summary: PlannedLogicalRuleSummary, scale: Option<(u32, f64)>) {
+    if scale is .Some(s) {
+        summary.qr_modules = .Some(s.0)
+        summary.qr_module_units = .Some(s.1)
+    }
+}
+
+/// Runs every check of a rule that needs neither files nor drawing.
+priv fn register_rule_undrawn(
+    mut reg: UnitRegistry,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    cmap_opt: Option<view Map<u32, u16>>,
+    h_advances: [u16],
+    base_rel_path: str,
+    colr_incompat_opt: Option<str>,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    let content = check_output_content(rule, field_base, cmap_opt, lang, mut diags)
+    if rule.output.composition_view() is .Some(comp) {
+        if frame_composition(
+            rule, field_base, comp, cmap_opt, h_advances, reg.upem, base_rel_path, colr_incompat_opt, lang, mut diags,
+        ) is .Some(frame) {
+            register_undrawn_composition(mut reg, rule_idx, rule, field_base, comp, frame, lang, mut diags)
+        }
+        return
+    }
+    let input_gids = map_rule_input(rule, field_base, cmap_opt, lang, mut diags)
+    let action: SubstActionSpec = if content.line_gids.is_empty() {
+        .LightOpaque { token: output_signature(rule.output) }
+    } else {
+        .ExpandToBaseGids { dst_gids: content.line_gids }
+    }
+    register_standard_rule(mut reg, false, rule_idx, rule, field_base, input_gids, move action, 0, h_advances, lang, mut diags)
 }
 
 priv fn validate_and_plan_rules(
@@ -2931,44 +3014,7 @@ priv fn validate_and_plan_rules(
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> CompiledAssemblyPlan needs { std.sys.Fs } {
     let dummy_cache = new_compile_cache()
-    if base_opt is .Some(b) {
-        let cmap_view: Option<view Map<u32, u16>> = .Some(b.cmap)
-        plan_rules_unified(
-            project_dir,
-            proj,
-            proj.font.base.clone(),
-            cmap_view,
-            b.h_advances,
-            b.num_glyphs,
-            b.upem,
-            b.ascent,
-            b.descent,
-            b.colr_incompatible_reason.clone(),
-            true,
-            mut dummy_cache,
-            false,
-            lang,
-            mut diags,
-        )
-    } else {
-        plan_rules_unified(
-            project_dir,
-            proj,
-            proj.font.base.clone(),
-            .None,
-            [],
-            0,
-            1000,
-            800,
-            -200,
-            .None,
-            true,
-            mut dummy_cache,
-            false,
-            lang,
-            mut diags,
-        )
-    }
+    plan_rules_unified(project_dir, proj, base_opt, mut dummy_cache, false, lang, mut diags)
 }
 
 priv fn analyze_overlapping_triggers(
@@ -3146,467 +3192,23 @@ priv fn validate_rules_light_in_memory(
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) {
     let seen_ids: Set<str> = Set.new()
-    let units: Vec<RegisteredUnit> = []
-    let by_str: Map<str, u64> = Map.new()
-    let by_gid_key: Map<str, u64> = Map.new()
-    let active_triggers: Vec<ActiveTriggerPlan> = []
-
-    let dummy_appended: Vec<bglyph.ttf_core.AppendedGlyph> = []
-    let dummy_l4: Vec<bglyph.ttf_minimal.LigRule> = []
-    let dummy_t1: Vec<(u16, u16)> = []
-    let dummy_e1: Vec<(u16, u16)> = []
-    let dummy_e2: Vec<bglyph.ttf_minimal.ExpandRule> = []
-    let dummy_colr: Vec<bglyph.ttf_core.ColrV0GlyphSpec> = []
-    let next_gid: u32 = if base_summary is .Some(bs) { bs.num_glyphs.to_u32() } else { 1000 }
-    let upem: u16 = if base_summary is .Some(bs) { bs.upem } else { 1000 }
-    let base_rel = if base_summary is .Some(bs) { bs.base_rel_path.clone() } else { proj.font.base.clone() }
-    let colr_incompat: Option<str> = if base_summary is .Some(bs) { bs.colr_incompatible_reason.clone() } else { .None }
-
+    let reg = if base_summary is .Some(bs) { new_unit_registry(bs.num_glyphs, bs.upem) } else { new_unit_registry(0, 1000) }
     for i in 0..proj.rules.len() {
         let .Some(rule) = proj.rules.get_view(i) else { continue }
         let field_base = "rules[$i]"
-
-        if rule.id.trim().is_empty() {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "EMPTY_RULE_ID",
-                rule_id: "",
-                field: "$field_base.id",
-                message: bglyph.i18n.tr(lang, "diag.empty_rule_id"),
-                suggestion: "",
-            })
-        } else if !seen_ids.insert(rule.id.clone()) {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "DUPLICATE_RULE_ID",
-                rule_id: rule.id.clone(),
-                field: "$field_base.id",
-                message: bglyph.i18n.fmt(lang, "diag.dup_rule_id", [rule.id.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.dup_rule_id.fix"),
-            })
-        }
-
+        check_rule_id(rule, field_base, mut seen_ids, lang, mut diags)
         if !rule.enabled { continue }
-
-        if rule.input.is_empty() {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "EMPTY_TRIGGER",
-                rule_id: rule.id.clone(),
-                field: "$field_base.input",
-                message: bglyph.i18n.fmt(lang, "diag.empty_trigger", [rule.id.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.empty_trigger.fix"),
-            })
-            continue
-        }
-        if rule.input.contains("\n") || rule.input.contains("\r") {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "MULTILINE_TRIGGER",
-                rule_id: rule.id.clone(),
-                field: "$field_base.input",
-                message: bglyph.i18n.fmt(lang, "diag.multiline_trigger", [rule.id.clone()]),
-                suggestion: bglyph.i18n.tr(lang, "diag.multiline_trigger.fix"),
-            })
-            continue
-        }
-
-        let is_comp_rule = bglyph.model.rule_output_has_composition(rule.output)
-        let has_combining = false
-        for ch in rule.input.chars() {
-            if is_variation_or_combining(ch) { has_combining = true }
-        }
-        if !is_comp_rule {
-            match classify_trigger_run_compat(rule.input) {
-                .WebShaperOnly => {
-                    let alt = suggest_single_script_trigger(rule.input)
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Warning,
-                        code: "MIXED_SCRIPT_RUN_WARNING",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.input",
-                        message: bglyph.i18n.fmt(lang, "diag.mixed_script", [rule.input.clone(), rule.id.clone()]),
-                        suggestion: bglyph.i18n.fmt(lang, "diag.mixed_script.fix", [alt]),
-                    })
-                },
-                .MacSafariOrWebShaperOnly => {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Info,
-                        code: "KANJI_KANA_BLINK_RUN_HINT",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.input",
-                        message: bglyph.i18n.fmt(lang, "diag.kanji_kana_run", [rule.input.clone(), rule.id.clone()]),
-                        suggestion: bglyph.i18n.tr(lang, "diag.kanji_kana_run.fix"),
-                    })
-                },
-                _ => {},
-            }
-        }
-        if has_combining {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Warning,
-                code: "COMBINING_OR_VARIATION_INPUT",
-                rule_id: rule.id.clone(),
-                field: "$field_base.input",
-                message: bglyph.i18n.fmt(lang, "diag.norm_combining", [rule.input.clone(), rule.id.clone()]),
-                suggestion: "",
-            })
-        }
-        if sample_unconflated_variant(rule.input) is .Some(variant_ex) {
-            if !by_str.contains(variant_ex) {
-                diags.push(bglyph.model.Diagnostic {
-                    severity: .Info,
-                    code: "NORMALIZATION_VARIANT_HINT",
-                    rule_id: rule.id.clone(),
-                    field: "$field_base.input",
-                    message: bglyph.i18n.fmt(lang, "diag.norm_variant", [rule.input.clone(), rule.id.clone(), variant_ex.clone()]),
-                    suggestion: bglyph.i18n.fmt(lang, "diag.norm_variant.fix", [variant_ex]),
-                })
-            }
-        }
-
-        let dummy_ids: Vec<u16> = []
-        match rule.output {
-            .Text { value, .. } => {
-                let igids_opt: Option<Vec<u16>> = if base_summary is .Some(bs) {
-                    map_string_gids_with_cmap(bs.cmap, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                } else { .None }
-                if value.is_empty() {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "EMPTY_OUTPUT_VALUE",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.value",
-                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
-                        suggestion: "",
-                    })
-                } else if base_summary is .Some(bs) {
-                    if map_string_gids_with_cmap(bs.cmap, value, rule.id, "$field_base.output.value", false, lang, mut diags) is .Some(ogids) {
-                        if ogids.len() > MAX_EXPANSION_GLYPHS {
-                            diags.push(bglyph.model.Diagnostic {
-                                severity: .Error,
-                                code: "OUTPUT_TEXT_TOO_LONG",
-                                rule_id: rule.id.clone(),
-                                field: "$field_base.output.value",
-                                message: bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${ogids.len()}", "$MAX_EXPANSION_GLYPHS"]),
-                                suggestion: bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
-                            })
-                        } else {
-                            let _ = register_and_allocate_unit(
-                                mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                                mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                                rule.input.clone(), igids_opt, "text('${value}')", .ExpandToBaseGids { dst_gids: ogids },
-                                mut dummy_ids, lang, mut diags,
-                            )
-                            continue
-                        }
-                    }
-                }
-                let _ = register_and_allocate_unit(
-                    mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                    mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                    mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                    rule.input.clone(), igids_opt, "text('${value}')", .LightOpaque { token: "text:${value}" },
-                    mut dummy_ids, lang, mut diags,
-                )
-            },
-            .Url { value, .. } => {
-                let igids_opt: Option<Vec<u16>> = if base_summary is .Some(bs) {
-                    map_string_gids_with_cmap(bs.cmap, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                } else { .None }
-                if value.is_empty() {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "EMPTY_OUTPUT_VALUE",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.value",
-                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
-                        suggestion: "",
-                    })
-                } else {
-                    if !value.starts_with("https://") && !value.starts_with("http://") {
-                        diags.push(bglyph.model.Diagnostic {
-                            severity: .Warning,
-                            code: "URL_SCHEME_WARNING",
-                            rule_id: rule.id.clone(),
-                            field: "$field_base.output.value",
-                            message: bglyph.i18n.fmt(lang, "diag.url_scheme", [value.clone(), rule.id.clone()]),
-                            suggestion: "",
-                        })
-                    }
-                    if base_summary is .Some(bs) {
-                        if map_string_gids_with_cmap(bs.cmap, value, rule.id, "$field_base.output.value", false, lang, mut diags) is .Some(ogids) {
-                            if ogids.len() > MAX_EXPANSION_GLYPHS {
-                                diags.push(bglyph.model.Diagnostic {
-                                    severity: .Error,
-                                    code: "OUTPUT_TEXT_TOO_LONG",
-                                    rule_id: rule.id.clone(),
-                                    field: "$field_base.output.value",
-                                    message: bglyph.i18n.fmt(lang, "diag.output_too_long", [rule.id.clone(), "${ogids.len()}", "$MAX_EXPANSION_GLYPHS"]),
-                                    suggestion: bglyph.i18n.fmt(lang, "diag.output_too_long.fix", ["$MAX_EXPANSION_GLYPHS"]),
-                                })
-                            } else {
-                                let _ = register_and_allocate_unit(
-                                    mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                    mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                                    mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                                    rule.input.clone(), igids_opt, "url('${value}')", .ExpandToBaseGids { dst_gids: ogids },
-                                    mut dummy_ids, lang, mut diags,
-                                )
-                                continue
-                            }
-                        }
-                    }
-                }
-                let _ = register_and_allocate_unit(
-                    mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                    mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                    mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                    rule.input.clone(), igids_opt, "url('${value}')", .LightOpaque { token: "url:${value}" },
-                    mut dummy_ids, lang, mut diags,
-                )
-            },
-            .Qr { value, ecc, .. } => {
-                let igids_opt: Option<Vec<u16>> = if base_summary is .Some(bs) {
-                    map_string_gids_with_cmap(bs.cmap, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                } else { .None }
-                if value.is_empty() {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "EMPTY_OUTPUT_VALUE",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.value",
-                        message: bglyph.i18n.fmt(lang, "diag.empty_output", [rule.id.clone()]),
-                        suggestion: "",
-                    })
-                }
-                let _ = register_and_allocate_unit(
-                    mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                    mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                    mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                    rule.input.clone(), igids_opt, "qr('${value}')", .LightOpaque { token: "qr:${ecc.as_str()}:${value}" },
-                    mut dummy_ids, lang, mut diags,
-                )
-            },
-            .Image { path, threshold, composition, .. } => {
-                if !bglyph.model.is_safe_relative_path(path) {
-                    diags.push(bglyph.model.Diagnostic {
-                        severity: .Error,
-                        code: "UNSAFE_ASSET_PATH",
-                        rule_id: rule.id.clone(),
-                        field: "$field_base.output.path",
-                        message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [path.clone()]),
-                        suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-                    })
-                }
-                match composition {
-                    .None => {
-                        let igids_opt: Option<Vec<u16>> = if base_summary is .Some(bs) {
-                            map_string_gids_with_cmap(bs.cmap, rule.input, rule.id, "$field_base.input", true, lang, mut diags)
-                        } else { .None }
-                        let _ = register_and_allocate_unit(
-                            mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                            mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                            mut next_gid, upem, false, i, rule.id.clone(), "$field_base.input", false,
-                            rule.input.clone(), igids_opt, "image('$path')", .LightOpaque { token: "img:$path:$threshold" },
-                            mut dummy_ids, lang, mut diags,
-                        )
-                    },
-                    .Some(comp) => {
-                        let segs_view = comp.segments_view()
-                        if !validate_composition_segments_structure(rule.id, field_base, rule.input, segs_view, lang, mut diags) {
-                            continue
-                        }
-                        let all_seg_gids: Vec<Option<Vec<u16>>> = Vec.with_capacity(segs_view.len())
-                        for k in 0..segs_view.len() {
-                            if base_summary is .Some(bs) {
-                                all_seg_gids.push(map_string_gids_with_cmap(
-                                    bs.cmap,
-                                    segs_view[k],
-                                    rule.id,
-                                    "$field_base.output.composition.segments[$k]",
-                                    true,
-                                    lang,
-                                    mut diags,
-                                ))
-                            } else {
-                                all_seg_gids.push(.None)
-                            }
-                        }
-
-                        match comp {
-                            .Slices { segments, weights, .. } => {
-                                let w_sig = ""
-                                if weights is .Some(ws) {
-                                    for wi in 0..ws.len() {
-                                        if wi > 0 { w_sig.push(",") }
-                                        w_sig.push("${ws[wi].bits}")
-                                    }
-                                } else {
-                                    w_sig = "equal"
-                                }
-                                for k in 0..segments.len() {
-                                    if char_len_of(segments[k]) == 1 {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Warning,
-                                            code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.composition.segments[$k]",
-                                            message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                                segments[k].clone(),
-                                                rule.id.clone(),
-                                                "slices",
-                                                if lang == .Ja { "その区間の絵の断片として描画されます" } else { "render as an isolated image slice fragment" },
-                                            ]),
-                                            suggestion: "",
-                                        })
-                                    }
-                                    let _ = register_and_allocate_unit(
-                                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                        mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                                        mut next_gid, upem, false, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                        segments[k].clone(), all_seg_gids[k].clone(), "slices[${k + 1}/${segments.len()}]('$path')",
-                                        .LightOpaque { token: "slices:$path:$threshold:${segments.len()}:$w_sig:$k" },
-                                        mut dummy_ids, lang, mut diags,
-                                    )
-                                }
-                            },
-                            .Overlay { segments, seed, polarity, width_em, .. } => {
-                                let w_sig = if width_em is .Some(wf) { "${wf.bits}" } else { "default" }
-                                for k in 0..2u64 {
-                                    if char_len_of(segments[k]) == 1 {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Warning,
-                                            code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.composition.segments[$k]",
-                                            message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                                segments[k].clone(),
-                                                rule.id.clone(),
-                                                "overlay",
-                                                if lang == .Ja { "50% 被覆の点模様グリフとして描画されます" } else { "render as a 50%-coverage dot pattern share" },
-                                            ]),
-                                            suggestion: "",
-                                        })
-                                    }
-                                    let _ = register_and_allocate_unit(
-                                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                        mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                                        mut next_gid, upem, false, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                        segments[k].clone(), all_seg_gids[k].clone(), "overlay[plane ${k + 1}/2]('$path')",
-                                        .LightOpaque { token: "overlay:$path:$threshold:$seed:${polarity.as_str()}:$w_sig:$k" },
-                                        mut dummy_ids, lang, mut diags,
-                                    )
-                                }
-                            },
-                            .Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, .. } => {
-                                if colr_incompat is .Some(reason) {
-                                    diags.push(bglyph.model.Diagnostic {
-                                        severity: .Error,
-                                        code: "INCOMPATIBLE_BASE_COLOR_TABLE",
-                                        rule_id: rule.id.clone(),
-                                        field: "font.base",
-                                        message: bglyph.i18n.fmt(lang, "diag.comp_colr_incompatible", [
-                                            base_rel.clone(),
-                                            reason.clone(),
-                                            rule.id.clone(),
-                                        ]),
-                                        suggestion: bglyph.i18n.tr(lang, "diag.comp_colr_incompatible.fix"),
-                                    })
-                                    continue
-                                }
-                                let last_ix = segments.len() - 1
-                                let prior_sum: i32 = 0
-                                for k in 0..last_ix {
-                                    let delta_u = std.f64.round(advance_adjust_em[k].val() * upem.to_f64()).to_i32()
-                                    if delta_u != 0 && char_len_of(segments[k]) == 1 {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Warning,
-                                            code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.composition.segments[$k]",
-                                            message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                                segments[k].clone(),
-                                                rule.id.clone(),
-                                                "reveal",
-                                                if lang == .Ja { "元の字形のまま直後の文字位置（送り幅）が変化します" } else { "preserve its glyph shape while shifting following glyph position" },
-                                            ]),
-                                            suggestion: "",
-                                        })
-                                    }
-                                    let act: SubstActionSpec = if base_summary is .Some(bs) && all_seg_gids[k] is .Some(sg) && !sg.is_empty() {
-                                        let orig_seg_adv = sum_gids_advance(sg, bs.h_advances, upem)
-                                        let last_g = sg[sg.len() - 1]
-                                        let orig_last = if last_g.to_u64() < bs.h_advances.len() { bs.h_advances[last_g.to_u64()].to_i32() } else { upem.to_i32() }
-                                        let adj_last = orig_last + delta_u
-                                        let adj_seg = orig_seg_adv + delta_u
-                                        prior_sum += adj_seg
-                                        if adj_last < 0 || adj_last > 65535 || adj_seg <= 0 {
-                                            diags.push(bglyph.model.Diagnostic {
-                                                severity: .Error,
-                                                code: "INVALID_REVEAL_ADVANCE",
-                                                rule_id: rule.id.clone(),
-                                                field: "$field_base.output.composition.advanceAdjustEm[$k]",
-                                                message: bglyph.i18n.fmt(lang, "diag.comp_reveal_bad_advance", [segments[k].clone(), rule.id.clone(), "$adj_last"]),
-                                                suggestion: "",
-                                            })
-                                            .PreserveBase
-                                        } else if delta_u == 0 {
-                                            .PreserveBase
-                                        } else {
-                                            .RevealAdjustLast { last_base_gid: last_g, adjusted_last_adv: adj_last.to_u16() }
-                                        }
-                                    } else if delta_u == 0 {
-                                        .PreserveBase
-                                    } else {
-                                        .LightOpaque { token: "reveal_adj:${segments[k]}:$delta_u" }
-                                    }
-                                    let role = if act is .PreserveBase { "reveal[preserve '${segments[k]}']" } else { "reveal[advanceAdjust '${segments[k]}']" }
-                                    let _ = register_and_allocate_unit(
-                                        mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                        mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                                        mut next_gid, upem, false, i, rule.id, "$field_base.output.composition.segments[$k]", true,
-                                        segments[k].clone(), all_seg_gids[k].clone(), role, act,
-                                        mut dummy_ids, lang, mut diags,
-                                    )
-                                }
-                                if char_len_of(segments[last_ix]) == 1 {
-                                    diags.push(bglyph.model.Diagnostic {
-                                        severity: .Warning,
-                                        code: "SINGLE_CHAR_SEGMENT_COLLATERAL",
-                                        rule_id: rule.id.clone(),
-                                        field: "$field_base.output.composition.segments[$last_ix]",
-                                        message: bglyph.i18n.fmt(lang, "diag.comp_single_char_collateral", [
-                                            segments[last_ix].clone(),
-                                            rule.id.clone(),
-                                            "reveal",
-                                            if lang == .Ja { "手前の位置へマスク色レイヤーを重ねて描画します" } else { "emit the background-colored reveal stencil behind preceding text" },
-                                        ]),
-                                        suggestion: "",
-                                    })
-                                }
-                                let gcx = std.f64.round(center_em[0].val() * upem.to_f64()).to_i32()
-                                let gcy = std.f64.round(center_em[1].val() * upem.to_f64()).to_i32()
-                                let lcx = gcx - prior_sum
-                                let wu = std.num.max<i32>(1, std.f64.round(width_em.val() * upem.to_f64()).to_i32())
-                                let _ = register_and_allocate_unit(
-                                    mut units, mut by_str, mut by_gid_key, mut active_triggers,
-                                    mut dummy_appended, mut dummy_l4, mut dummy_t1, mut dummy_e1, mut dummy_e2, mut dummy_colr,
-                                    mut next_gid, upem, false, i, rule.id.clone(), "$field_base.output.composition.segments[$last_ix]", true,
-                                    segments[last_ix].clone(), all_seg_gids[last_ix].clone(), "reveal[final stencil '${segments[last_ix]}']",
-                                    .LightOpaque { token: "reveal_stencil:$path:$threshold:$lcx:$gcy:$wu:$ink_color" },
-                                    mut dummy_ids, lang, mut diags,
-                                )
-                            },
-                        }
-                    },
-                }
-            },
+        if !check_rule_input(rule, field_base, reg, lang, mut diags) { continue }
+        if base_summary is .Some(bs) {
+            register_rule_undrawn(
+                mut reg, i, rule, field_base, .Some(bs.cmap), bs.h_advances, bs.base_rel_path,
+                bs.colr_incompatible_reason.clone(), lang, mut diags,
+            )
+        } else {
+            register_rule_undrawn(mut reg, i, rule, field_base, .None, [], proj.font.base, .None, lang, mut diags)
         }
     }
-
-    analyze_overlapping_triggers(active_triggers, lang, mut diags)
+    analyze_overlapping_triggers(reg.active_triggers, lang, mut diags)
 }
 
 /// Zero-I/O structural validation of `proj.attachments` (IDs, stored filenames, NFC/case collisions,
@@ -4030,6 +3632,7 @@ pub fn compile_project_ttf(
     }
     .Ok(CompiledTtf {
         ttf_bytes: move ttf_bytes,
+        units_per_em: base.upem,
         base_metadata: base.metadata,
         diagnostics: move diags,
         appended_glyph_count: appended_cnt,
@@ -4182,6 +3785,7 @@ priv fn compile_project_ttf_cached_inner(
     let temp_cache = CompileCache {
         base_entry: .None,
         qr_cache: std.mem.take(mut cache.qr_cache),
+        qr_matrix_cache: std.mem.take(mut cache.qr_matrix_cache),
         image_cache: std.mem.take(mut cache.image_cache),
         mask_cache: std.mem.take(mut cache.mask_cache),
         missing_image_stand_in: if stand_in_for_missing_images {
@@ -4191,25 +3795,17 @@ priv fn compile_project_ttf_cached_inner(
         },
         stand_in_diags: [],
     }
-    let cmap_view: Option<view Map<u32, u16>> = .Some(base_ent.parsed.cmap)
     let plan = plan_rules_unified(
         project_dir,
         proj,
-        proj.font.base.clone(),
-        cmap_view,
-        base_ent.parsed.h_advances,
-        base_ent.parsed.num_glyphs,
-        base_ent.parsed.upem,
-        base_ent.parsed.ascent,
-        base_ent.parsed.descent,
-        base_ent.parsed.colr_incompatible_reason.clone(),
-        true,
+        .Some(base_ent.parsed),
         mut temp_cache,
         true,
         lang,
         mut diags,
     )
     cache.qr_cache = temp_cache.qr_cache
+    cache.qr_matrix_cache = temp_cache.qr_matrix_cache
     cache.image_cache = temp_cache.image_cache
     cache.mask_cache = temp_cache.mask_cache
     let stand_in_diags = temp_cache.stand_in_diags
@@ -4233,6 +3829,7 @@ priv fn compile_project_ttf_cached_inner(
     for d in stand_in_diags { diags.push(d.clone()) }
     .Ok(CompiledTtf {
         ttf_bytes: move ttf_bytes,
+        units_per_em: base_ent.parsed.upem,
         base_metadata: move meta_clone,
         diagnostics: move diags,
         appended_glyph_count: appended_cnt,
