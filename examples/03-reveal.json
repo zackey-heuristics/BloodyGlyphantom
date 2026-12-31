@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 3,
+  "font": {
+    "family": "Composition Reveal",
+    "base": "assets/BIZUDGothic-Regular.ttf"
+  },
+  "rules": [
+    {
+      "id": "03-reveal",
+      "enabled": true,
+      "input": "最後の通報",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "reveal",
+          "segments": [
+            "最後",
+            "の",
+            "通報"
+          ],
+          "advanceAdjustEm": [
+            -0.0625,
+            -0.0625,
+            0
+          ],
+          "centerEm": [
+            0.9453125,
+            0.431640625
+          ],
+          "widthEm": 0.046875,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    }
+  ],
+  "attachments": []
+}

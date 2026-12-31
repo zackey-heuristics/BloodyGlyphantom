@@ -890,7 +890,12 @@ priv fn cmd_gui(sub: [str], explicit_lang: Option<bglyph.i18n.Lang>) -> u8 needs
     bglyph.gui.run_desktop_gui_opts(proj_opt, explicit_lang, smoke_first_frame)
 }
 
-priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    bglyph.platform.PlatformSys,
+} {
     let proj_path = if sub.len() > 0 { sub[0].clone() } else { "project.json" }
     let (dir, proj, rev) = match load_project_from_disk(proj_path.clone(), lang) {
         .Ok(t) => t,
@@ -899,12 +904,16 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
     let limits = bglyph.attachments.resolve_attachment_limits()
     let vrep = bglyph.compiler.validate_project_with_limits(dir, proj, limits, lang)
     let ok = !bglyph.model.has_errors(vrep.diagnostics)
+    let eff_ver = bglyph.model.effective_project_schema_version(proj)
+    let backend = bglyph.verify_font.active_shaper_backend()
 
     if json_mode {
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
             dw.field_str("projectPath", proj_path)
             dw.field_str("revision", rev.clone())
+            dw.field_u64("schemaVersion", eff_ver)
+            dw.field_str("rendererBackend", backend)
             dw.field_u64("attachmentCount", proj.attachments.len())
             let _ = try dw.field_raw("project", bglyph.model.encode_project_compact(proj))
             if vrep.base_metadata is .Some(meta) {
@@ -917,13 +926,20 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
                     dw.field_str("licenseUrl", meta.license_url)
                 }
             }
+            dw.key("rulePlans")
+            dw.array { mut dw =>
+                for rp in vrep.rule_plans {
+                    bglyph.compiler.write_planned_rule_summary_json(mut dw, rp)
+                }
+            }
         }
         emit_json_envelope(ok, "inspect", if ok { EXIT_OK } else { EXIT_INPUT_ERROR }, rev, vrep.diagnostics, [], .Some(dw.finish()))
     } else {
-        write_stdout("Project:  $proj_path\n")
+        write_stdout("Project:  $proj_path (schemaVersion: $eff_ver)\n")
         write_stdout("Revision: $rev\n")
         write_stdout("Family:   ${proj.font.family}\n")
         write_stdout("Base:     ${proj.font.base}\n")
+        write_stdout("Renderer: $backend\n")
         if vrep.base_metadata is .Some(meta) {
             let lic_lbl = if meta.license_description.is_empty() {
                 bglyph.i18n.tr(lang, "cli.license.unknown")
@@ -936,7 +952,16 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         write_stdout("Rules (${proj.rules.len()}):\n")
         for r in proj.rules {
             let st = if r.enabled { "on " } else { "off" }
-            write_stdout("  - [${r.id}] ($st) '${r.input}' -> ${r.output.kind_str()}\n")
+            let comp_note = if r.output is .Image { composition: .Some(comp), .. } {
+                match comp {
+                    .Slices { segments, .. } => " [composition=slices, segments=${std.text.join(segments.clone(), "|")}]",
+                    .Overlay { segments, seed, polarity, .. } => " [composition=overlay, segments=${segments[0]}|${segments[1]}, seed=$seed, polarity=${polarity.as_str()}]",
+                    .Reveal { segments, ink_color, .. } => " [composition=reveal, segments=${std.text.join(segments.clone(), "|")}, inkColor=$ink_color]",
+                }
+            } else {
+                ""
+            }
+            write_stdout("  - [${r.id}] ($st) '${r.input}' -> ${r.output.kind_str()}$comp_note\n")
         }
         write_stdout("Attachments (${proj.attachments.len()}):\n")
         for a in proj.attachments {
@@ -969,7 +994,12 @@ priv fn parse_flag_value(args: [str], mut i: u64, flag: str, lang: bglyph.i18n.L
     .Ok(args[i].clone())
 }
 
-priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    bglyph.platform.PlatformSys,
+} {
     let proj_path = ""
     let proposal_path: Option<str> = .None
     let i: u64 = 0
@@ -1031,8 +1061,16 @@ priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 
     if json_mode {
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
+            dw.field_u64("schemaVersion", bglyph.model.effective_project_schema_version(target_proj))
+            dw.field_str("rendererBackend", bglyph.verify_font.active_shaper_backend())
             dw.field_u64("ruleCount", target_proj.rules.len())
             dw.field_u64("attachmentCount", target_proj.attachments.len())
+            dw.key("rulePlans")
+            dw.array { mut dw =>
+                for rp in rep.rule_plans {
+                    bglyph.compiler.write_planned_rule_summary_json(mut dw, rp)
+                }
+            }
         }
         emit_json_envelope(ok, "validate", code, rev, rep.diagnostics, [], .Some(dw.finish()))
     } else {
@@ -1222,6 +1260,147 @@ priv fn cmd_diff(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
     code
 }
 
+priv fn format_hex_rgb(rgb: u32) -> str {
+    let hex_digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ]
+    let out: Vec<u8> = Vec.with_capacity(7)
+    out.push('#')
+    for sh in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let nib = ((rgb >> sh) & 0xF).to_u64()
+        out.push(hex_digits[nib])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn parse_segments_json_arg(raw: str) -> Result<Vec<str>, bglyph.model.Diagnostic> {
+    let .Ok(val) = try std.json.Value.parse(raw) else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SEGMENTS_JSON",
+            rule_id: "",
+            field: "--segments-json",
+            message: "Invalid UTF-8 JSON in --segments-json; expected a non-empty JSON string array such as '[\"最後\",\"の\",\"通報\"]'.",
+            suggestion: "",
+        })
+    }
+    if !val.is_array() {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SEGMENTS_JSON",
+            rule_id: "",
+            field: "--segments-json",
+            message: "--segments-json must be a JSON array of strings.",
+            suggestion: "",
+        })
+    }
+    if val.len() == 0 {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_SEGMENTS_JSON",
+            rule_id: "",
+            field: "--segments-json",
+            message: "--segments-json must contain at least 1 non-empty string segment.",
+            suggestion: "",
+        })
+    }
+    let out: Vec<str> = Vec.with_capacity(val.len())
+    for idx in 0..val.len() {
+        let s_opt: Option<str> = if val.at_view(idx) is .Some(iv) { iv.as_str() } else { .None }
+        let .Some(s) = s_opt else {
+            return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "INVALID_SEGMENTS_JSON",
+                rule_id: "",
+                field: "--segments-json[$idx]",
+                message: "Every element in --segments-json must be a UTF-8 string.",
+                suggestion: "",
+            })
+        }
+        if s.is_empty() {
+            return .Err(bglyph.model.Diagnostic {
+                severity: .Error,
+                code: "INVALID_SEGMENTS_JSON",
+                rule_id: "",
+                field: "--segments-json[$idx]",
+                message: "Segment at index $idx in --segments-json must not be empty.",
+                suggestion: "",
+            })
+        }
+        out.push(s)
+    }
+    .Ok(move out)
+}
+
+priv fn parse_bg_color_option(raw: str) -> Result<(u32, u32), bglyph.model.Diagnostic> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "light" {
+        return .Ok((0xFFFFFFu32, 0x000000u32))
+    }
+    if lower == "gui-light" {
+        return .Ok((0xFAF7F2u32, 0x000000u32))
+    }
+    if lower == "gray" || lower == "grey" {
+        return .Ok((0x888888u32, 0x000000u32))
+    }
+    if lower == "dark" {
+        return .Ok((0x181A1Fu32, 0xF4F6FAu32))
+    }
+    if bglyph.model.parse_opaque_hex_rgb(raw.trim()) is .Some(pair) {
+        let rgb = pair.1
+        let r = (rgb >> 16) & 0xFF
+        let g = (rgb >> 8) & 0xFF
+        let b = rgb & 0xFF
+        let luma = (r * 299 + g * 587 + b * 114) / 1000
+        let fg: u32 = if luma >= 128 { 0x000000u32 } else { 0xF4F6FAu32 }
+        return .Ok((rgb, fg))
+    }
+    .Err(bglyph.model.Diagnostic {
+        severity: .Error,
+        code: "INVALID_OPTION",
+        rule_id: "",
+        field: "--bg",
+        message: "Expected --bg light, gui-light, gray, dark, or #RRGGBB (got '$raw').",
+        suggestion: "",
+    })
+}
+
+priv fn parse_finite_f64_opt(raw: str, flag: str) -> Result<f64, bglyph.model.Diagnostic> {
+    let t = raw.trim()
+    let .Ok(jv) = try std.json.Value.parse(t) else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_OPTION",
+            rule_id: "",
+            field: flag.clone(),
+            message: "Expected a finite numeric value for $flag (got '$raw').",
+            suggestion: "",
+        })
+    }
+    let .Some(num) = jv.as_f64() else {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_OPTION",
+            rule_id: "",
+            field: flag.clone(),
+            message: "Expected a finite numeric value for $flag (got '$raw').",
+            suggestion: "",
+        })
+    }
+    if std.f64.is_nan(num) || std.f64.is_infinite(num) {
+        return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INVALID_OPTION",
+            rule_id: "",
+            field: flag.clone(),
+            message: "Numeric value for $flag must be finite.",
+            suggestion: "",
+        })
+    }
+    .Ok(num)
+}
+
 priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1236,7 +1415,16 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
     let out_png = ""
     let size_px: u32 = 96
     let liga_on = true
-    let dark_bg = false
+    let bg_rgb: u32 = 0xFFFFFF
+    let fg_rgb: u32 = 0x000000
+    let explicit_fg_opt: Option<u32> = .None
+    let explicit_run_mode: Option<str> = .None
+    let explicit_segments_opt: Option<Vec<str>> = .None
+    let zoom_rule_opt: Option<str> = .None
+    let zoom_center_opt: Option<(f64, f64)> = .None
+    let zoom_width_opt: Option<f64> = .None
+    let zoom_height_opt: Option<f64> = .None
+    let zoom_em_px_opt: Option<u32> = .None
 
     let i: u64 = 0
     while i < sub.len() {
@@ -1253,6 +1441,22 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         } else if sub[i] == "--text" || sub[i].starts_with("--text=") {
             match parse_flag_value(sub, mut i, "--text", lang) {
                 .Ok(v) => text_opt = .Some(v),
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--run-mode" || sub[i].starts_with("--run-mode=") {
+            match parse_flag_value(sub, mut i, "--run-mode", lang) {
+                .Ok(v) => match v {
+                    "natural" | "split" => explicit_run_mode = .Some(v),
+                    _ => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--run-mode", "Expected --run-mode natural or split (got '$v')")),
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--segments-json" || sub[i].starts_with("--segments-json=") {
+            match parse_flag_value(sub, mut i, "--segments-json", lang) {
+                .Ok(v) => match parse_segments_json_arg(v) {
+                    .Ok(segs) => explicit_segments_opt = .Some(move segs),
+                    .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+                },
                 .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
             }
         } else if sub[i] == "--out" || sub[i].starts_with("--out=") {
@@ -1284,10 +1488,85 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
             }
         } else if sub[i] == "--bg" || sub[i].starts_with("--bg=") {
             match parse_flag_value(sub, mut i, "--bg", lang) {
-                .Ok(v) => match v {
-                    "light" => dark_bg = false,
-                    "dark" => dark_bg = true,
-                    _ => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--bg", "Expected --bg light or dark")),
+                .Ok(v) => match parse_bg_color_option(v) {
+                    .Ok(pair) => {
+                        bg_rgb = pair.0
+                        fg_rgb = pair.1
+                    },
+                    .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--fg" || sub[i].starts_with("--fg=") {
+            match parse_flag_value(sub, mut i, "--fg", lang) {
+                .Ok(v) => if bglyph.model.parse_opaque_hex_rgb(v.trim()) is .Some(pair) {
+                    explicit_fg_opt = .Some(pair.1)
+                } else {
+                    return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--fg", "Expected --fg #RRGGBB (got '$v')"))
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--zoom-rule" || sub[i].starts_with("--zoom-rule=") {
+            match parse_flag_value(sub, mut i, "--zoom-rule", lang) {
+                .Ok(v) => zoom_rule_opt = .Some(v),
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--zoom-center-em" || sub[i].starts_with("--zoom-center-em=") {
+            match parse_flag_value(sub, mut i, "--zoom-center-em", lang) {
+                .Ok(v) => {
+                    let parts: Vec<str> = []
+                    for p in v.split(",") { parts.push(p.trim()) }
+                    if parts.len() != 2 {
+                        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--zoom-center-em", "Expected --zoom-center-em <x,y> (got '$v')"))
+                    }
+                    let cx = match parse_finite_f64_opt(parts[0].clone(), "--zoom-center-em") {
+                        .Ok(n) => n,
+                        .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+                    }
+                    let cy = match parse_finite_f64_opt(parts[1].clone(), "--zoom-center-em") {
+                        .Ok(n) => n,
+                        .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+                    }
+                    zoom_center_opt = .Some((cx, cy))
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--zoom-width-em" || sub[i].starts_with("--zoom-width-em=") {
+            match parse_flag_value(sub, mut i, "--zoom-width-em", lang) {
+                .Ok(v) => match parse_finite_f64_opt(v, "--zoom-width-em") {
+                    .Ok(n) => {
+                        if n < 0.005 || n > 12.0 {
+                            return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--zoom-width-em", "--zoom-width-em must be between 0.005 and 12.0"))
+                        }
+                        zoom_width_opt = .Some(n)
+                    },
+                    .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--zoom-height-em" || sub[i].starts_with("--zoom-height-em=") {
+            match parse_flag_value(sub, mut i, "--zoom-height-em", lang) {
+                .Ok(v) => match parse_finite_f64_opt(v, "--zoom-height-em") {
+                    .Ok(n) => {
+                        if n < 0.005 || n > 12.0 {
+                            return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_OPTION", "--zoom-height-em", "--zoom-height-em must be between 0.005 and 12.0"))
+                        }
+                        zoom_height_opt = .Some(n)
+                    },
+                    .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+                },
+                .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i] == "--zoom-em-px" || sub[i].starts_with("--zoom-em-px=") {
+            match parse_flag_value(sub, mut i, "--zoom-em-px", lang) {
+                .Ok(v) => {
+                    let .Some(parsed) = (try std.num.parse_u64(v)).ok() else {
+                        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_SIZE", "--zoom-em-px", "Invalid --zoom-em-px integer value '$v'"))
+                    }
+                    if parsed < 64 || parsed > 2560 {
+                        return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("INVALID_SIZE", "--zoom-em-px", "--zoom-em-px must be between 64 and 2560"))
+                    }
+                    zoom_em_px_opt = .Some(parsed.to_u32())
                 },
                 .Err(d) => return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", [d]),
             }
@@ -1299,9 +1578,39 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         i += 1
     }
 
+    if explicit_fg_opt is .Some(efg) {
+        fg_rgb = efg
+    }
     if proj_path.is_empty() { proj_path = "project.json" }
+
+    if explicit_run_mode == .Some("natural") && explicit_segments_opt.is_some() {
+        return fail_cli(
+            json_mode,
+            "preview",
+            EXIT_INPUT_ERROR,
+            "",
+            single_error("CONFLICTING_RUN_MODE_OPTIONS", "--run-mode", "Cannot combine --run-mode natural with --segments-json; omit --run-mode or pass --run-mode split."),
+        )
+    }
+
     let .Some(sample_text) = text_opt else {
         return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--text", bglyph.i18n.fmt(lang, "err.missing_arg", ["--text"])))
+    }
+    if explicit_segments_opt is .Some(segs) {
+        let concat = std.text.join(segs.clone(), "")
+        if concat != sample_text {
+            return fail_cli(
+                json_mode,
+                "preview",
+                EXIT_INPUT_ERROR,
+                "",
+                single_error(
+                    "SEGMENT_TEXT_MISMATCH",
+                    "--segments-json",
+                    "Concatenated --segments-json ('$concat') does not match --text ('$sample_text') verbatim.",
+                ),
+            )
+        }
     }
     if out_png.is_empty() {
         return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--out", bglyph.i18n.fmt(lang, "err.missing_arg", ["--out"])))
@@ -1341,27 +1650,167 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         proj
     }
 
+    let run_mode = if explicit_segments_opt.is_some() {
+        "split"
+    } else if explicit_run_mode is .Some(rm) {
+        rm
+    } else {
+        "natural"
+    }
+
+    let eff_segments: Vec<str> = if explicit_segments_opt is .Some(segs) {
+        segs
+    } else if run_mode == "split" {
+        let matched_rule_segs: Option<Vec<str>> = .None
+        for r in effective_proj.rules {
+            if r.enabled && r.input == sample_text {
+                if r.output is .Image { composition: .Some(comp), .. } {
+                    matched_rule_segs = .Some(match comp {
+                        .Slices { segments, .. } => segments.clone(),
+                        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+                        .Reveal { segments, .. } => segments.clone(),
+                    })
+                    break
+                }
+            }
+        }
+        if matched_rule_segs is .Some(ms) {
+            ms
+        } else {
+            let sug = bglyph.compiler.suggest_composition_segments(sample_text.clone(), "slices")
+            if sug.len() >= 2 {
+                sug
+            } else {
+                let cl = bglyph.compiler.split_atomic_clusters(sample_text.clone())
+                if cl.is_empty() { [sample_text.clone()] } else { cl }
+            }
+        }
+    } else {
+        [sample_text.clone()]
+    }
+
+    // Resolve optional bounded high-DPI zoom crop window
+    let any_zoom_flag = zoom_rule_opt.is_some()
+        || zoom_center_opt.is_some()
+        || zoom_width_opt.is_some()
+        || zoom_height_opt.is_some()
+        || zoom_em_px_opt.is_some()
+
+    let zoom_opt: Option<bglyph.platform.ZoomCropViewport> = if any_zoom_flag {
+        let def_cx: f64 = 0.5
+        let def_cy: f64 = 0.38
+        let def_zw: f64 = 0.25
+        if zoom_rule_opt is .Some(zrid) {
+            let found_rule = false
+            for r in effective_proj.rules {
+                if r.id == zrid {
+                    found_rule = true
+                    if r.output is .Image { composition: .Some(comp), .. } {
+                        match comp {
+                            .Reveal { center_em, width_em, .. } => {
+                                def_cx = center_em[0].val()
+                                def_cy = center_em[1].val()
+                                def_zw = std.f64.clamp(width_em.val() * 2.5, 0.06, 2.5)
+                            },
+                            .Overlay { width_em, .. } => {
+                                let wv = if width_em is .Some(we) { we.val() } else { 1.875 }
+                                def_cx = 1.0
+                                def_cy = 0.38
+                                def_zw = std.f64.clamp(wv * 1.15, 0.25, 4.0)
+                            },
+                            .Slices { .. } => {
+                                def_cx = 0.8
+                                def_cy = 0.38
+                                def_zw = 1.8
+                            },
+                        }
+                    }
+                    break
+                }
+            }
+            if !found_rule {
+                return fail_cli(
+                    json_mode,
+                    "preview",
+                    EXIT_INPUT_ERROR,
+                    rev,
+                    single_error("UNKNOWN_RULE_ID", "--zoom-rule", "Unknown rule ID '$zrid' in --zoom-rule"),
+                )
+            }
+        }
+        let (cx, cy) = zoom_center_opt ?? (def_cx, def_cy)
+        let zw = zoom_width_opt ?? def_zw
+        let zh = zoom_height_opt ?? zw
+        .Some(bglyph.platform.ZoomCropViewport.new(cx, cy, zw, zh))
+    } else {
+        .None
+    }
+
+    let eff_em_px: u32 = if zoom_opt.is_some() {
+        zoom_em_px_opt ?? 2048u32
+    } else {
+        size_px
+    }
+
     let compiled = match bglyph.compiler.compile_project_ttf(dir, effective_proj, lang) {
         .Ok(c) => c,
         .Err(diags) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, diags),
     }
 
-    let bg_rgb: u32 = if dark_bg { 0x181A1F } else { 0xFFFFFF }
-    let fg_rgb: u32 = if dark_bg { 0xF4F6FA } else { 0x000000 }
-
-    let bmp = match bglyph.verify_font.render_font_any_rgba(
-        compiled.ttf_bytes,
-        sample_text.clone(),
-        size_px,
-        liga_on,
-        bg_rgb,
-        fg_rgb,
-    ) {
-        .Ok(b) => b,
-        .Err(err) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("RENDER_FAILED", "--text", "Font rendering failed: $err")),
+    let bmp = if run_mode == "natural" && zoom_opt.is_none() {
+        match bglyph.verify_font.render_font_any_rgba(
+            compiled.ttf_bytes,
+            sample_text.clone(),
+            size_px,
+            liga_on,
+            bg_rgb,
+            fg_rgb,
+        ) {
+            .Ok(b) => b,
+            .Err(err) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("RENDER_FAILED", "--text", "Font rendering failed: $err")),
+        }
+    } else {
+        match bglyph.verify_font.render_segments_zoom_any_rgba(
+            compiled.ttf_bytes,
+            eff_segments,
+            eff_em_px,
+            liga_on,
+            bg_rgb,
+            fg_rgb,
+            zoom_opt,
+        ) {
+            .Ok(b) => b,
+            .Err(err) => return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("RENDER_FAILED", "--text", "Font rendering failed: $err")),
+        }
     }
 
-    let shaped_gids = bglyph.verify_font.shape_font_any_gids(compiled.ttf_bytes, sample_text, liga_on).ok() ?? []
+    let seg_shaped_list: Vec<Vec<bglyph.platform.ShapedGlyph>> = if run_mode == "natural" {
+        match bglyph.verify_font.shape_font_any(compiled.ttf_bytes, sample_text, liga_on) {
+            .Ok(sh) => [sh],
+            .Err(_) => [[]],
+        }
+    } else {
+        bglyph.verify_font.shape_segments_any(compiled.ttf_bytes, eff_segments, liga_on).ok() ?? []
+    }
+
+    let shaped_gids: Vec<u16> = if run_mode == "natural" && !json_mode {
+        bglyph.verify_font.shape_font_any_gids(compiled.ttf_bytes, sample_text, liga_on).ok() ?? []
+    } else {
+        let flat: Vec<u16> = []
+        for seg_sh in seg_shaped_list {
+            for sg in seg_sh {
+                flat.push(sg.gid)
+            }
+        }
+        flat
+    }
+    let total_adv_units: i64 = 0
+    for seg_sh in seg_shaped_list {
+        for sg in seg_sh {
+            total_adv_units += sg.advance.to_i64()
+        }
+    }
+
     let img_obj = image.Image { w: bmp.width, h: bmp.height, pixels: bmp.rgba }
     let .Some(png_bytes) = (try image.png_encode(img_obj)).ok() else {
         return fail_cli(json_mode, "preview", EXIT_BUILD_FAILED, rev, single_error("PNG_ENCODE_FAILED", "--out", "PNG encoding failed"))
@@ -1375,21 +1824,75 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         return fail_cli(json_mode, "preview", EXIT_INPUT_ERROR, rev, single_error("PREVIEW_WRITE_FAILED", "--out", bglyph.i18n.fmt(lang, "err.io_failed", [out_png, "write failed"])))
     }
 
+    let backend_name = bglyph.verify_font.active_shaper_backend()
+    let bg_hex = format_hex_rgb(bg_rgb)
+    let fg_hex = format_hex_rgb(fg_rgb)
+
     if json_mode {
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
             dw.field_u64("width", bmp.width.to_u64())
             dw.field_u64("height", bmp.height.to_u64())
             dw.field_u64("sizePx", size_px.to_u64())
+            dw.field_u64("emPx", eff_em_px.to_u64())
             dw.field_bool("liga", liga_on)
+            dw.field_str("runMode", run_mode)
+            dw.field_str("rendererBackend", backend_name)
+            dw.field_str("bgColor", bg_hex)
+            dw.field_str("fgColor", fg_hex)
+            dw.field_i64("totalAdvanceUnits", total_adv_units)
+            dw.key("segments")
+            dw.array { mut dw =>
+                for seg in eff_segments { dw.str(seg) }
+            }
             dw.key("shapedGids")
             dw.array { mut dw =>
                 for g in shaped_gids { dw.u64(g.to_u64()) }
             }
+            dw.key("segmentShaping")
+            dw.array { mut dw =>
+                for si in 0..eff_segments.len() {
+                    let sh_row = if si < seg_shaped_list.len() { seg_shaped_list[si].clone() } else { [] }
+                    let row_adv: i64 = 0
+                    for sg in sh_row { row_adv += sg.advance.to_i64() }
+                    dw.object { mut dw =>
+                        dw.field_str("segment", eff_segments[si])
+                        dw.key("gids")
+                        dw.array { mut dw =>
+                            for sg in sh_row { dw.u64(sg.gid.to_u64()) }
+                        }
+                        dw.key("advances")
+                        dw.array { mut dw =>
+                            for sg in sh_row { dw.i64(sg.advance.to_i64()) }
+                        }
+                        dw.field_i64("totalAdvanceUnits", row_adv)
+                    }
+                }
+            }
+            if zoom_opt is .Some(zvp) {
+                dw.key("zoom")
+                dw.object { mut dw =>
+                    dw.key("centerEm")
+                    dw.array { mut dw =>
+                        bglyph.model.write_clean_json_num(mut dw, zvp.center_x_em)
+                        bglyph.model.write_clean_json_num(mut dw, zvp.center_y_em)
+                    }
+                    dw.key("widthEm")
+                    bglyph.model.write_clean_json_num(mut dw, zvp.width_em)
+                    dw.key("heightEm")
+                    bglyph.model.write_clean_json_num(mut dw, zvp.height_em)
+                    dw.field_u64("emPx", eff_em_px.to_u64())
+                }
+            }
         }
         emit_json_envelope(true, "preview", EXIT_OK, rev, compiled.diagnostics, [out_png], .Some(dw.finish()))
     } else {
-        write_stdout("Wrote rendered font preview (${bmp.width}x${bmp.height} px, ${shaped_gids.len()} glyphs) to '$out_png'.\n")
+        let mode_note = if zoom_opt.is_some() {
+            "$run_mode, zoom=${eff_em_px}px/em"
+        } else {
+            "$run_mode, ${size_px}px"
+        }
+        write_stdout("Wrote rendered font preview (${bmp.width}x${bmp.height} px, $mode_note, ${shaped_gids.len()} glyphs, bg=$bg_hex) to '$out_png'.\n")
     }
     EXIT_OK
 }
@@ -1604,6 +2107,7 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
         let dw = std.json.Writer.new()
         dw.object { mut dw =>
             dw.field_str("family", proj.font.family)
+            dw.field_u64("schemaVersion", bglyph.model.effective_project_schema_version(proj))
             dw.field_u64("activeRules", exp.active_rule_count)
             dw.field_u64("appendedGlyphs", exp.appended_glyph_count)
             dw.field_u64("attachmentCount", exp.attachment_count)
@@ -1614,6 +2118,12 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
             dw.field_str("baseFontCopyright", exp.base_metadata.copyright)
             dw.field_str("baseFontLicense", base_lic_summary)
             dw.field_str("licenseNotice", lic_banner)
+            dw.key("rulePlans")
+            dw.array { mut dw =>
+                for rp in exp.rule_plans {
+                    bglyph.compiler.write_planned_rule_summary_json(mut dw, rp)
+                }
+            }
         }
         emit_json_envelope(true, "build", EXIT_OK, rev, exp.diagnostics, exp.artifacts, .Some(dw.finish()))
     } else {
@@ -1732,15 +2242,31 @@ priv fn cmd_verify(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 ne
                     }
                 }
             }
+            dw.key("compositionChecks")
+            dw.array { mut dw =>
+                for cc in rep.composition_checks {
+                    bglyph.verify_font.write_composition_check_json(mut dw, cc)
+                }
+            }
+            dw.key("rulePlans")
+            dw.array { mut dw =>
+                for rp in rep.rule_plans {
+                    bglyph.compiler.write_planned_rule_summary_json(mut dw, rp)
+                }
+            }
         }
         let arts = [rep.ttf_path, rep.woff2_path]
         emit_json_envelope(rep.ok, "verify", code, rev, rep.diagnostics, arts, .Some(dw.finish()))
     } else {
         write_stdout("Verify '${proj.font.family}' (TTF: ${rep.ttf_path}, WOFF2: ${rep.woff2_path}):\n")
+        write_stdout("  Renderer backend:           ${rep.renderer_backend}\n")
         write_stdout("  License metadata preserved: ${rep.license_preserved}\n")
         write_stdout("  TTF vs WOFF2 shaping equal: ${rep.ttf_woff2_shaping_equal}\n")
         write_stdout("  Attachments verified:       ${rep.attachments_verified} (${rep.attachments_count} item(s), ${rep.attachments_total_bytes} bytes)\n")
         write_stdout("  HarfBuzz hb-shape checked:  ${rep.harfbuzz_checked}\n")
+        for cc in rep.composition_checks {
+            write_stdout("  Composition [${cc.rule_id}] mode=${cc.mode} segments=${std.text.join(cc.segments.clone(), "|")} rendered=${cc.rendered_effect_verified} (metric=${cc.rendered_metric_px}px, ligaOffRestored=${cc.liga_off_restores_base})\n")
+        }
         for qc in rep.qr_checks {
             write_stdout("  QR [${qc.rule_id}] 64px=${qc.px_64} 128px=${qc.px_128} 256px=${qc.px_256} 512px=${qc.px_512} -> recommended >= ${qc.recommended_min_px}px\n")
         }

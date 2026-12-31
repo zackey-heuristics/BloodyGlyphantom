@@ -64,6 +64,22 @@ pub shareable extern service PlatformSys {
         mut out_w: i32,
         mut out_h: i32,
     ) -> i32 = "bglyph_render_prepare_rgba"
+    fn render_segments_zoom_prepare_rgba(
+        font: [u8],
+        joined_text: [u8],
+        seg_ends: [u32],
+        em_px: i32,
+        liga_enabled: i32,
+        bg_rgb: u32,
+        fg_rgb: u32,
+        zoom_active: i32,
+        zoom_cx_em: f64,
+        zoom_cy_em: f64,
+        zoom_w_em: f64,
+        zoom_h_em: f64,
+        mut out_w: i32,
+        mut out_h: i32,
+    ) -> i32 = "bglyph_render_segments_zoom_prepare_rgba"
     fn render_read_rgba(
         mut out_rgba: [u8],
     ) -> i32 = "bglyph_render_read_rgba"
@@ -190,6 +206,93 @@ pub fn render_coretext_rgba(
         if liga { 1 } else { 0 },
         bg_rgb,
         fg_rgb,
+        mut out_w,
+        mut out_h,
+    )
+    if byte_count < 0 {
+        match byte_count {
+            -1 => fail PlatformError.InvalidFont,
+            -2 => fail PlatformError.InvalidUtf8,
+            -3 => fail PlatformError.BufferTooSmall,
+            -5 => fail PlatformError.Unavailable,
+            _ => fail PlatformError.OutOfMemory,
+        }
+    }
+    let exact_len = byte_count.to_u64()
+    let buf: Vec<u8> = Vec.filled(exact_len, 0)
+    let bslice = buf.slice_mut(0, exact_len)
+    let copied = PlatformSys.render_read_rgba(mut bslice)
+    if copied < 0 {
+        fail PlatformError.OutOfMemory
+    }
+    RenderedBitmap {
+        width: out_w.to_u32(),
+        height: out_h.to_u32(),
+        rgba: move buf,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZoomCropViewport {
+    pub center_x_em: bglyph.model.FiniteF64
+    pub center_y_em: bglyph.model.FiniteF64
+    pub width_em: bglyph.model.FiniteF64
+    pub height_em: bglyph.model.FiniteF64
+}
+
+pub fn ZoomCropViewport.new(cx: f64, cy: f64, w_em: f64, h_em: f64) -> ZoomCropViewport {
+    ZoomCropViewport {
+        center_x_em: bglyph.model.FiniteF64.from_f64(cx),
+        center_y_em: bglyph.model.FiniteF64.from_f64(cy),
+        width_em: bglyph.model.FiniteF64.from_f64(w_em),
+        height_em: bglyph.model.FiniteF64.from_f64(h_em),
+    }
+}
+
+/// Shapes each string in `segments` independently and renders all segments onto one shared
+/// RGBA8 surface at cumulative advance positions (with optional bounded high-DPI `zoom_opt` crop window).
+pub fn render_coretext_segments_zoom_rgba(
+    font_bytes: [u8],
+    segments: [str],
+    em_px: u32,
+    liga: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    zoom_opt: Option<ZoomCropViewport>,
+) -> RenderedBitmap needs { PlatformSys } fails { PlatformError } {
+    let joined = std.bytes.Bytes.new()
+    let seg_ends: Vec<u32> = Vec.with_capacity(if segments.is_empty() { 1 } else { segments.len() })
+    if segments.is_empty() {
+        seg_ends.push(0u32)
+    } else {
+        for seg in segments {
+            joined.push_bytes(std.bytes.of_str(seg))
+            seg_ends.push(joined.len().to_u32())
+        }
+    }
+    let joined_vec = std.bytes.Bytes.into_vec(move joined)
+
+    let (za, zcx, zcy, zw, zh): (i32, f64, f64, f64, f64) = if zoom_opt is .Some(z) {
+        (1i32, z.center_x_em.val(), z.center_y_em.val(), z.width_em.val(), z.height_em.val())
+    } else {
+        (0i32, 0.0, 0.0, 1.0, 1.0)
+    }
+
+    let out_w: i32 = 0
+    let out_h: i32 = 0
+    let byte_count = PlatformSys.render_segments_zoom_prepare_rgba(
+        font_bytes,
+        joined_vec,
+        seg_ends,
+        em_px.to_i32(),
+        if liga { 1 } else { 0 },
+        bg_rgb,
+        fg_rgb,
+        za,
+        zcx,
+        zcy,
+        zw,
+        zh,
         mut out_w,
         mut out_h,
     )

@@ -203,6 +203,104 @@ cd archive
 
 ---
 
+## 複数区間による画像合成モード（① `slices` / ② `overlay` / ③ `reveal`・Schema v3）
+
+通常の OpenType 合字は「トリガー全文が 1 つのシェーピング区間（run）に入っているとき」に発火します。これに対し、ブラウザや OS エディタが漢字・かな境界（`最後の通報` → `最後 | の | 通報`）、日英境界（`旧市庁舎B2` → `旧市庁舎 | B2`）、記号・英字境界（`■REC` → `■ | REC`）で run を分割する環境でも、**JavaScript や専用ビューアを一切使わず静的 `.ttf` / `.woff2` フォント単体の描画だけで 1 枚の画像を成立させる 3 つの新方式**（標準合字と合わせて計 4 選択肢、`schemaVersion: 3`）を実装しています。制作者は **元画像 1 枚とトリガー全文** を登録し、区切り位置と方式を選ぶだけで制作できます。
+
+| GUI の表示名（日本語 / 英語） | `composition.mode` | 単独の区間を描いたとき | 全区間がそろったとき |
+|---|---|---|---|
+| **通常の合字 / Standard ligature** | *(省略・従来の既定)* | 原則として元の文字 | 同一シェーピング区間内で語句を画像に置換 |
+| **① 画像を分割して並べる / Image slices** | `"slices"` | その区間に割り当てた絵の断片が見える | 隣り合う断片が隙間なくつながり 1 枚の絵になる |
+| **② 模様を重ねる / Pattern overlay** | `"overlay"` | 被覆率 50% の点模様（シェア層）が見える | 2 層の重なりによる濃淡差（50% 対 100%）から絵や数字が浮かぶ |
+| **③ 文字の中に絵を浮かべる / In-glyph reveal** | `"reveal"` | 指定背景上で元の字形を保つ（送り幅のみ任意調整可） | 先行区間の文字の黒い画の上に、最終区間が描く背景色の `COLR` v0 ステンシルが重なり絵が浮かぶ |
+
+各方式のサンプルプロジェクトを [`examples/`](./examples/) に同梱しています。
+- [`examples/01-slices.json`](./examples/01-slices.json) — ① `最後の通報`（`["最後", "の", "通報"]`、`weights: [34, 32, 34]`、カセット画像 `assets/tape.png`）
+- [`examples/02-overlay.json`](./examples/02-overlay.json) — ② `旧市庁舎B2`（`["旧市庁舎", "B2"]`、`seed: 217015`、`polarity: "light-on-dark"`、`widthEm: 1.875`、数字画像 `assets/031.png`）
+- [`examples/03-reveal.json`](./examples/03-reveal.json) — ③ `最後の通報`（`["最後", "の", "通報"]`、`advanceAdjustEm: [-0.0625, -0.0625, 0]`、`centerEm: [0.9453125, 0.431640625]`、`widthEm: 0.046875`、`inkColor: "#FFFFFF"`）
+- [`examples/04-etch.json`](./examples/04-etch.json) — ③ `■REC`（`["■", "REC"]`、`advanceAdjustEm: [0, 0]`、送り幅調整ゼロで `■` の中に大きなカセットを浮かべる設定）
+- [`examples/05-custom-keyhole.json`](./examples/05-custom-keyhole.json) — 独自画像（`assets/keyhole.png`）を用い、1 つのフォント内に ① `slices`・② `overlay`・③ `reveal`・`qr` を同居させた汎用実演プロジェクト。
+
+### 1. Schema v3 の設定例
+
+新方式を使わないプロジェクトは従来の `schemaVersion: 1`（保護付き添付を使う場合は `2`）のまま維持されます。`output.composition` を使用する場合は `schemaVersion: 3` として保存され（v2 の添付保護仕様を継承しつつ、旧版ツールが `composition` を無視して通常合字として誤ビルドする事故を防止します）、`inspect → propose → diff → preview --proposal → apply` の AI 共同編集フローにも完全対応します。
+
+```json
+{
+  "schemaVersion": 3,
+  "font": { "family": "Composition Reveal", "base": "assets/BIZUDGothic-Regular.ttf" },
+  "rules": [
+    {
+      "id": "03-reveal",
+      "enabled": true,
+      "input": "最後の通報",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "reveal",
+          "segments": ["最後", "の", "通報"],
+          "advanceAdjustEm": [-0.0625, -0.0625, 0],
+          "centerEm": [0.9453125, 0.431640625],
+          "widthEm": 0.046875,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    }
+  ],
+  "attachments": []
+}
+```
+
+- **① `slices` の例：** `{"mode": "slices", "segments": ["最後", "の", "通報"], "weights": [34, 32, 34]}`（2 区間以上。均等分割時は `weights` 省略可）
+- **② `overlay` の例：** `{"mode": "overlay", "segments": ["旧市庁舎", "B2"], "seed": 217015, "polarity": "light-on-dark", "widthEm": 1.875}`（2 区間。`"light-on-dark"` または `"dark-on-light"`）
+
+### 2. デスクトップ GUI での制作・検証手順
+
+1. 中央ペインで画像（`Image`）ルールを選び、**「画像合成方式」** の 4 択（`通常の合字` / `① 画像を分割して並べる` / `② 模様を重ねる` / `③ 文字の中に絵を浮かべる`）から方式を選択します。
+2. **区切り位置の編集：** トリガー文字列の文字境界ボタンをクリックして分割線を追加・解除できます。**「区切り候補を提案」** を押すと用字系境界などからの分割案をプレビューでき、既存設定を勝手に上書きせず確認後に適用できます。
+3. **方式別の調整：**
+   - **① `slices`：** 均等比率または区間ごとの重みを調整し、「単独の『の』」「一般文『私の名前』」ボタンで日常文への副作用を即座に確認できます。
+   - **② `overlay`：** 再現用 `seed`（新シード生成ボタン付き）、明暗極性（`light-on-dark` / `dark-on-light`）、表示幅（`widthEm`）を調整し、片層単独・逆順・`旧市庁舎B3`・空白挿入の比較プリセットを試せます。
+   - **③ `reveal`：** **「太い黒画へ自動配置」** ボタン、または右ペインの **高解像度ベクター拡大窓（`2048`〜`2560 px/em`）上のクリック／ドラッグ** と数値欄で `centerEm`（`X`, `Y`）・`widthEm`・マスク色 `inkColor`（`#RRGGBB`）・各区間の詰め量 `advanceAdjustEm` を微調整できます。通常文の送り幅に一切影響させたくない場合は **「詰めをすべて 0 に戻す」** をワンクリックで適用できます（詰めを使う場合も元字形の `hmtx` は直接書き換えず `liga` 有効時のみ代替 GID を使うため、合字オフ時は元の字形・送り幅に 100% 戻ります）。
+4. **右ペインでの 4 モード比較と検証背景切替（TTF 再ビルド 0 回）：**
+   - **「自然な描画」「区間別描画（各区間を個別にシェープし累積送り幅で同一キャンバスに描画）」「単独区間」「近似語・副作用（`最後を通報`・`最初の通報`・`最後 の通報`・`私の名前`・任意の `｜` 区切り入力）」** を並べて比較できます。
+   - 検証背景（`UI既定` / `#FAF7F2` / `#FFFFFF` / `マスク色` / `#888888` / `#181A1F` / 任意 `#RRGGBB`）を切り替えても、**フォント内の固定 `inkColor` は勝手に書き換わりません**。
+
+### 3. CLI・AI 共同編集コマンド例
+
+```sh
+./build/bglyph validate examples/03-reveal.json --json
+./build/bglyph inspect examples/03-reveal.json --json
+./build/bglyph build examples/03-reveal.json --format ttf,woff2 --out dist/reveal --json
+
+# 自然な描画と、明示的な区間独立シェーピング描画の比較：
+./build/bglyph preview examples/03-reveal.json --text '最後の通報' --run-mode natural --size 128 --bg light --out natural.png --json
+./build/bglyph preview examples/03-reveal.json --text '最後の通報' --segments-json '["最後","の","通報"]' --size 128 --bg light --out split.png --json
+
+# 高解像度ベクター拡大窓（最大 2560 px/em）による極小カセットと近似語対照の切り抜き描画：
+./build/bglyph preview examples/03-reveal.json --text '最後の通報' --segments-json '["最後","の","通報"]' --zoom-rule 03-reveal --zoom-em-px 2560 --bg '#FFFFFF' --out reveal-zoom.png --json
+./build/bglyph preview examples/03-reveal.json --text '最後を通報' --segments-json '["最後","を","通報"]' --zoom-rule 03-reveal --zoom-em-px 2560 --bg '#FFFFFF' --out control-zoom.png --json
+
+# 生成済み TTF / WOFF2 の読み戻し検証（単独字形一致・送り幅差分・COLR v0 ステンシル描画差分）：
+./build/bglyph verify examples/03-reveal.json --out dist/reveal --json
+```
+
+また、JavaScript を 1 行も含まない **純 CSS ブラウザ比較ページ** [`examples/composition-browser/index.html`](./examples/composition-browser/index.html) では、自然な文字列・意図的に別 `<span>`（`display: inline-block`）へ分割した文字列・近似語・背景色切替・`liga` オフ・`1600px` ベクター拡大窓を実フォント（WOFF2）だけで比較できます。
+
+### 4. 複数区間合成モードの仕様上の限界と注意事項（重要）
+
+- **独立した run 間での全文一致判定は保証しません：** 各方式は区間ごとの局所的な `GSUB` 置換と送り幅・座標配置を組み合わせる仕組みであり、別々の run 同士が「前後に正解の区間があるか」を判定するものではありません。
+- **1 文字区間・頻出語の副作用：** ① `slices` や ② `overlay` で `"の"` のような 1 文字・頻出語を区間に含めると、一般文（例：`私の名前`）の `"の"` にも断片や点模様が出ます。③ `reveal` では先行区間の字形は元書体のまま保たれますが、`advanceAdjustEm` が `0` 以外の場合は `liga` 有効時に `"の"` 直後の文字間隔が変化します（間隔変化も避けたい場合は `examples/04-etch.json` のように `advanceAdjustEm` をすべて `0` にしてください）。
+- **部分一致と誤反応（False Positives）：** ③ `reveal` では最終区間（`通報` や `REC`）が常に固定オフセット位置へ背景色ステンシルを描きます。そのため、半角空白を挟んだ `最後 の通報`（空白の送り幅分ずれて `後` の画に重なる）や、`04-etch`（`■REC`）に対する `●REC`（白抜きの `□REC` では見えない一方、黒塗りの `●` には重なって見える）のように、指定座標に別の黒い画がある入力でも絵が現れます。
+- **背景色・字間・改行・フォールバック・描画順・クリッピング・色テーブル対応の差：**
+  - ③ `reveal` の `inkColor` は `COLR` v0 + `CPAL` v0 による**不透明な固定色**であり、透明抜きではありません。`#FFFFFF` 指定のフォントを `#FAF7F2`・`#888888`・`#181A1F` 等の非純白背景に置くと、単独の `通報` や近似語でも白い絵が露出して見えます（逆に暗背景で文字色自体を `#FFFFFF` にすると白文字上の白ステンシルとなり見えなくなります）。
+  - CSS の `letter-spacing`（字間変更）、区間途中での改行、一部区間だけのフォントフォールバック、`overflow: hidden` による負の左オーバーハングの切り落とし、逆順の描画、`COLR` v0 非対応ビューアでは位置ずれや非表示が生じます（`COLR` 非対応環境で黒い塊が出ないよう、ステンシル基底グリフの通常 `glyf` 輪郭は空にしています）。
+- **秘匿情報や解錠条件には使用不可：** 本機能は視覚演出専用です。非表示の秘密保持や添付ファイルの解錠条件には使用せず、秘匿が必要なデータには `BGAT` v2 のパスフレーズ保護を使用してください。
+
+---
+
 ## フォントへのファイル添付と添付ごとのパスフレーズ保護（`BGAT` v1 / v2）
 
 BloodyGlyphantom は、文字の見え方や合字ルールの組版結果を変えずに、任意形式の複数ファイル（`.wav`・`.pdf`・`.txt`・`.bin`・`.png`・拡張子なし・0 バイト・任意バイナリ等）を単一の `.ttf` または `.woff2` 本体（独自 OpenType テーブル `BGAT`）へ埋め込み、**添付ファイルごとに任意でパスフレーズ保護（`BGAT` v2）を設定**できます。
@@ -363,10 +461,17 @@ printf '%s' '{"item-01":{"current":"午前零時のカセット"}}' \
 
 ## 既知の制約
 
-1. **用字系による組版区間（run）の分割（日英混在および Chromium での漢字・かな混在）：**
-   - `管理番号A-031` のように日本語と ASCII 英数字や空白が混在するトリガーは、単一 run として組版された場合は反応しますが、ブラウザやエディタが用字系ごとに run を分割すると発火しません。`validate` は `MIXED_SCRIPT_RUN_WARNING` を出し、`管理番号Ａー０３１` のような単一用字系の代替案を提示します。
-   - `あなたは誰ですか` のような漢字＋かな混在トリガーは、macOS Core Text・Safari/WebKit・単一 run の HarfBuzz では1つの区間として反応しますが、Chromium 系ブラウザ（Blink）の `RunSegmenter` は漢字（`Hani`）とひらがな（`Hira`）／カタカナ（`Kana`）を別 run に分割するため反応しません。`validate` は `KANJI_KANA_BLINK_RUN_HINT` でこの差を案内します。CSS `@font-face` 単体で Chromium Web 表示を対象に含める場合は、漢字のみ（`旧市庁舎`、`第七倉庫`）またはかなのみ（`あなたはだれですか`）のトリガーを推奨します。
-   - **Web サイト・ブラウザアプリ上での統一回避策：** 同梱の外部依存ゼロ JS ライブラリ [`examples/browser-unlocker/bglyph-shaper.js`](./examples/browser-unlocker/bglyph-shaper.js)（使い方は [`docs/STORY_EMBEDDING_GUIDE.ja.md`](./docs/STORY_EMBEDDING_GUIDE.ja.md) レシピ E 参照）を Web ページ側で併用すると、フォント内の `cmap` / `GSUB` / `glyf` を直接 1 行＝単一 run として評価してインライン `<svg>` 描画するため、HTML / JS に正解トリガーを書かずに `管理番号A-031` や `あなたは誰ですか` も全ブラウザ・全 OS 共通で発火させられます。
+1. **用字系による組版区間（run）の分割（ブラウザおよび Windows / Linux テキストエディタでの挙動）：**
+
+   | トリガーの構成例 | macOS 単体（テキストエディット / Pages / Safari） | Chrome / Edge 単体（CSS `@font-face` のみ） | Windows / Linux エディタ単体（メモ帳 / Word / GNOME / Kate / VS Code） | Web + `bglyph-shaper.js` |
+   |---|---|---|---|---|
+   | **単一用字系**（`旧市庁舎` / `あなたはだれですか` / `アーカイブ` / `warehouse` / `room-404`） | **○ 発火** | **○ 発火** | **○ 発火** | **○ 発火** |
+   | **漢字＋かな混在**（`あなたは誰ですか`） | **○ 発火** | **✕ 不発**（Blink で分割） | **✕ 不発**（DirectWrite / Pango / Qt で分割） | **○ 発火** |
+   | **日英・空白混在**（`管理番号A-031` / `管理番号Ａー０３１`） | **✕ 不発**（日英・空白境界で分割） | **✕ 不発**（日英・空白境界で分割） | **✕ 不発**（日英・空白境界で分割） | **○ 発火** |
+
+   - **Windows / Linux のテキストエディタでの注意点：** Windows の DirectWrite / Uniscribe（メモ帳・WordPad・Word 等）や Linux の GTK/Pango・Qt（GNOME Text Editor・gedit・LibreOffice・Kate 等、内部で HarfBuzz を使うものを含む）、および Electron 系エディタ（VS Code・Obsidian 等）は、GSUB シェーピングを実行する手前で Unicode Script プロパティ（`Han`・`Hiragana`・`Katakana`・`Latin`）ごとに文字列を別 run に分割します。また全角英字（`Ａ-Ｚ`）も Unicode 上は `Latin` 属性のため漢字・かなとの境界で分割されます（一方、長音符 `ー` や全角数字 `０-９`、ASCII 側の `-` は `Common` 属性のため前後の同一用字系に吸収されます）。プレイヤーに `.ttf` をインストールして OS 標準エディタでタイプさせる場合は、**漢字のみ（`旧市庁舎`、`管理番号零三一`）・ひらがなのみ（`あなたはだれですか`）・カタカナのみ（`アーカイブ`）・英数のみ（`warehouse`、`room-404`）** の単一用字系トリガーを使用してください。GUI および `bglyph validate`（`KANJI_KANA_BLINK_RUN_HINT` / `MIXED_SCRIPT_RUN_WARNING`）はルールごとにこの環境別可否を自動判定・通知します。
+   - **Web サイト・ブラウザアプリ上での統一回避策：** 同梱の外部依存ゼロ JS ライブラリ [`examples/browser-unlocker/bglyph-shaper.js`](./examples/browser-unlocker/bglyph-shaper.js)（使い方は [`docs/STORY_EMBEDDING_GUIDE.ja.md`](./docs/STORY_EMBEDDING_GUIDE.ja.md) レシピ E 参照）を Web ページ側で併用すると、フォント内の `cmap` / `GSUB` / `glyf` / `COLR` v0 / `CPAL` v0 を直接 1 行＝単一 run として評価してインライン `<svg>` 描画するため、HTML / JS に正解トリガーを書かずに `管理番号A-031` や `あなたは誰ですか` も全ブラウザ・全 OS 共通で発火させられます。
+   - **JavaScript を使わずフォント単体で複数 run をまたいで絵を成立させる選択肢：** JS 補助なしの純 CSS や OS エディタ上で分割区間（`最後 | の | 通報`、`旧市庁舎 | B2`、`■ | REC` 等）から 1 枚の画像を構成したい場合は、前節の **複数区間による画像合成モード（① `slices` / ② `overlay` / ③ `reveal`・Schema v3、ブラウザ比較ページ [`examples/composition-browser/index.html`](./examples/composition-browser/index.html)）** を利用できます（区間ごとの局所置換に伴う単独表示・誤反応・背景色条件を踏まえて使い分けてください）。
 2. **大サイズ表示時の CSS 折り返し防止：** Web ページ上で複数文字の日本語 QR／画像トリガーを大きな文字サイズ（`140px`〜`256px` 等）で狭い枠内に配置する場合は、合字置換前の自動改行で語句が分割されないよう `white-space: nowrap` を指定してください（`examples/browser-test/index.html` 参照）。
 3. **QR コードの推奨表示サイズ：** QR コードは白背景・黒字を推奨します。`verify` は生成フォントから実際に描画した 64 / 128 / 256 / 512 px の画像を独立デコーダ `quirc` で読み取って実測推奨サイズを表示します（URL 等の Version 3・誤り訂正 M では通常 `128 px` 以上を推奨、64 px ではモジュール解像度不足により復号不可となる場合があります）。
 4. **表記ゆれの扱い：** ひらがな／カタカナ、大文字／小文字（`warehouse` と `Warehouse`）、全角／半角、NFC/NFD 合成文字は暗黙に同一視しません。複数の表記に反応させたい場合は、明示的に別ルールとして登録してください。

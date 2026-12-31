@@ -246,12 +246,16 @@ See [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.
 
 ### Recipe E: Eliminating OS & Browser Run-Splitting Differences (`bglyph-shaper.js`)
 
-When relying purely on browser-native CSS `@font-face` text layout, browser C++ run segmenters split text into script runs *before* invoking OpenType `GSUB`:
+When relying purely on CSS `@font-face` or having players install a `.ttf` into local desktop text editors, OS and browser script itemizers split text into Unicode script runs *before* invoking OpenType `GSUB`:
 
-- **Mixed CJK + ASCII/Latin/digits/spaces** (e.g. `管理番号A-031`) are split at script boundaries across browsers and fail to fire.
-- **Kanji + Hiragana/Katakana triggers** (e.g. `あなたは誰ですか`) fire as one run in Safari / macOS Core Text, but fail in Chromium browsers (Chrome / Edge) because Blink's `RunSegmenter` splits `Hani` and `Hira`/`Kana` into separate runs.
+| Trigger Pattern | macOS Standalone (TextEdit / Pages / Safari) | Chrome / Edge Standalone (Pure CSS `@font-face`) | Windows / Linux Editors Standalone (Notepad / Word / GNOME / Kate / VS Code) | Web + `bglyph-shaper.js` |
+|---|---|---|---|---|
+| **Single-script** (`旧市庁舎` / `あなたはだれですか` / `アーカイブ` / `warehouse`) | **OK (Fires)** | **OK (Fires)** | **OK (Fires)** | **OK (Fires)** |
+| **Kanji + Kana mix** (`あなたは誰ですか`) | **OK (Fires)** | **Fails** (split by Blink) | **Fails** (split by DirectWrite / Pango / Qt) | **OK (Fires)** |
+| **CJK + Latin / space mix** (`管理番号A-031` / `管理番号Ａー０３１`) | **Fails** | **Fails** | **Fails** | **OK (Fires)** |
 
-Adding **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** solves both discrepancies across 100% of browsers and OSes:
+- **Guidance for local desktop text editors:** Windows DirectWrite / Uniscribe (Notepad, Word) and Linux Pango / Qt editors (GNOME Text Editor, LibreOffice, Kate—even though they use HarfBuzz internally), as well as Electron editors (VS Code, Obsidian), split `Han` vs `Hiragana`/`Katakana` vs `Latin`. If players will type inside OS desktop text editors, design triggers using a single script (all-Kanji, all-Kana, or all-Latin).
+- **Unified solution on Web story pages:** Adding **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** solves both discrepancies across 100% of browsers and OSes:
 
 - **Zero spoilers in HTML or JS:** Reads `cmap`, `GSUB`, `hmtx`, `loca`, and `glyf` directly from your existing `.woff2` or `.ttf` binary—no trigger strings are written in JavaScript.
 - **No font rebuild required:** Works out-of-the-box with existing `bglyph`-exported `.woff2` and `.ttf` files.
@@ -288,6 +292,18 @@ Adding **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** s
 
 > [!NOTE]
 > HTML `<input>` and `<textarea>` elements cannot host child `<svg>` nodes, and mutating `.value` during CJK IME composition (`compositionstart`–`compositionend`) breaks candidate selection. For interactive player input, always pair the input control with an adjacent preview container via `shaper.bindInputPreview(inputEl, previewEl)`.
+
+### Recipe F: Pure-CSS Multi-Segment Image Composition (`slices` / `overlay` / `reveal`) vs `bglyph-shaper.js`
+
+When a trigger splits across runs (`最後の通報` → `最後 | の | 通報` in Chromium/DirectWrite/Pango, or `旧市庁舎B2` → `旧市庁舎 | B2` across CJK/Latin), you have two distinct architectural options:
+
+| Approach | Requires JS? | Full-String Match Only? | Works Directly Inside `<textarea>` / Native Editors? | Best For |
+|---|---|---|---|---|
+| **`bglyph-shaper.js` (Recipe E)** | Yes (local zero-dep JS) | **Yes** (standard single-run `GSUB` across the whole line; also renders `COLR` v0 / `CPAL` v0 layers) | Adjacent preview element (`bindInputPreview`) | Exact multi-script triggers (`管理番号A-031`, `あなたは誰ですか`) on web pages with zero prose side effects |
+| **Schema v3 Multi-Segment Composition (`slices` / `overlay` / `reveal`)** | **No** (100% pure CSS `@font-face` / font-only) | **No** (per-segment local substitution & positioning) | **Yes** (directly inside `@font-face` text & native editors supporting `liga` + `COLR` v0) | Font-only artifacts, JS-disabled pages, split-box typographic puzzles, and subtle `COLR` v0 stroke-etch clues (`③ reveal`) |
+
+- See [`examples/composition-browser/index.html`](../examples/composition-browser/index.html) for a **100% JavaScript-free pure-CSS comparison page** demonstrating `① slices`, `② overlay`, `③ reveal` (`最後の通報`, `■REC`, and custom `keyhole.png`), near-misses, CSS background toggles, and high-DPI vector zoom windows—kept strictly separate from `bglyph-shaper.js` so pure OpenType browser behavior can be inspected without script assistance.
+- When embedding a `③ reveal` font on a webpage with pure CSS, ensure the container's `background-color` exactly matches the rule's `inkColor` (e.g. `background: #ffffff; color: #111111;` for `inkColor: "#FFFFFF"`), keep `letter-spacing: 0`, and set `white-space: nowrap` so line breaks or tracking do not shift the stencil away from the target stroke.
 
 ---
 

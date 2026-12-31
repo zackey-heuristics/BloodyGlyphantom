@@ -206,6 +206,104 @@ Copy `dist/ArchiveSeven.woff2` into `examples/browser-test/ArchiveSeven.woff2` a
 
 ---
 
+## Multi-Segment Image Composition (`slices` / `overlay` / `reveal`, Schema v3)
+
+Standard OpenType ligatures only fire when the entire trigger stays inside a single text-shaping run. When a browser or OS text editor splits runs at Kanji/Kana boundaries (`最後の通報` → `最後 | の | 通報`), CJK/Latin boundaries (`旧市庁舎B2` → `旧市庁舎 | B2`), or symbol/Latin boundaries (`■REC` → `■ | REC`), BloodyGlyphantom (`schemaVersion: 3`) offers **four image rule modes** under `output.type: "image"`—all compiled from a **single source PNG/JPEG** into standard static `.ttf` and `.woff2` fonts with **zero JavaScript or custom runtime**:
+
+| GUI Label (Japanese / English) | `composition.mode` | Single Segment Alone | All Segments Together |
+|---|---|---|---|
+| **通常の合字 / Standard ligature** | *(omitted — default)* | Original base-font characters | Replaces the full trigger within one shaping run |
+| **① 画像を分割して並べる / Image slices** | `"slices"` | Displays that segment's image slice | Adjacent slices join seamlessly into one image |
+| **② 模様を重ねる / Pattern overlay** | `"overlay"` | Displays a 50%-coverage dot share plane | Two superimposed planes reveal the image via contrast |
+| **③ 文字の中に絵を浮かべる / In-glyph reveal** | `"reveal"` | Preserves original glyph shape on target background (optional advance tweak) | Final segment projects a background-colored `COLR` v0 stencil onto an earlier glyph's dark stroke |
+
+Sample projects for every mode are included in [`examples/`](./examples/):
+- [`examples/01-slices.json`](./examples/01-slices.json) — `最後の通報` (`["最後", "の", "通報"]`, `weights: [34, 32, 34]`, cassette `assets/tape.png`)
+- [`examples/02-overlay.json`](./examples/02-overlay.json) — `旧市庁舎B2` (`["旧市庁舎", "B2"]`, `seed: 217015`, `polarity: "light-on-dark"`, `widthEm: 1.875`, digits `assets/031.png`)
+- [`examples/03-reveal.json`](./examples/03-reveal.json) — `最後の通報` (`["最後", "の", "通報"]`, `advanceAdjustEm: [-0.0625, -0.0625, 0]`, `centerEm: [0.9453125, 0.431640625]`, `widthEm: 0.046875`, `inkColor: "#FFFFFF"`)
+- [`examples/04-etch.json`](./examples/04-etch.json) — `■REC` (`["■", "REC"]`, `advanceAdjustEm: [0, 0]`, zero-kerning large cassette etched inside `■`)
+- [`examples/05-custom-keyhole.json`](./examples/05-custom-keyhole.json) — Custom user-asset project (`assets/keyhole.png`) combining `slices`, `overlay`, `reveal`, and a scannable `qr` rule in a single font.
+
+### 1. Schema v3 Configuration Examples
+
+Projects without `output.composition` remain `schemaVersion: 1` (or `2` when using attachment passphrase protection). Adding `output.composition` upgrades `project.json` to `schemaVersion: 3` (retaining all v2 attachment protection rules while preventing older v1/v2 tools from silently ignoring composition fields):
+
+```json
+{
+  "schemaVersion": 3,
+  "font": { "family": "Composition Reveal", "base": "assets/BIZUDGothic-Regular.ttf" },
+  "rules": [
+    {
+      "id": "03-reveal",
+      "enabled": true,
+      "input": "最後の通報",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "reveal",
+          "segments": ["最後", "の", "通報"],
+          "advanceAdjustEm": [-0.0625, -0.0625, 0],
+          "centerEm": [0.9453125, 0.431640625],
+          "widthEm": 0.046875,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    }
+  ],
+  "attachments": []
+}
+```
+
+- **① `slices`:** `{"mode": "slices", "segments": ["最後", "の", "通報"], "weights": [34, 32, 34]}` (`2+` segments; omit `weights` for equal weights).
+- **② `overlay`:** `{"mode": "overlay", "segments": ["旧市庁舎", "B2"], "seed": 217015, "polarity": "light-on-dark", "widthEm": 1.875}` (`2` segments; `"light-on-dark"` or `"dark-on-light"`).
+
+### 2. Authoring in the Desktop GUI (`bglyph gui`)
+
+1. Select or add an **Image** rule in the center editor and choose one of the **4 composition modes** (`Standard ligature`, `① Image slices`, `② Pattern overlay`, `③ In-glyph reveal`).
+2. **Split segments interactively:** Click boundaries between character clusters directly on the trigger bar (or click **Suggest Run Splits** to preview script-boundary candidates non-destructively before applying).
+3. **Tune mode controls:**
+   - **① `slices`:** Set equal or custom per-segment weights and click quick prose-impact buttons (isolated `"の"` vs `"私の名前"`).
+   - **② `overlay`:** Edit deterministic `seed` (or roll a new seed), toggle `light-on-dark` / `dark-on-light`, adjust `widthEm`, and test single-plane / reversed / wrong-suffix (`旧市庁舎B3`) presets.
+   - **③ `reveal`:** Click **Auto-Place on Thick Stroke** (or click/drag directly inside the **High-DPI Vector Zoom Loupe** at `2048`–`2560 px/em`), fine-tune `centerEm` (`X`, `Y`), `widthEm`, `inkColor` (`#RRGGBB`), and per-segment `advanceAdjustEm` (or click **Reset All Adjustments to 0** when zero prose spacing change is desired). Every `advanceAdjustEm` uses a `liga`-only alternate glyph ID so turning `liga` off restores 100% original glyph shapes and widths.
+4. **Compare runs & backgrounds in the right pane (zero TTF rebuilds):**
+   - Switch between **Natural**, **Split Runs** (shapes each segment in a separate shaper call and advances the pen cumulatively without opaque clearing or overhang clipping), **Isolated**, and **Near-Miss & Collateral** (`最後を通報`, `最初の通報`, `最後 の通報`, `私の名前`, custom `｜`-delimited segments).
+   - Test verification backgrounds (`UI Default`, `#FAF7F2`, `#FFFFFF`, `Mask Color`, `#888888`, `#181A1F`, or custom `#RRGGBB`) **without mutating the font's embedded `inkColor`**.
+
+### 3. CLI & AI Agent Commands
+
+```sh
+./build/bglyph validate examples/03-reveal.json --json
+./build/bglyph inspect examples/03-reveal.json --json
+./build/bglyph build examples/03-reveal.json --format ttf,woff2 --out dist/reveal --json
+
+# Natural shaping vs explicit independent segment shaping:
+./build/bglyph preview examples/03-reveal.json --text '最後の通報' --run-mode natural --size 128 --bg light --out natural.png --json
+./build/bglyph preview examples/03-reveal.json --text '最後の通報' --segments-json '["最後","の","通報"]' --size 128 --bg light --out split.png --json
+
+# High-DPI bounded vector zoom crop (up to 2560 px/em) on target vs near-miss control:
+./build/bglyph preview examples/03-reveal.json --text '最後の通報' --segments-json '["最後","の","通報"]' --zoom-rule 03-reveal --zoom-em-px 2560 --bg '#FFFFFF' --out reveal-zoom.png --json
+./build/bglyph preview examples/03-reveal.json --text '最後を通報' --segments-json '["最後","を","通報"]' --zoom-rule 03-reveal --zoom-em-px 2560 --bg '#FFFFFF' --out control-zoom.png --json
+
+# Post-build verification across TTF & WOFF2 (isolated ink preservation, advance deltas, COLR v0 stencil diff):
+./build/bglyph verify examples/03-reveal.json --out dist/reveal --json
+```
+
+For pure-CSS browser comparison (zero `<script>` tags—natural text, explicit `display: inline-block` split `<span>` boxes, near-misses, CSS background switches, `liga` off toggle, and `1600px` vector zoom viewports), build the example WOFF2 files and open [`examples/composition-browser/index.html`](./examples/composition-browser/index.html).
+
+### 4. Operational Boundaries & Caveats of Multi-Segment Composition
+
+- **No cross-run full-phrase match guarantee:** Each segment substitutes locally inside its own shaping run. Independent runs cannot verify whether neighboring runs match the rest of the trigger.
+- **Single-character & common-word side effects:** Assigning a slice (`①`) or dot plane (`②`) to a high-frequency character like `"の"` replaces `"の"` everywhere in prose (e.g. `"私の名前"`). Mode `③ reveal` preserves the base glyph outline on preceding segments, though non-zero `advanceAdjustEm` alters spacing immediately after `"の"` when `liga` is enabled (use `advanceAdjustEm: [0, ...]` as in `examples/04-etch.json` for zero spacing impact).
+- **Partial matches & false positives:** In `③ reveal`, the final segment (`"通報"` or `"REC"`) always emits its zero-advance background-colored stencil at a fixed negative offset. If another dark stroke happens to occupy that offset—for example, inserting a halfwidth space (`"最後 の通報"`, shifting the stencil onto `"後"`) or placing `"●"` before `"REC"` (`"●REC"`, unlike hollow `"□REC"`)—the stencil becomes partially or fully visible.
+- **Background color, `letter-spacing`, line breaks, font fallback, paint order, clipping, and `COLR` v0 support:**
+  - `③ reveal` uses an opaque `COLR` v0 + `CPAL` v0 color (`inkColor`, e.g. `#FFFFFF`), **not** alpha erasure. On non-matching backgrounds (`#FAF7F2`, `#888888`, `#181A1F`), the stencil is visible even on standalone `"通報"` or near-misses; conversely, if foreground text is also `#FFFFFF` on dark mode, white-on-white hides the stencil.
+  - Non-zero CSS `letter-spacing` / tracking, line wraps between segments, font fallback across segments, `overflow: hidden` containers clipping negative left overhangs, non-standard paint order, or renderers without `COLR` v0 support will offset or hide the effect. (On non-`COLR` viewers, `bglyph` emits an empty base `glyf` contour for the stencil glyph so base characters remain clean rather than drawing a black rectangle.)
+- **Visual typography only:** Never rely on multi-segment glyph composition to hide confidential data or gate attachment unlocking (use `BGAT` v2 passphrase protection for cryptographic confidentiality).
+
+---
+
 ## Embedded Font File Attachments & Per-Attachment Passphrase Protection (`BGAT` v1 / v2)
 
 BloodyGlyphantom can embed multiple arbitrary files (`.wav`, `.pdf`, `.txt`, `.bin`, `.png`, extensionless files, 0-byte files, arbitrary binary bytes) directly inside a single `.ttf` or `.woff2` font file (`BGAT` custom OpenType table) without altering text shaping or glyph rendering, with **optional per-attachment passphrase protection (`BGAT` v2)**.
@@ -366,10 +464,17 @@ When `--json` is passed, `stdout` contains **only** valid JSON (`ok`, `command`,
 
 ## Known Limitations
 
-1. **Script run boundaries (CJK + Latin, and Kanji + Kana in Chromium/Blink):**
-   - Triggers mixing CJK and ASCII/spaces (e.g. `管理番号A-031`) fire when shaped as a single run, but browsers and rich-text editors split CJK and Latin scripts into separate runs. `bglyph validate` warns (`MIXED_SCRIPT_RUN_WARNING`) and suggests single-script alternatives (e.g. `管理番号Ａー０３１`).
-   - Triggers mixing Kanji and Kana (e.g. `あなたは誰ですか`) shape as a single Japanese run in macOS Core Text, Safari/WebKit, and single-run HarfBuzz, whereas Chromium/Blink's `RunSegmenter` (`UScriptCode`) splits Han (`誰`) and Hiragana (`あなたは`, `ですか`) into separate runs. `bglyph validate` emits `KANJI_KANA_BLINK_RUN_HINT` so authors using pure CSS `@font-face` in Chromium web browsers can prefer all-Kanji (`旧市庁舎`, `第七倉庫`) or all-Kana (`あなたはだれですか`) triggers.
-   - **Web / ARG unified single-run solution:** On web pages, including the zero-dependency [`examples/browser-unlocker/bglyph-shaper.js`](./examples/browser-unlocker/bglyph-shaper.js) helper (documented in [`docs/STORY_EMBEDDING_GUIDE.md`](./docs/STORY_EMBEDDING_GUIDE.md) Recipe E) evaluates `cmap`, `GSUB`, and `glyf` directly from the `.woff2` / `.ttf` binary as a single unified run per line and renders matched spans as baseline-aligned inline `<svg>`, firing both mixed CJK + ASCII (`管理番号A-031`) and Kanji + Kana (`あなたは誰ですか`) triggers identically across Chrome, Edge, Safari, and Firefox without hardcoding triggers in HTML or JavaScript.
+1. **Script run boundaries across browsers and Windows / Linux desktop text editors:**
+
+   | Trigger Pattern | macOS Standalone (TextEdit / Pages / Safari) | Chrome / Edge Standalone (Pure CSS `@font-face`) | Windows / Linux Editors Standalone (Notepad / Word / GNOME / Kate / VS Code) | Web + `bglyph-shaper.js` |
+   |---|---|---|---|---|
+   | **Single-script** (`旧市庁舎` / `あなたはだれですか` / `アーカイブ` / `warehouse` / `room-404`) | **OK (Fires)** | **OK (Fires)** | **OK (Fires)** | **OK (Fires)** |
+   | **Kanji + Kana mix** (`あなたは誰ですか`) | **OK (Fires)** | **Fails** (split by Blink) | **Fails** (split by DirectWrite / Pango / Qt) | **OK (Fires)** |
+   | **CJK + Latin / space mix** (`管理番号A-031` / `管理番号Ａー０３１`) | **Fails** (split at script/space boundary) | **Fails** (split at script/space boundary) | **Fails** (split at script/space boundary) | **OK (Fires)** |
+
+   - **Why Windows and Linux desktop text editors also split mixed triggers:** Windows DirectWrite / Uniscribe (Notepad, WordPad, Word), Linux GTK/Pango and Qt layout engines (GNOME Text Editor, gedit, LibreOffice, Kate—even though they invoke HarfBuzz underneath), and Electron editors (VS Code, Obsidian) segment text by Unicode Script property (`Han`, `Hiragana`, `Katakana`, `Latin`) *before* `GSUB` shaping. Note that fullwidth Latin letters (`Ａ–Ｚ`) also carry the Unicode `Latin` script tag and therefore split against CJK, whereas `Common` characters like `ー` (`U+30FC`), fullwidth digits `０–９`, or `-` inherit the surrounding run. When distributing a `.ttf` for players to type directly inside desktop text editors across Windows, Linux, and macOS, choose single-script triggers: all-Kanji (`旧市庁舎`, `管理番号零三一`), all-Hiragana (`あなたはだれですか`), all-Katakana (`アーカイブ`), or all-Latin (`warehouse`, `room-404`). Both the desktop GUI and `bglyph validate` (`KANJI_KANA_BLINK_RUN_HINT` / `MIXED_SCRIPT_RUN_WARNING`) display per-rule environment badges automatically.
+   - **Web / ARG unified single-run solution:** On web pages, including the zero-dependency [`examples/browser-unlocker/bglyph-shaper.js`](./examples/browser-unlocker/bglyph-shaper.js) helper (documented in [`docs/STORY_EMBEDDING_GUIDE.md`](./docs/STORY_EMBEDDING_GUIDE.md) Recipe E) evaluates `cmap`, `GSUB`, `glyf`, and `COLR` v0 / `CPAL` v0 directly from the `.woff2` / `.ttf` binary as a single unified run per line and renders matched spans as baseline-aligned inline `<svg>`, firing both mixed CJK + ASCII (`管理番号A-031`) and Kanji + Kana (`あなたは誰ですか`) triggers identically across Chrome, Edge, Safari, and Firefox on every OS without hardcoding triggers in HTML or JavaScript.
+   - **Font-only multi-run composition alternative (zero JS):** When you need pure font-only rendering across split runs (`最後 | の | 通報`, `旧市庁舎 | B2`, `■ | REC`) without any JavaScript helper, use Schema v3 **Multi-Segment Image Composition** (`slices`, `overlay`, or `reveal`; see section above and [`examples/composition-browser/index.html`](./examples/composition-browser/index.html)), keeping in mind its per-segment local substitution trade-offs.
 2. **Large-size CJK CSS wrapping:** When displaying multi-character CJK QR or image triggers at very large CSS sizes (e.g. `140px`–`256px`) inside narrow containers, apply `white-space: nowrap` (as shown in `examples/browser-test/index.html`) so CJK line-breaking does not split the trigger across two lines prior to `GSUB` shaping.
 3. **QR minimum display size:** High-density QR payloads require enough rendered pixels per module. `bglyph verify` tests every QR rule from the actual generated font at `64`, `128`, `256`, and `512 px` with `quirc` on black-on-white rendering and reports the measured minimum recommended pixel size (typically `>= 128 px` for URL payloads at ECC `M`).
 4. **Normalization & case:** Triggers match literal codepoint/glyph sequences; case (`warehouse` vs `Warehouse`), width, kana script, and NFC/NFD forms are never conflated implicitly. Add explicit separate rules when multiple spellings should react.

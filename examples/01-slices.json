@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 3,
+  "font": {
+    "family": "Composition Slices",
+    "base": "assets/BIZUDGothic-Regular.ttf"
+  },
+  "rules": [
+    {
+      "id": "01-slices",
+      "enabled": true,
+      "input": "最後の通報",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "slices",
+          "segments": [
+            "最後",
+            "の",
+            "通報"
+          ],
+          "weights": [
+            34,
+            32,
+            34
+          ]
+        }
+      }
+    }
+  ],
+  "attachments": []
+}

@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2]
+      "enum": [1, 2, 3]
     },
     "font": {
       "type": "object",
@@ -41,7 +41,7 @@
     {
       "if": {
         "properties": {
-          "schemaVersion": { "const": 2 }
+          "schemaVersion": { "enum": [2, 3] }
         },
         "required": ["schemaVersion"]
       },
@@ -51,6 +51,30 @@
             "type": "array",
             "items": {
               "required": ["id", "path", "protection"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "enum": [1, 2] }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "output": {
+                  "not": {
+                    "required": ["composition"]
+                  }
+                }
+              }
             }
           }
         }
@@ -116,7 +140,8 @@
           "properties": {
             "type": { "const": "image" },
             "path": { "type": "string", "minLength": 1 },
-            "threshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 144 }
+            "threshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 144 },
+            "composition": { "$ref": "#/$defs/composition" }
           },
           "additionalProperties": true
         },
@@ -127,6 +152,132 @@
             "type": { "const": "qr" },
             "value": { "type": "string", "minLength": 1 },
             "ecc": { "type": "string", "enum": ["L", "M", "Q", "H"], "default": "M" }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "composition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["mode", "segments"],
+          "properties": {
+            "mode": { "const": "slices" },
+            "segments": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "weights": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          },
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "seed",
+                "polarity",
+                "widthEm",
+                "advanceAdjustEm",
+                "centerEm",
+                "inkColor",
+                "passphrase",
+                "passphrases",
+                "password",
+                "passwords",
+                "secret",
+                "secrets",
+                "key",
+                "keys",
+                "decryptionKey",
+                "encryptionKey"
+              ]
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["mode", "segments", "seed", "polarity"],
+          "properties": {
+            "mode": { "const": "overlay" },
+            "segments": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "polarity": { "type": "string", "enum": ["light-on-dark", "dark-on-light"] },
+            "widthEm": { "type": "number", "exclusiveMinimum": 0, "maximum": 16 }
+          },
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "weights",
+                "advanceAdjustEm",
+                "centerEm",
+                "inkColor",
+                "passphrase",
+                "passphrases",
+                "password",
+                "passwords",
+                "secret",
+                "secrets",
+                "key",
+                "keys",
+                "decryptionKey",
+                "encryptionKey"
+              ]
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["mode", "segments", "advanceAdjustEm", "centerEm", "widthEm", "inkColor"],
+          "properties": {
+            "mode": { "const": "reveal" },
+            "segments": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "advanceAdjustEm": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "type": "number", "minimum": -8, "maximum": 8 }
+            },
+            "centerEm": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "type": "number" }
+            },
+            "widthEm": { "type": "number", "exclusiveMinimum": 0, "maximum": 16 },
+            "inkColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" }
+          },
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "weights",
+                "seed",
+                "polarity",
+                "passphrase",
+                "passphrases",
+                "password",
+                "passwords",
+                "secret",
+                "secrets",
+                "key",
+                "keys",
+                "decryptionKey",
+                "encryptionKey"
+              ]
+            }
           },
           "additionalProperties": true
         }

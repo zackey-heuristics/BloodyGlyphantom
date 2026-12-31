@@ -278,7 +278,7 @@ test "bilingual diagnostic parity, GUI<->CLI round-trip byte equality, IME preed
                     id: "dup",
                     enabled: true,
                     input: "改行\nあり",
-                    output: .Image { path: "../escape.png", threshold: 144, extra_json: [] },
+                    output: .Image { path: "../escape.png", threshold: 144, composition: .None, extra_json: [] },
                     extra_json: [],
                 },
             ],

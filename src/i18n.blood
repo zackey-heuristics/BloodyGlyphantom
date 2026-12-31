@@ -62,8 +62,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "cli.help.usage",
-            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, attachments, base font license, and revision\n  validate     Validate project.json, assets, attachments, glyph coverage, and rule interactions\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render text through the actual compiled font (with optional proposal) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts with embedded attachments & licenses\n  verify       Reload built TTF/WOFF2, verify shaping, 64..512px QR decoding, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
-            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json、素材、添付設定、欠字、トリガー競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      実際の生成フォント（提案の仮適用可）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        添付データとライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、組版・QR 復号・埋め込み添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1/v2/v3), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
+            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1/v2/v3）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
         },
         Entry {
             key: "cli.help.attachments",
@@ -122,13 +122,13 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.schema_version",
-            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1.",
-            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1 に対応しています。",
+            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1, 2, and 3.",
+            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1 / 2 / 3 に対応しています。",
         },
         Entry {
             key: "diag.schema_version.fix",
-            en: "Set \"schemaVersion\": 1 or upgrade BloodyGlyphantom without overwriting the file.",
-            ja: "ファイルを上書きせず、\"schemaVersion\": 1 を使用するか新しいバージョンを利用してください。",
+            en: "Set \"schemaVersion\": 1, 2, or 3, or upgrade BloodyGlyphantom without overwriting the file.",
+            ja: "ファイルを上書きせず、\"schemaVersion\" に 1 / 2 / 3 を使用するか新しいバージョンを利用してください。",
         },
         Entry {
             key: "diag.empty_family",
@@ -292,23 +292,23 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.mixed_script",
-            en: "Trigger '{0}' (rule '{1}') mixes multiple scripts or spaces; browsers and rich-text editors often split CJK and Latin runs, preventing cross-script ligatures.",
-            ja: "ルール '{1}' のトリガー '{0}' は日本語（漢字・かな）と英数字または空白が混在しています。ブラウザや実アプリでは用字系ごとに組版区間（run）が分割され、反応しない場合があります。",
+            en: "Trigger '{0}' (rule '{1}') mixes CJK with Latin/ASCII or spaces: fails standalone in OS text editors (macOS, Windows DirectWrite, Linux Pango/Qt) and pure CSS @font-face due to script-run splitting, while firing across all browsers & OSes on Web with bglyph-shaper.js.",
+            ja: "ルール '{1}' のトリガー '{0}' は日本語と英数字（全角英字を含む）または空白が混在しています。OS のテキストエディタ（Windows・Linux・macOS）や CSS @font-face 単体では組版区間（run）が分割され発火しませんが、Web で bglyph-shaper.js を併用する場合は全ブラウザ・全 OS で発火します。",
         },
         Entry {
             key: "diag.mixed_script.fix",
-            en: "Prefer a single-script trigger such as '{0}' or test every target app carefully.",
-            ja: "同一用字系のみの代替表記（例: '{0}'）にするか、対象環境での実アプリ検証を行ってください。",
+            en: "For standalone desktop text editors or pure CSS @font-face, use a single-script trigger (e.g. '{0}'); for Web pages keeping this trigger, include bglyph-shaper.js.",
+            ja: "OS のテキストエディタや CSS 単体でも発火させる場合は単一用字系の語句（例: '{0}'）に変更し、Web ページでこの語句のまま使う場合は同梱の bglyph-shaper.js を読み込んでください。",
         },
         Entry {
             key: "diag.kanji_kana_run",
-            en: "Trigger '{0}' (rule '{1}') mixes Kanji (Han) and Kana; Core Text and Safari shape it as one run, whereas Chromium/Blink splits Han and Kana into separate shaping runs.",
-            ja: "ルール '{1}' のトリガー '{0}' は漢字とかな（ひらがな／カタカナ）が混在しています。Core Text や Safari では単一区間として反応しますが、Chromium 系ブラウザ（Blink）では漢字とかなで組版区間が分割されるため反応しない場合があります。",
+            en: "Trigger '{0}' (rule '{1}') mixes Kanji and Kana: works standalone on macOS Core Text & Safari, fails standalone in Chrome/Edge and Windows (DirectWrite) / Linux (Pango/Qt) text editors due to script-run splitting, and works everywhere on Web with bglyph-shaper.js.",
+            ja: "ルール '{1}' のトリガー '{0}' は漢字とかなが混在しています。macOS（テキストエディット等）や Safari 単体では発火しますが、Chrome / Edge や Windows（メモ帳・Word 等 DirectWrite）・Linux（GNOME・Kate 等 Pango/Qt）のテキストエディタ単体では区間分割され発火しません（Web で bglyph-shaper.js 併用時は全環境で発火）。",
         },
         Entry {
             key: "diag.kanji_kana_run.fix",
-            en: "If targeting Chromium web browsers, consider an all-Kanji or all-Kana trigger phrase.",
-            ja: "Chromium 系ブラウザでの Web 表示も対象にする場合は、漢字のみ（例: 旧市庁舎）またはかなのみのトリガー語句も検討してください。",
+            en: "For standalone Chrome, Windows, or Linux editors, prefer an all-Kanji (e.g. '旧市庁舎') or all-Kana (e.g. 'あなたはだれですか') phrase; on Web pages, include bglyph-shaper.js.",
+            ja: "Chrome や Windows / Linux のテキストエディタ単体でも発火させる場合は漢字のみ（例: 旧市庁舎）またはかなのみ（例: あなたはだれですか）を推奨します。Web ページでは bglyph-shaper.js を併用すればこの語句のまま全環境で発火します。",
         },
         Entry {
             key: "diag.norm_combining",
@@ -1459,6 +1459,271 @@ pub fn catalog() -> Vec<Entry> {
             key: "gui.sa.edit_hd",
             en: "Modify Standalone Font Attachments & Save As New Font",
             ja: "単体フォントへの添付追加・変更・新規フォントとして保存",
+        },
+        Entry {
+            key: "diag.schema_v3_composition",
+            en: "schemaVersion {0} cannot store output.composition settings (found on rule '{1}'). Upgrade to schemaVersion 3 so older v1/v2 tools cannot silently ignore composition and compile a plain ligature.",
+            ja: "schemaVersion {0} では output.composition（ルール '{1}'）を保持できません。旧版が追加設定を無視して通常の合字にコンパイルする事故を防ぐため、schemaVersion 3 を使用してください。",
+        },
+        Entry {
+            key: "diag.schema_v3_composition.fix",
+            en: "Set \"schemaVersion\": 3 in project/change/proposal JSON when using image composition modes (slices, overlay, or reveal).",
+            ja: "複数区間の画像描画方式（slices / overlay / reveal）を使用する場合は JSON の \"schemaVersion\" を 3 に設定してください。",
+        },
+        Entry {
+            key: "diag.comp_unknown_mode",
+            en: "Unknown composition mode '{0}' on rule '{1}' (expected 'slices', 'overlay', or 'reveal').",
+            ja: "ルール '{1}' の画像合成方式 '{0}' は未対応です（'slices' / 'overlay' / 'reveal' のいずれかを指定してください）。",
+        },
+        Entry {
+            key: "diag.comp_bad_arg",
+            en: "Invalid composition parameter '{0}' on rule '{1}': {2}.",
+            ja: "ルール '{1}' の合成パラメータ '{0}' が不正です: {2}。",
+        },
+        Entry {
+            key: "diag.comp_segments_mismatch",
+            en: "Composition segments [{0}] in rule '{1}' concatenate to '{2}', which does not match trigger input '{3}' verbatim.",
+            ja: "ルール '{1}' の分割区間 [{0}] を連結した文字列 '{2}' が、入力トリガー全文 '{3}' と一致しません（空白・大小文字・全半角も暗黙変換しません）。",
+        },
+        Entry {
+            key: "diag.comp_segments_mismatch.fix",
+            en: "Adjust composition.segments so joining them in order reproduces rule.input character-for-character.",
+            ja: "composition.segments を順番通りに連結すると rule.input と完全に一致するよう区間境界を調整してください。",
+        },
+        Entry {
+            key: "diag.comp_bad_boundary",
+            en: "Segment '{0}' in rule '{1}' splits inside a combining mark, variation selector, or ZWJ sequence (U+{2}).",
+            ja: "ルール '{1}' の区間 '{0}' が結合文字・異体字セレクタ・ZWJ 絵文字シーケンスの途中（U+{2}）で分割されています。",
+        },
+        Entry {
+            key: "diag.comp_bad_boundary.fix",
+            en: "Move the segment boundary onto a full character cluster boundary.",
+            ja: "結合文字や異体字セレクタを切り離さない文字境界へ区切り位置を移動してください。",
+        },
+        Entry {
+            key: "diag.comp_zero_slice",
+            en: "Image slice {0} ('{1}') in rule '{2}' rounded to zero advance width ({3} font units). Zero-width slices are rejected.",
+            ja: "ルール '{2}' の分割スライス {0}（'{1}'）の送り幅が {3} フォント単位（幅ゼロ）になりました。幅ゼロの断片は生成できません。",
+        },
+        Entry {
+            key: "diag.comp_zero_slice.fix",
+            en: "Increase this segment's weight or reduce the number of segments.",
+            ja: "該当区間の重み（weights）を増やすか、分割区間数を減らしてください。",
+        },
+        Entry {
+            key: "diag.comp_dup_segment_in_rule",
+            en: "Rule '{0}' repeats segment '{1}' across distinct roles ({2} vs {3}); identical segments in OpenType GSUB cannot map to two different glyphs.",
+            ja: "ルール '{0}' 内で同一の区間 '{1}' に異なる置換内容（{2} と {3}）が割り当てられています。OpenType GSUB では同一区間を別々の字形に分岐できません。",
+        },
+        Entry {
+            key: "diag.comp_dup_segment_in_rule.fix",
+            en: "Move segment boundaries so every distinct slice/layer in the rule has a distinct character sequence.",
+            ja: "各断片・レイヤーが異なる文字列区間になるよう区切り位置を変更してください。",
+        },
+        Entry {
+            key: "diag.comp_segment_conflict",
+            en: "Effective segment '{0}' collides incompatibly between rule '{1}' ({2}) and rule '{3}' ({4}).",
+            ja: "実際に置換される区間 '{0}' がルール '{1}'（{2}）とルール '{3}'（{4}）の間で競合し両立できません。",
+        },
+        Entry {
+            key: "diag.comp_segment_conflict.fix",
+            en: "Change segment boundaries or trigger wording in '{0}' or '{1}', or disable one of the conflicting rules.",
+            ja: "ルール '{0}' または '{1}' の区切り位置・トリガー語句を変更するか、片方を無効化してください。",
+        },
+        Entry {
+            key: "diag.comp_segment_shared",
+            en: "Effective segment '{0}' is shared identically between rule '{1}' and rule '{2}' ({3}).",
+            ja: "実効区間 '{0}' は同一の置換内容（{3}）としてルール '{1}' と '{2}' で共有されます。",
+        },
+        Entry {
+            key: "diag.comp_segment_overlap",
+            en: "Effective segment '{0}' (rule '{1}') overlaps '{2}' (rule '{3}'); in text like '{4}', left-to-right GSUB priority alters matching.",
+            ja: "実効区間 '{0}'（ルール '{1}'）と '{2}'（ルール '{3}'）が部分的に重なっています。例えば「{4}」では左からの GSUB 最長一致順により発火結果が変化します。",
+        },
+        Entry {
+            key: "diag.comp_single_char_collateral",
+            en: "Segment '{0}' in rule '{1}' ({2}) substitutes a standalone 1-character or common unit: every '{0}' in ordinary prose (e.g. '私の名前') will also {3}.",
+            ja: "ルール '{1}'（{2}）の区間 '{0}' は単体でも置換されるため、一般文中のすべての「{0}」（例: 「私の名前」）にも影響します（{3}）。",
+        },
+        Entry {
+            key: "diag.comp_segment_run_split",
+            en: "Segment '{0}' in rule '{1}' mixes scripts or spaces inside one segment; browsers/editors that split runs inside '{0}' will not fire this segment.",
+            ja: "ルール '{1}' の単一区間 '{0}' 内に異なる用字系または空白が混在しています。この区間自体がエディタやブラウザで分割されると反応しません。",
+        },
+        Entry {
+            key: "diag.comp_overlay_overhang",
+            en: "Pattern overlay in rule '{0}' spans [{1}..{2}] font units across total advance {3}; characters adjacent to '{4}' or '{5}' may overlap side margins.",
+            ja: "ルール '{0}' の重ね模様は送り幅合計 {3} に対して [{1}..{2}] フォント単位に広がるため、'{4}' の直前や '{5}' の直後に隣接する文字と模様の端が重なる場合があります。",
+        },
+        Entry {
+            key: "diag.comp_reveal_small",
+            en: "In-glyph reveal stencil in rule '{0}' is {1}x{2} font units ({3} em wide, ~{4}x{5} px at 128 px/em). Use the high-DPI zoom window (2048..2560 px/em) to verify legibility.",
+            ja: "ルール '{0}' の文字内ステンシルは {1}×{2} フォント単位（幅 {3} em、128px 表示時に約 {4}×{5} px）です。拡大窓（1em=2048〜2560px）および実表示サイズで視認性を確認してください。",
+        },
+        Entry {
+            key: "diag.comp_reveal_color_note",
+            en: "Rule '{0}' paints opaque COLR/CPAL inkColor '{1}': invisible outside strokes ONLY on an exact '{1}' background (GUI light canvas is #FAF7F2; CLI light canvas is #FFFFFF).",
+            ja: "ルール '{0}' は COLR/CPAL の不透明固定色 '{1}' で描画されます。文字の外側で隠れるのは背景が '{1}' と一致するときだけです（GUI 明背景既定は #FAF7F2、CLI 明背景既定は #FFFFFF）。",
+        },
+        Entry {
+            key: "diag.comp_reveal_bad_advance",
+            en: "Advance adjustment on segment '{0}' in rule '{1}' yields an out-of-range glyph advance ({2} font units).",
+            ja: "ルール '{1}' の区間 '{0}' の送り幅調整により、送り幅が許容範囲外（{2} フォント単位）になりました。",
+        },
+        Entry {
+            key: "diag.comp_colr_incompatible",
+            en: "Base font '{0}' has an existing COLR/CPAL table ({1}) that cannot be safely merged with in-glyph reveal rule '{2}'.",
+            ja: "ベース書体 '{0}' の既存 COLR/CPAL カラー表（{1}）は安全に非破壊統合できないため、ルール '{2}'（文字の中に絵を浮かべる）を拒否しました。",
+        },
+        Entry {
+            key: "diag.comp_colr_incompatible.fix",
+            en: "Use a monochrome static TrueType base font (or COLR v0 + CPAL v0 base font), or switch this rule to 'slices', 'overlay', or standard ligature.",
+            ja: "カラー表を持たない通常の静的 TrueType 書体（または COLR v0 / CPAL v0 書体）を使うか、方式を①分割・②重ね模様・通常の合字に変更してください。",
+        },
+        Entry {
+            key: "gui.comp.mode_label",
+            en: "Image Rendering & Multi-Run Composition Mode",
+            ja: "画像の描画方式（単一合字 ／ 複数区間合成）",
+        },
+        Entry {
+            key: "gui.comp.mode_standard",
+            en: "Standard ligature",
+            ja: "通常の合字",
+        },
+        Entry {
+            key: "gui.comp.mode_slices",
+            en: "① Image slices",
+            ja: "① 画像を分割して並べる",
+        },
+        Entry {
+            key: "gui.comp.mode_overlay",
+            en: "② Pattern overlay",
+            ja: "② 模様を重ねる",
+        },
+        Entry {
+            key: "gui.comp.mode_reveal",
+            en: "③ In-glyph reveal",
+            ja: "③ 文字の中に絵を浮かべる",
+        },
+        Entry {
+            key: "gui.comp.segments_hd",
+            en: "Segment Boundaries (Click between characters to add/remove a split `|`)",
+            ja: "区間の分割位置（文字のあいだをクリックして区切り `｜` を追加・解除）",
+        },
+        Entry {
+            key: "gui.comp.suggest_btn",
+            en: "Suggest Run Splits",
+            ja: "区切り候補を提案",
+        },
+        Entry {
+            key: "gui.comp.apply_suggest",
+            en: "Apply Suggestion",
+            ja: "この候補を適用",
+        },
+        Entry {
+            key: "gui.comp.weights_hd",
+            en: "Slice Width Weights (Equal or custom positive ratio per segment)",
+            ja: "各区間の幅比率（均等分割または区間ごとの正の重み）",
+        },
+        Entry {
+            key: "gui.comp.equal_weights",
+            en: "Reset Equal Weights",
+            ja: "均等比率に戻す",
+        },
+        Entry {
+            key: "gui.comp.overlay_seed",
+            en: "Pattern Seed (32-bit reproducible integer)",
+            ja: "模様の Seed（再現用 32bit 整数）",
+        },
+        Entry {
+            key: "gui.comp.overlay_polarity",
+            en: "Tone Polarity",
+            ja: "明暗の極性",
+        },
+        Entry {
+            key: "gui.comp.pol_light_on_dark",
+            en: "Light on Dark (50% motif on 100% ground)",
+            ja: "暗地に明るく浮かぶ (light-on-dark)",
+        },
+        Entry {
+            key: "gui.comp.pol_dark_on_light",
+            en: "Dark on Light (100% motif on 50% ground)",
+            ja: "明地に濃く浮かぶ (dark-on-light)",
+        },
+        Entry {
+            key: "gui.comp.width_em",
+            en: "Pattern / Image Width (em)",
+            ja: "描画幅 (em)",
+        },
+        Entry {
+            key: "gui.comp.reveal_center_x",
+            en: "Center X from Start (em)",
+            ja: "中心 X（先頭からの em）",
+        },
+        Entry {
+            key: "gui.comp.reveal_center_y",
+            en: "Center Y from Baseline (em)",
+            ja: "中心 Y（ベースラインからの em）",
+        },
+        Entry {
+            key: "gui.comp.reveal_width",
+            en: "Stencil Width (em)",
+            ja: "絵の実幅 (em)",
+        },
+        Entry {
+            key: "gui.comp.reveal_ink",
+            en: "Mask Ink Color (#RRGGBB, match target page background)",
+            ja: "マスク固定色（#RRGGBB・表示先の背景色に合わせる）",
+        },
+        Entry {
+            key: "gui.comp.reveal_adv_hd",
+            en: "Per-Segment Trailing Advance Adjust (em, final segment fixed at 0)",
+            ja: "各区間末尾の送り幅調整（em・最終区間は 0 固定）",
+        },
+        Entry {
+            key: "gui.comp.reveal_zero_adv",
+            en: "Zero All Adjustments (No prose spacing effect)",
+            ja: "詰めをすべて 0 に戻す（通常文の字間に影響させない）",
+        },
+        Entry {
+            key: "gui.comp.reveal_auto_stroke",
+            en: "Auto-Place on Thick Stroke",
+            ja: "太い黒画へ自動配置",
+        },
+        Entry {
+            key: "gui.comp.reveal_drag_hint",
+            en: "Click or drag inside the high-DPI zoom loupe on the right to position the stencil directly over a dark stroke.",
+            ja: "右側の高解像度拡大窓をクリック／ドラッグすると、黒い画の上へ直感的に絵の位置を移動できます。",
+        },
+        Entry {
+            key: "gui.preview.run_natural",
+            en: "Natural Run",
+            ja: "自然な描画",
+        },
+        Entry {
+            key: "gui.preview.run_split",
+            en: "Split Segments",
+            ja: "区間を別々に描画",
+        },
+        Entry {
+            key: "gui.preview.run_isolated",
+            en: "Isolated Segments",
+            ja: "区間ごとの単独表示",
+        },
+        Entry {
+            key: "gui.preview.run_nearmiss",
+            en: "Near-Miss & Collateral",
+            ja: "似た入力・副作用比較",
+        },
+        Entry {
+            key: "gui.preview.bg_label",
+            en: "Verify BG:",
+            ja: "検証背景:",
+        },
+        Entry {
+            key: "gui.preview.zoom_hd",
+            en: "High-DPI Vector Re-Render Loupe",
+            ja: "高解像度ベクタ再描画・拡大窓",
         },
     ]
 }

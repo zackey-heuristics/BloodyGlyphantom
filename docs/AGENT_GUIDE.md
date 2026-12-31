@@ -120,8 +120,27 @@ Notes on `schemaVersion: 2`, protection policy proposals, and `expectedSha256` c
 Supported `output` shapes:
 - `{"type": "text", "value": "Replacement text"}`
 - `{"type": "url", "value": "https://example.com/path"}` (visual glyphs only)
-- `{"type": "image", "path": "assets/diagram.png", "threshold": 144}` (PNG or JPEG, relative path inside project, `threshold` in `0..255`)
+- `{"type": "image", "path": "assets/diagram.png", "threshold": 144}` (PNG or JPEG, relative path inside project, `threshold` in `0..255`; standard single-run ligature when `"composition"` is omitted)
+- `{"type": "image", "path": "assets/tape.png", "threshold": 144, "composition": { ... }}` (**requires `"schemaVersion": 3`** on `Project`, `ChangeRequest`, and `Proposal`; legacy v1/v2 files containing `"composition"` fail closed with `SCHEMA_COMPOSITION_REQUIRES_V3`):
+  1. **Image slices (`"slices"`, `N >= 2` segments):**
+     `{"mode": "slices", "segments": ["最後", "の", "通報"], "weights": [34, 32, 34]}` (`"weights"` optional positive numbers; `"segments"` must concatenate verbatim to `rule.input` without inserting/trimming spaces or splitting inside combining mark / ZWJ sequences; zero-width slices fail with `ZERO_WIDTH_SLICE`).
+  2. **Pattern overlay (`"overlay"`, `2` segments):**
+     `{"mode": "overlay", "segments": ["旧市庁舎", "B2"], "seed": 217015, "polarity": "light-on-dark", "widthEm": 1.875}` (`"polarity"` in `"light-on-dark" | "dark-on-light"`, `"seed"` in `0..4294967295`, optional positive `"widthEm"`).
+  3. **In-glyph reveal (`"reveal"`, `N >= 2` segments):**
+     `{"mode": "reveal", "segments": ["最後", "の", "通報"], "advanceAdjustEm": [-0.0625, -0.0625, 0], "centerEm": [0.9453125, 0.431640625], "widthEm": 0.046875, "inkColor": "#FFFFFF"}` (`advanceAdjustEm.length == segments.length`, `advanceAdjustEm[N - 1] == 0`, `inkColor` uppercase/lowercase `#RRGGBB`; note `"key"` is a forbidden secret property name so the mode is always `"reveal"`).
 - `{"type": "qr", "value": "https://example.com/path", "ecc": "M"}` (`ecc` in `"L"`, `"M"`, `"Q"`, `"H"`)
+
+### Schema v3 Multi-Segment Diagnostics, `rulePlans`, `compositionChecks`, and `preview` Flags
+
+- `inspect --json`, `validate --json`, and `build --json` expose `data.schemaVersion` (`1`, `2`, or `3`) and per-rule `data.rulePlans[]` (mode, ordered segments, effective GID substitutions, adjusted advances, local placement coordinates, `COLR` v0 palette colors, and shared/conflicting segment diagnostics such as `SEGMENT_CONFLICT`, `DUPLICATE_SEGMENT_ROLE_IN_RULE`, `SEGMENT_SHARED`, `SINGLE_CHAR_SEGMENT_COLLATERAL`).
+- `verify --json` exposes `data.rendererBackend` (`"coretext"`, `"freetype-harfbuzz"`, or `"hb-shape+glyf-raster"`), `data.inProcessPreview`, and `data.compositionChecks[]` (reporting TTF vs WOFF2 split-segment shaping parity, `liga=off` base restoration, per-segment isolated ink preservation vs advance delta separately, and actual rendered pixel verification).
+- `preview` supports explicit multi-run and high-DPI zoom inspection without mutating `project.json`:
+  ```sh
+  bglyph preview examples/03-reveal.json --text '最後の通報' --run-mode natural --size 128 --bg light --out natural.png --json
+  bglyph preview examples/03-reveal.json --text '最後の通報' --segments-json '["最後","の","通報"]' --size 128 --bg '#FFFFFF' --out split.png --json
+  bglyph preview examples/03-reveal.json --text '最後を通報' --segments-json '["最後","を","通報"]' --zoom-rule 03-reveal --zoom-em-px 2560 --bg '#FFFFFF' --out control-zoom.png --json
+  ```
+  (`--segments-json` must concatenate verbatim to `--text` or exits with code `2` `SEGMENT_TEXT_MISMATCH`; `--size` stays bounded to `12..1024` while `--zoom-em-px` supports `64..2560` inside a bounded `<= 1024x1024` zoom viewport via `--zoom-rule` or `--zoom-center-em <x,y> --zoom-width-em <w> --zoom-height-em <h>`.)
 
 ### Step 3: Diff and visually preview the proposal without mutating `project.json`
 

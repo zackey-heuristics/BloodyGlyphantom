@@ -18,6 +18,7 @@ Package {
             "bglyph_native_renderer_kind"
             "bglyph_ct_shape"
             "bglyph_render_prepare_rgba"
+            "bglyph_render_segments_zoom_prepare_rgba"
             "bglyph_render_read_rgba"
             "bglyph_qr_decode_rgba"
             "bglyph_detect_os_locale"

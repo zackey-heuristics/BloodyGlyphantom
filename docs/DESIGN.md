@@ -318,3 +318,46 @@ Measured on Apple Silicon Mac (`./build/bglyph-ui-bench`, `25` active rules + mi
 
 - **UI responsiveness target achieved with wide margin:** Interactive editing on a passphrase-protected project runs at **`p95 = 0.51 ms`** (`<= 50 ms` target by ~98×, `0` frames `> 16.7 ms`, `0` stalls `> 100 ms`) with **`0` attachment disk reads, `0` SHA-256 hashes, `0` Argon2id/AEAD operations, and `0` WOFF2 builds** on the UI thread, while single-item Argon2id13 (`64 MiB, ops=2, parallelism=1`) decryption completes asynchronously on the background worker in **`~83 ms`** with a **`0.27 ms`** UI submit frame.
 - **Zero-dependency client-side browser reference (`examples/browser-unlocker/`):** Because `BGAT` v1/v2 relies strictly on documented binary layouts and standard `Argon2id` v1.3 + `XChaCha20-Poly1305` IETF + `SHA-256`, `examples/browser-unlocker/bgat-unlocker.js` provides an independent, zero-CDN pure-JavaScript (Web Worker) reader/unlocker verified bit-for-bit against `bglyph`-built `.ttf` (`inspectFont`: `~1.2 ms`, `Argon2id` 64 MiB unlock: `~530 ms`) and `.woff2` (`inspectFont`: `~1.8 ms`, `Argon2id` 64 MiB unlock: `~520 ms`) artifacts so story creators can embed offline unlocking directly inside static web pages.
+
+---
+
+## 9. Multi-Segment Image Composition (`slices` / `overlay` / `reveal`, Schema v3)
+
+### 9.1 Architecture & Schema v3 Versioning
+
+To render a single source PNG/JPEG across multiple independent OpenType shaping runs (`最後 | の | 通報`, `旧市庁舎 | B2`, `■ | REC`) without external scripts, servers, or runtime viewers, `OutputSpec.Image` accepts an optional typed `composition: Option<ImageComposition>` in **`schemaVersion: 3`**:
+
+- **Fail-closed backward compatibility:** Projects without `output.composition` stay `schemaVersion: 1` (or `2` when using `BGAT` v2 attachment protection). Any `output.composition` inside a v1 or v2 file is rejected (`SCHEMA_COMPOSITION_REQUIRES_V3`) so legacy parsers reject v3 projects (`UNSUPPORTED_SCHEMA_VERSION`) rather than ignoring `composition` and silently compiling standard single-run ligatures. Schema v3 inherits all v2 attachment protection rules, forbidden secret key checks (`"key"` is rejected; mode `③` is named `"reveal"`), and `revision` / `propose` / `diff` / `apply` / `undo` tracking.
+- **Unified multi-glyph allocation (`plan_rules_unified` in `src/compiler.blood`):** Breaks the legacy 1-rule = 1-appended-GID assumption. Both CLI (`compile_project_ttf`) and GUI (`compile_project_ttf_cached`) execute the same segment planner, pre-computing exact auxiliary glyph counts, `GSUB` Lookup A/B/C rules, `hmtx` advances, `COLR` v0 layers, and segment-level conflict / equivalence-sharing checks (`SEGMENT_CONFLICT`, `DUPLICATE_SEGMENT_ROLE_IN_RULE`, `SEGMENT_SHARED`, `SINGLE_CHAR_SEGMENT_COLLATERAL`) across both normalized strings and `cmap`-mapped GID sequences.
+
+### 9.2 Three Composition Modes & `COLR` v0 / `CPAL` v0 Non-Destructive Synthesis
+
+1. **① Image slices (`slices`, $N \ge 2$ segments):**
+   - Compiles the full binarized image outline once (`quiet_cells = 2`) in actual `unitsPerEm` coordinates, computes shared integer X cut boundaries once from cumulative positive `weights` (rejecting zero-width slices with `ZERO_WIDTH_SLICE`), clips contours across slice boundaries, and translates each slice to `[0 .. slice_w]` with positive `advance_width` summing to the full image width (`sum(slice_advances) == full_advance`).
+2. **② Pattern overlay (`overlay`, $2$ segments):**
+   - Expands a `grid_w × grid_h` binary mask (including 2-cell quiet border) into two `2*grid_w × 2*grid_h` visual-cryptography-style share planes where every `2×2` block paints **2 of 4** subcells (`50%` standalone coverage regardless of source brightness).
+   - Selects Plane 0's 2-of-4 pattern deterministically via 32-bit LCG `s = (1664525 * s + 1013904223) mod 2^32` (updated once per pixel row-major) indexing `[3, 5, 6, 9, 10, 12][floor(6 * s / 2^32)]`; Plane 1 uses the identical mask (`50%` superimposed) or complement mask `mask ^ 0xF` (`100%` superimposed) according to `polarity` (`light-on-dark` vs `dark-on-light`).
+   - Both planes carry positive `advance_width = max(upem, ceil(pat_w / 2))`, and Plane 1 shifts its contours left by `-plane0.advance_width` so two independent consecutive runs superimpose at the exact origin.
+3. **③ In-glyph reveal (`reveal`, $N \ge 2$ segments):**
+   - **Preceding segments ($0 \dots N-2$):** Preserve exact base-font outlines. When `advanceAdjustEm[i] != 0`, `AppendedGlyph.CloneBaseGlyphWithAdvance` clones the raw base `glyf` bytes of the segment's trailing glyph into a newly appended alternate GID with adjusted `hmtx` advance and maps the segment via `GSUB` `liga`—never mutating base `hmtx` entries in-place, so `liga=off` restores 100% original glyph shapes and widths. When `advanceAdjustEm[i] == 0` (e.g. `examples/04-etch.json`), no `GSUB` substitution is emitted for that segment (`action: "preserve"`).
+   - **Final segment ($N-1$):** Expands via `GSUB` Lookup A/B → Lookup C (`Type 2` Multiple Substitution) into `[colr_base_gid, orig_final_gids...]`. `colr_base_gid` has **`advance_width = 0` and an empty `glyf` outline** (preventing black blotches on non-`COLR` renderers) and maps via **`COLR` v0 + `CPAL` v0** (`BGRA` fixed opaque palette entry) to `layer_gid` (`advance_width = 0`, unpadded stencil outline centered at `(round(centerEm[0] * upem) - sum_{i < N-1}(adjusted_seg_adv_i), round(centerEm[1] * upem))`).
+   - **Existing color table handling (`src/ttf_core.blood`):** Existing `COLR` v0 + single-palette `CPAL` v0 tables are merged non-destructively (preserving sorted `BaseGlyphRecord` order and deduplicating `BGRA` palette colors); incompatible `COLR` v1 or multi-palette `CPAL` base fonts fail closed on `reveal` rules only (`INCOMPATIBLE_BASE_COLOR_TABLE`) with actionable guidance.
+
+### 9.3 Cross-OS Multi-Run, `COLR` v0, and Bounded High-DPI Zoom Rendering
+
+- **Independent-run cumulative rendering (`render_segments_zoom_any_rgba`):** Shapes each segment in a separate shaper invocation and draws onto one shared RGBA surface by advancing `pen_x` by each segment's shaped typographic advance—never painting opaque per-segment background rectangles or clipping negative left overhangs (`x_min < 0`).
+- **`COLR` v0 + `CPAL` v0 across all 3 backends:**
+  - **macOS (`csrc/bglyph_platform.c`):** Core Text `CTLineDraw` with `kCTForegroundColorFromContextAttributeName = kCFBooleanTrue` so normal glyphs honor `fg_rgb` while `COLR` v0 layers composite their `CPAL` palette color.
+  - **Linux (`csrc/bglyph_platform.c`):** In-process `COLR` v0 / `CPAL` v0 parser over FreeType (`FT_Load_Glyph` per `LayerRecord`, compositing each layer's `CPAL` color or `0xFFFF` `fg_rgb`).
+  - **Windows & pure-Blood fallback (`src/glyf_raster.blood`):** Native Blood `COLR` v0 / `CPAL` v0 binary parser (`parse_colr_cpal_v0`) + per-layer 2×2 supersampled scanline compositing (`blend_mask_over_rgba`), verified identically across TTF and decoded WOFF2.
+- **Bounded High-DPI Vector Zoom (`<= 1024×1024` viewport up to `2560 px/em`):** Rather than rasterizing an entire multi-glyph canvas at `2560 px/em` (~94 MiB RGBA per render), all three backends translate `(pen0_x, base0_y)` directly into the bounded crop viewport (`w, h <= 1024`) and rasterize vector outlines at `2560 px/em`, keeping off-window segment origins (such as `"通報"` `~3952` units to the right of the cassette inside `"最"`) active without clipping.
+- **No-stencil control font & disjoint prose probe (`src/verify_font.blood`):** `build_no_stencil_control_ttf` strips/restores synthesized `COLR`/`CPAL` while keeping adjusted `hmtx` advances intact, enabling exact pixel-diff measurement of the `COLR` v0 stencil alone; `build_disjoint_control_probe` avoids false `BASE_SHAPING_DRIFT` when a composition segment intentionally uses `"の"`, while keeping base-drift checks active on untouched characters.
+
+### 9.4 Composition & High-DPI Zoom UI Responsiveness Benchmark (`n = 32` Warm Iterations, Apple Silicon Mac)
+
+Measured via `./build/bglyph-ui-bench` (`build/ui-bench-latest.txt`):
+
+| Composition GUI Scenario | UI Frame (`p50` / `p95` / `max`) | Frames `> 16.7 ms` / `> 50 ms` / `> 100 ms` | TTF Rebuilds | WOFF2 Builds | Async `2560 px/em` Zoom Completion (`p50` / `p95` / `max`) |
+|---|---:|---:|---:|---:|---:|
+| **`C1` Zoom Pan + Verification Background Switch** (reuses cached TTF on worker, renders main preview + `2560 px/em` vector crop) | **`0.22` / `0.28` / `0.72 ms`** | **`0` / `0` / `0`** | **`0`** | **`0`** | **`0.45` / `0.71` / `1.11 ms`** |
+| **`C2` Continuous 32× Interactive Loupe Drag** (`centerEm` live placement with latest-wins worker coalescing) | **`0.35` / `0.51` / `0.62 ms`** | **`0` / `0` / `0`** | `4` (`3` coalesced) | **`0`** | Coalesced async (`0` UI stalls) |

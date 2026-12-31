@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 3,
+  "font": {
+    "family": "Composition Overlay",
+    "base": "assets/BIZUDGothic-Regular.ttf"
+  },
+  "rules": [
+    {
+      "id": "02-overlay",
+      "enabled": true,
+      "input": "旧市庁舎B2",
+      "output": {
+        "type": "image",
+        "path": "assets/031.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "overlay",
+          "segments": [
+            "旧市庁舎",
+            "B2"
+          ],
+          "seed": 217015,
+          "polarity": "light-on-dark",
+          "widthEm": 1.875
+        }
+      }
+    }
+  ],
+  "attachments": []
+}

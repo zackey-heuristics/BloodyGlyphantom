@@ -22,6 +22,51 @@ pub struct QrSizeCheck {
     pub recommended_min_px: u32
 }
 
+pub struct CompositionRuleCheck {
+    pub rule_id: str
+    pub mode: str
+    pub segments: Vec<str>
+    pub split_ttf_woff2_equal: bool
+    pub liga_off_restores_base: bool
+    pub isolated_shape_identical: Vec<bool>
+    pub isolated_ink_diff_px: Vec<u64>
+    pub isolated_advance_identical: Vec<bool>
+    pub isolated_advance_delta_units: Vec<i32>
+    pub rendered_effect_verified: bool
+    pub rendered_metric_px: u64
+}
+
+pub fn write_composition_check_json(mut w: std.json.Writer, c: view CompositionRuleCheck) {
+    w.object { mut w =>
+        w.field_str("ruleId", c.rule_id)
+        w.field_str("mode", c.mode)
+        w.key("segments")
+        w.array { mut w =>
+            for s in c.segments { w.str(s) }
+        }
+        w.field_bool("splitTtfWoff2Equal", c.split_ttf_woff2_equal)
+        w.field_bool("ligaOffRestoresBase", c.liga_off_restores_base)
+        w.key("isolatedShapeIdentical")
+        w.array { mut w =>
+            for b in c.isolated_shape_identical { w.bool(b) }
+        }
+        w.key("isolatedInkDiffPx")
+        w.array { mut w =>
+            for d in c.isolated_ink_diff_px { w.u64(d) }
+        }
+        w.key("isolatedAdvanceIdentical")
+        w.array { mut w =>
+            for b in c.isolated_advance_identical { w.bool(b) }
+        }
+        w.key("isolatedAdvanceDeltaUnits")
+        w.array { mut w =>
+            for d in c.isolated_advance_delta_units { w.i64(d.to_i64()) }
+        }
+        w.field_bool("renderedEffectVerified", c.rendered_effect_verified)
+        w.field_u64("renderedMetricPx", c.rendered_metric_px)
+    }
+}
+
 pub struct VerifyReport {
     pub ok: bool
     pub ttf_path: str
@@ -38,6 +83,8 @@ pub struct VerifyReport {
     pub harfbuzz_checked_count: u64
     pub ots_checked: bool
     pub qr_checks: Vec<QrSizeCheck>
+    pub composition_checks: Vec<CompositionRuleCheck>
+    pub rule_plans: Vec<bglyph.compiler.PlannedLogicalRuleSummary>
     pub diagnostics: Vec<bglyph.model.Diagnostic>
 }
 
@@ -328,6 +375,427 @@ pub fn render_font_any_rgba(
     render_font_any_rgba_with_cfg(cfg, font_bytes, text, font_px, liga, bg_rgb, fg_rgb)
 }
 
+/// Shapes each string in `segments` as an independent OpenType run (never concatenating across boundaries).
+pub fn shape_segments_any_with_cfg(
+    cfg: view ShaperEnvConfig,
+    font_bytes: [u8],
+    segments: [str],
+    liga: bool,
+) -> Result<Vec<Vec<bglyph.platform.ShapedGlyph>>, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    if font_bytes.is_empty() { return .Err("empty font bytes") }
+    if segments.is_empty() { return .Ok([]) }
+
+    if bglyph.platform.has_in_process_renderer() {
+        let out: Vec<Vec<bglyph.platform.ShapedGlyph>> = Vec.with_capacity(segments.len())
+        if bglyph.platform.has_coretext() {
+            for seg in segments {
+                if seg.is_empty() {
+                    out.push([])
+                } else {
+                    match try bglyph.platform.shape_coretext(font_bytes, seg, liga) {
+                        .Ok(v) => out.push(move v),
+                        .Err(e) => return .Err("Core Text shape failed: $e"),
+                    }
+                }
+            }
+            return .Ok(move out)
+        } else {
+            let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+                .Ok(b) => b,
+                .Err(msg) => return .Err(msg),
+            }
+            for seg in segments {
+                if seg.is_empty() {
+                    out.push([])
+                } else {
+                    match try bglyph.platform.shape_coretext(raw_ttf, seg, liga) {
+                        .Ok(v) => out.push(move v),
+                        .Err(e) => return .Err("FreeType/HarfBuzz shape failed: $e"),
+                    }
+                }
+            }
+            return .Ok(move out)
+        }
+    }
+
+    let .Some(hb_bin_ref) = cfg.hb_bin else {
+        return .Err("No shaping engine available (install HarfBuzz hb-shape)")
+    }
+    let hb_bin = hb_bin_ref.clone()
+    let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    let tag = std.enc.hex_str(std.hash.blake3(raw_ttf)[0..8])
+    let stamp = std.perf.now_ns()
+    let tmp_path = bglyph.model.host_join(cfg.temp_dir.clone(), "bglyph_hbseg_${tag}_$stamp.ttf")
+    if (try std.sys.Fs.write(tmp_path.clone(), raw_ttf)).is_err() {
+        return .Err("Failed to write temporary font for hb-shape at '$tmp_path'")
+    }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+
+    let out: Vec<Vec<bglyph.platform.ShapedGlyph>> = Vec.with_capacity(segments.len())
+    for seg in segments {
+        if seg.is_empty() {
+            out.push([])
+            continue
+        }
+        let args: Vec<str> = if liga {
+            ["--no-glyph-names", tmp_path.clone(), seg.clone()]
+        } else {
+            ["--no-glyph-names", "--features=-liga", tmp_path.clone(), seg.clone()]
+        }
+        let cmd = std.sys.Command {
+            args,
+            ..std.sys.command(hb_bin)
+        }
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        let .Some(proc_out) = out_opt else {
+            return .Err("hb-shape exited with non-zero status")
+        }
+        out.push(bglyph.glyf_raster.parse_hb_shape_stdout(proc_out.stdout))
+    }
+    .Ok(move out)
+}
+
+pub fn shape_segments_any(
+    font_bytes: [u8],
+    segments: [str],
+    liga: bool,
+) -> Result<Vec<Vec<bglyph.platform.ShapedGlyph>>, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let cfg = resolve_shaper_env_config()
+    shape_segments_any_with_cfg(cfg, font_bytes, segments, liga)
+}
+
+/// Shapes each string in `segments` independently and renders them onto one shared RGBA8 surface
+/// at cumulative advance offsets, optionally cropped to a bounded high-DPI `zoom_opt` window.
+pub fn render_segments_zoom_any_rgba_with_cfg(
+    cfg: view ShaperEnvConfig,
+    font_bytes: [u8],
+    segments: [str],
+    em_px: u32,
+    liga: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    zoom_opt: Option<bglyph.platform.ZoomCropViewport>,
+) -> Result<bglyph.platform.RenderedBitmap, str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    if font_bytes.is_empty() { return .Err("empty font bytes") }
+
+    if bglyph.platform.has_in_process_renderer() {
+        if bglyph.platform.has_coretext() {
+            return match try bglyph.platform.render_coretext_segments_zoom_rgba(
+                font_bytes, segments, em_px, liga, bg_rgb, fg_rgb, zoom_opt,
+            ) {
+                .Ok(bmp) => .Ok(bmp),
+                .Err(e) => .Err("Core Text multi-segment rasterize failed: $e"),
+            }
+        } else {
+            let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+                .Ok(b) => b,
+                .Err(msg) => return .Err(msg),
+            }
+            return match try bglyph.platform.render_coretext_segments_zoom_rgba(
+                raw_ttf, segments, em_px, liga, bg_rgb, fg_rgb, zoom_opt,
+            ) {
+                .Ok(bmp) => .Ok(bmp),
+                .Err(e) => .Err("FreeType/HarfBuzz multi-segment rasterize failed: $e"),
+            }
+        }
+    }
+
+    let raw_ttf = match ensure_sfnt_ttf_bytes(font_bytes) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    let shaped_segs = match shape_segments_any_with_cfg(cfg, raw_ttf, segments, liga) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if bglyph.glyf_raster.rasterize_shaped_segments_zoom_rgba(
+        raw_ttf, shaped_segs, em_px, bg_rgb, fg_rgb, zoom_opt,
+    ) is .Some(bmp) {
+        .Ok(bmp)
+    } else {
+        .Err("TrueType glyf multi-segment outline rasterizer failed")
+    }
+}
+
+pub fn render_segments_zoom_any_rgba(
+    font_bytes: [u8],
+    segments: [str],
+    em_px: u32,
+    liga: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    zoom_opt: Option<bglyph.platform.ZoomCropViewport>,
+) -> Result<bglyph.platform.RenderedBitmap, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    bglyph.platform.PlatformSys,
+} {
+    let cfg = resolve_shaper_env_config()
+    render_segments_zoom_any_rgba_with_cfg(cfg, font_bytes, segments, em_px, liga, bg_rgb, fg_rgb, zoom_opt)
+}
+
+pub fn count_differing_rgba_pixels(
+    a: view bglyph.platform.RenderedBitmap,
+    b: view bglyph.platform.RenderedBitmap,
+) -> u64 {
+    let max_w = std.num.max<u32>(a.width, b.width).to_u64()
+    let max_h = std.num.max<u32>(a.height, b.height).to_u64()
+    let aw = a.width.to_u64()
+    let ah = a.height.to_u64()
+    let bw = b.width.to_u64()
+    let bh = b.height.to_u64()
+    let diff: u64 = 0
+    for y in 0..max_h {
+        for x in 0..max_w {
+            if x >= aw || y >= ah || x >= bw || y >= bh {
+                diff += 1
+            } else {
+                let ia = (y * aw + x) * 4
+                let ib = (y * bw + x) * 4
+                if a.rgba[ia] != b.rgba[ib]
+                    || a.rgba[ia + 1] != b.rgba[ib + 1]
+                    || a.rgba[ia + 2] != b.rgba[ib + 2]
+                    || a.rgba[ia + 3] != b.rgba[ib + 3]
+                {
+                    diff += 1
+                }
+            }
+        }
+    }
+    diff
+}
+
+/// Compares two bitmaps anchored at their shared top-left origin `(0, 0)` (which corresponds
+/// to the identical baseline/pen origin `(pad, baseline_y)` when `font_px` and base metrics match),
+/// treating pixels outside either bitmap's right/bottom margin as `bg_rgb`.
+pub fn count_same_origin_ink_diff_pixels(
+    a: view bglyph.platform.RenderedBitmap,
+    b: view bglyph.platform.RenderedBitmap,
+    bg_rgb: u32,
+) -> u64 {
+    let max_w = std.num.max<u32>(a.width, b.width).to_u64()
+    let max_h = std.num.max<u32>(a.height, b.height).to_u64()
+    let aw = a.width.to_u64()
+    let ah = a.height.to_u64()
+    let bw = b.width.to_u64()
+    let bh = b.height.to_u64()
+    let br = ((bg_rgb >> 16) & 0xFF).to_u8()
+    let bg_c = ((bg_rgb >> 8) & 0xFF).to_u8()
+    let bb = (bg_rgb & 0xFF).to_u8()
+    let diff: u64 = 0
+    for y in 0..max_h {
+        for x in 0..max_w {
+            let (ar, ag, ab): (u8, u8, u8) = if x < aw && y < ah {
+                let ia = (y * aw + x) * 4
+                (a.rgba[ia], a.rgba[ia + 1], a.rgba[ia + 2])
+            } else {
+                (br, bg_c, bb)
+            }
+            let (cr, cg, cb): (u8, u8, u8) = if x < bw && y < bh {
+                let ib = (y * bw + x) * 4
+                (b.rgba[ib], b.rgba[ib + 1], b.rgba[ib + 2])
+            } else {
+                (br, bg_c, bb)
+            }
+            if ar != cr || ag != cg || ab != cb {
+                diff += 1
+            }
+        }
+    }
+    diff
+}
+
+pub fn count_non_bg_rgba_pixels(
+    bmp: view bglyph.platform.RenderedBitmap,
+    bg_rgb: u32,
+) -> u64 {
+    let br = ((bg_rgb >> 16) & 0xFF).to_u8()
+    let bg_c = ((bg_rgb >> 8) & 0xFF).to_u8()
+    let bb = (bg_rgb & 0xFF).to_u8()
+    let npix = bmp.width.to_u64() * bmp.height.to_u64()
+    let count: u64 = 0
+    for i in 0..npix {
+        let at = i * 4
+        if bmp.rgba[at] != br || bmp.rgba[at + 1] != bg_c || bmp.rgba[at + 2] != bb {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn count_dark_rgba_pixels(
+    bmp: view bglyph.platform.RenderedBitmap,
+    luma_threshold: u32,
+) -> u64 {
+    let npix = bmp.width.to_u64() * bmp.height.to_u64()
+    let count: u64 = 0
+    for i in 0..npix {
+        let at = i * 4
+        let r = bmp.rgba[at].to_u32()
+        let g = bmp.rgba[at + 1].to_u32()
+        let b = bmp.rgba[at + 2].to_u32()
+        let luma = (r * 299 + g * 587 + b * 114) / 1000
+        if luma < luma_threshold {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Builds an in-memory control SFNT identical in glyphs, GSUB rules, and adjusted `hmtx` advances to
+/// `derived_ttf_bytes`, but with added `COLR`/`CPAL` stencil layers removed (or restored to `base_parsed`'s
+/// original `COLR`/`CPAL`), allowing direct pixel measurement of `reveal` stencils without advance-shift noise.
+pub fn build_no_stencil_control_ttf(
+    derived_ttf_bytes: [u8],
+    base_parsed_opt: Option<bglyph.ttf_core.ParsedBaseFont>,
+) -> Option<Vec<u8>> {
+    let .Ok(parsed) = try bglyph.ttf_core.parse_base_ttf(derived_ttf_bytes) else { return .None }
+    let base_colr: Option<Vec<u8>> = if base_parsed_opt is .Some(bp) {
+        let found: Option<Vec<u8>> = .None
+        for t in bp.tables {
+            if t.tag == b"COLR" {
+                found = .Some(t.data.clone())
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    let base_cpal: Option<Vec<u8>> = if base_parsed_opt is .Some(bp) {
+        let found: Option<Vec<u8>> = .None
+        for t in bp.tables {
+            if t.tag == b"CPAL" {
+                found = .Some(t.data.clone())
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+
+    let kept: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(parsed.tables.len())
+    for t in parsed.tables {
+        if t.tag == b"COLR" {
+            if base_colr is .Some(bc) {
+                kept.push(bglyph.ttf_minimal.RawTable { tag: b"COLR", data: bc.clone() })
+            }
+        } else if t.tag == b"CPAL" {
+            if base_cpal is .Some(bp_data) {
+                kept.push(bglyph.ttf_minimal.RawTable { tag: b"CPAL", data: bp_data.clone() })
+            }
+        } else {
+            kept.push(bglyph.ttf_minimal.RawTable { tag: t.tag, data: t.data.clone() })
+        }
+    }
+    .Some(bglyph.ttf_minimal.assemble_sfnt(move kept))
+}
+
+priv fn collect_active_trigger_units_for_project(proj: view bglyph.model.Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in proj.rules {
+        if !r.enabled || r.input.is_empty() { continue }
+        if r.output is .Image { composition: .Some(comp), .. } {
+            match comp {
+                .Slices { segments, .. } => {
+                    for s in segments {
+                        if !s.is_empty() { out.push(s.clone()) }
+                    }
+                },
+                .Overlay { segments, .. } => {
+                    for s in segments {
+                        if !s.is_empty() { out.push(s.clone()) }
+                    }
+                },
+                .Reveal { segments, advance_adjust_em, .. } => {
+                    for i in 0..segments.len() {
+                        let s = segments[i]
+                        if s.is_empty() { continue }
+                        let is_last = i + 1 == segments.len()
+                        let has_adj = i < advance_adjust_em.len() && std.f64.abs(advance_adjust_em[i].val()) > 0.0000001
+                        if is_last || has_adj {
+                            out.push(s.clone())
+                        }
+                    }
+                },
+            }
+        } else {
+            out.push(r.input.clone())
+        }
+    }
+    out
+}
+
+priv fn build_disjoint_control_probe(active_units: [str]) -> Option<str> {
+    let clauses: [str; 8] = [
+        "Normal English text",
+        "find office",
+        "affluent fjord",
+        "登録されていない通常の文章。",
+        "未登録文章確認テスト。",
+        "サンプル文字列検証。",
+        "穏やかな風吹く午後。",
+        "静寂な夜明けと青い海。",
+    ]
+    let kept: Vec<str> = []
+    for clause in clauses {
+        let hit = false
+        for u in active_units {
+            if !u.is_empty() && clause.contains(u) {
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            kept.push(clause.clone())
+        }
+    }
+    if kept.is_empty() {
+        .None
+    } else {
+        let joined = ""
+        for i in 0..kept.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(kept[i])
+        }
+        .Some(joined)
+    }
+}
+
+priv fn sum_shaped_advances(shaped: [bglyph.platform.ShapedGlyph]) -> i32 {
+    let total: i32 = 0
+    for sg in shaped {
+        total += sg.advance
+    }
+    total
+}
+
+priv fn contrasting_fg_for_bg(bg_rgb: u32) -> u32 {
+    let r = (bg_rgb >> 16) & 0xFF
+    let g = (bg_rgb >> 8) & 0xFF
+    let b = bg_rgb & 0xFF
+    let luma = (r * 299 + g * 587 + b * 114) / 1000
+    if luma >= 128 { 0x000000 } else { 0xFFFFFF }
+}
+
 priv fn run_synthetic_pipeline_self_check(ct_ok: bool) -> bool needs { bglyph.platform.PlatformSys } {
     let qr_payload = "https://example.com/doctor"
     let qr_pair_opt: Option<(bglyph.qr.QrMatrix, bglyph.contour.GlyphOutline)> =
@@ -581,7 +1049,7 @@ pub fn init_sample_project(
                 id: "plan",
                 enabled: true,
                 input: "旧庁舎平面図",
-                output: .Image { path: "assets/plan.png", threshold: 144, extra_json: [] },
+                output: .Image { path: "assets/plan.png", threshold: 144, composition: .None, extra_json: [] },
                 extra_json: [],
             },
             bglyph.model.Rule {
@@ -864,6 +1332,9 @@ pub fn verify_built_fonts_with_passphrases(
     let rules_verified_count: u64 = 0
     let shaping_equal = false
     let qr_checks: Vec<QrSizeCheck> = []
+    let composition_checks: Vec<CompositionRuleCheck> = []
+    let val_plan_rep = bglyph.compiler.validate_project(project_dir.clone(), proj, lang)
+    let rule_plans = val_plan_rep.rule_plans
 
     if (std.os.target() is .MacOs) && !bglyph.platform.has_coretext() {
         diags.push(bglyph.model.Diagnostic {
@@ -876,6 +1347,8 @@ pub fn verify_built_fonts_with_passphrases(
         })
     }
 
+    let active_units = collect_active_trigger_units_for_project(proj)
+
     if renderer_backend == "none" {
         diags.push(bglyph.model.Diagnostic {
             severity: .Error,
@@ -887,17 +1360,9 @@ pub fn verify_built_fonts_with_passphrases(
         })
     } else if !ttf_bytes.is_empty() {
         shaping_equal = true
-        // Check normal unregistered text + existing ligatures against base font
+        // Check normal unregistered text + existing ligatures against base font using a probe disjoint from active trigger units
         if !base_bytes.is_empty() {
-            let probe_normal = "Normal English text, find office, 登録されていない通常の文章。"
-            let collides = false
-            for r in proj.rules {
-                if r.enabled && !r.input.is_empty() && probe_normal.contains(r.input) {
-                    collides = true
-                    break
-                }
-            }
-            if !collides {
+            if build_disjoint_control_probe(active_units) is .Some(probe_normal) {
                 match (shape_font_any(base_bytes, probe_normal, true), shape_font_any(ttf_bytes, probe_normal, true)) {
                     (.Ok(b_sh), .Ok(d_sh)) => {
                         if b_sh.is_empty() || b_sh != d_sh {
@@ -927,8 +1392,326 @@ pub fn verify_built_fonts_with_passphrases(
             }
         }
 
+        let no_stencil_ctrl_opt = build_no_stencil_control_ttf(ttf_bytes, base_parsed_opt)
+
         for r in proj.rules {
             if r.input.is_empty() || r.input.contains("\n") { continue }
+
+            if r.output is .Image { composition: .Some(comp), .. } {
+                let (mode_name, segs): (str, Vec<str>) = match comp {
+                    .Slices { segments, .. } => ("slices", segments.clone()),
+                    .Overlay { segments, .. } => ("overlay", [segments[0].clone(), segments[1].clone()]),
+                    .Reveal { segments, .. } => ("reveal", segments.clone()),
+                }
+
+                let split_on = match shape_segments_any(ttf_bytes, segs, true) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        shaping_equal = false
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "SHAPING_EXEC_FAILED",
+                            rule_id: r.id.clone(),
+                            field: "output.composition.segments",
+                            message: "Multi-segment shaper failed for '${r.input}': $msg",
+                            suggestion: "",
+                        })
+                        continue
+                    },
+                }
+                let split_off = match shape_segments_any(ttf_bytes, segs, false) {
+                    .Ok(v) => v,
+                    .Err(msg) => {
+                        shaping_equal = false
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "SHAPING_EXEC_FAILED",
+                            rule_id: r.id.clone(),
+                            field: "output.composition.segments",
+                            message: "Multi-segment shaper (liga=off) failed for '${r.input}': $msg",
+                            suggestion: "",
+                        })
+                        continue
+                    },
+                }
+
+                let liga_off_ok = if !base_bytes.is_empty() {
+                    let base_off = shape_segments_any(base_bytes, segs, false).ok() ?? []
+                    let ok_off = !base_off.is_empty() && split_off == base_off
+                    if !ok_off {
+                        shaping_equal = false
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "LIGA_OFF_DRIFT",
+                            rule_id: r.id.clone(),
+                            field: "hmtx",
+                            message: "Disabling 'liga' did not restore exact base glyph IDs and advances for '${r.id}'.",
+                            suggestion: "",
+                        })
+                    }
+                    ok_off
+                } else {
+                    true
+                }
+
+                let split_w2_eq = if !woff2_bytes.is_empty() && !decoded_woff2_ttf.is_empty() {
+                    let w2_dir = shape_segments_any(woff2_bytes, segs, true).ok() ?? []
+                    let w2_rel = shape_segments_any(decoded_woff2_ttf, segs, true).ok() ?? []
+                    let eq = !split_on.is_empty() && split_on == w2_dir && split_on == w2_rel
+                    if !eq {
+                        shaping_equal = false
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "TTF_WOFF2_SHAPING_MISMATCH",
+                            rule_id: r.id.clone(),
+                            field: "woff2",
+                            message: "Multi-segment shaping output differed between TTF and WOFF2 for '${r.id}'.",
+                            suggestion: "",
+                        })
+                    }
+                    eq
+                } else {
+                    true
+                }
+
+                if !r.enabled {
+                    let other_hit = false
+                    for seg in segs {
+                        for u in active_units {
+                            if !u.is_empty() && seg.contains(u) {
+                                other_hit = true
+                                break
+                            }
+                        }
+                        if other_hit { break }
+                    }
+                    if !other_hit && split_on != split_off {
+                        diags.push(bglyph.model.Diagnostic {
+                            severity: .Error,
+                            code: "DISABLED_RULE_FIRED",
+                            rule_id: r.id.clone(),
+                            field: "enabled",
+                            message: "Disabled composition rule '${r.id}' unexpectedly modified shaping output.",
+                            suggestion: "",
+                        })
+                    }
+                    continue
+                }
+
+                // Check every segment that is supposed to substitute actually fired
+                let all_required_fired = true
+                for si in 0..segs.len() {
+                    let must_fire = match comp {
+                        .Slices { .. } => true,
+                        .Overlay { .. } => true,
+                        .Reveal { advance_adjust_em, .. } => {
+                            let is_last = si + 1 == segs.len()
+                            let has_adj = si < advance_adjust_em.len() && std.f64.abs(advance_adjust_em[si].val()) > 0.0000001
+                            is_last || has_adj
+                        },
+                    }
+                    if must_fire {
+                        if si >= split_on.len() || si >= split_off.len() || split_on[si] == split_off[si] {
+                            all_required_fired = false
+                        }
+                    } else if si < split_on.len() && si < split_off.len() && split_on[si] != split_off[si] {
+                        // Unadjusted leading segment in reveal should remain unmodified unless shared by another rule
+                    }
+                }
+                if !all_required_fired {
+                    shaping_equal = false
+                    diags.push(bglyph.model.Diagnostic {
+                        severity: .Error,
+                        code: "RULE_DID_NOT_FIRE",
+                        rule_id: r.id.clone(),
+                        field: "output.composition.segments",
+                        message: "One or more required segment substitutions in '${r.id}' did not fire.",
+                        suggestion: "",
+                    })
+                } else {
+                    rules_verified_count += 1
+                }
+
+                // Measure isolated shape preservation & isolated advance delta separately per segment
+                let iso_bg: u32 = match comp {
+                    .Reveal { ink_color, .. } => if bglyph.model.parse_opaque_hex_rgb(ink_color) is .Some(pair) {
+                        pair.1
+                    } else {
+                        0xFFFFFFu32
+                    },
+                    _ => 0xFFFFFFu32,
+                }
+                let iso_fg = contrasting_fg_for_bg(iso_bg)
+                let iso_shape_eq: Vec<bool> = Vec.with_capacity(segs.len())
+                let iso_ink_diff: Vec<u64> = Vec.with_capacity(segs.len())
+                let iso_adv_eq: Vec<bool> = Vec.with_capacity(segs.len())
+                let iso_adv_delta: Vec<i32> = Vec.with_capacity(segs.len())
+
+                for si in 0..segs.len() {
+                    let seg_s = segs[si].clone()
+                    let d_adv = if si < split_on.len() { sum_shaped_advances(split_on[si]) } else { 0 }
+                    let b_adv = if !base_bytes.is_empty() {
+                        if shape_font_any(base_bytes, seg_s.clone(), true) is .Ok(bsh) {
+                            sum_shaped_advances(bsh)
+                        } else {
+                            d_adv
+                        }
+                    } else if si < split_off.len() {
+                        sum_shaped_advances(split_off[si])
+                    } else {
+                        d_adv
+                    }
+                    let delta = d_adv - b_adv
+                    iso_adv_delta.push(delta)
+                    iso_adv_eq.push(delta == 0)
+
+                    if !base_bytes.is_empty() {
+                        match (
+                            render_segments_zoom_any_rgba(ttf_bytes, [seg_s.clone()], 128, true, iso_bg, iso_fg, .None),
+                            render_segments_zoom_any_rgba(base_bytes, [seg_s], 128, true, iso_bg, iso_fg, .None),
+                        ) {
+                            (.Ok(d_bmp), .Ok(b_bmp)) => {
+                                let px_d = count_same_origin_ink_diff_pixels(d_bmp, b_bmp, iso_bg)
+                                iso_ink_diff.push(px_d)
+                                iso_shape_eq.push(px_d == 0)
+                            },
+                            _ => {
+                                iso_ink_diff.push(0)
+                                iso_shape_eq.push(false)
+                            },
+                        }
+                    } else {
+                        iso_ink_diff.push(0)
+                        iso_shape_eq.push(false)
+                    }
+                }
+
+                // Mode-specific rendered verification on actual reloaded TTF (and WOFF2)
+                let effect_ok = false
+                let metric_px: u64 = 0
+                match comp {
+                    .Slices { .. } => {
+                        let pos_adv_ok = true
+                        for si in 0..split_on.len() {
+                            if sum_shaped_advances(split_on[si]) <= 0 {
+                                pos_adv_ok = false
+                            }
+                        }
+                        if render_segments_zoom_any_rgba(ttf_bytes, segs, 128, true, 0xFFFFFF, 0x000000, .None) is .Ok(bmp_split) {
+                            metric_px = count_non_bg_rgba_pixels(bmp_split, 0xFFFFFF)
+                            let w2_render_ok = if !woff2_bytes.is_empty() {
+                                if render_segments_zoom_any_rgba(woff2_bytes, segs, 128, true, 0xFFFFFF, 0x000000, .None) is .Ok(w2_bmp) {
+                                    count_differing_rgba_pixels(bmp_split, w2_bmp) == 0
+                                } else { false }
+                            } else { true }
+                            effect_ok = pos_adv_ok && metric_px > 0 && w2_render_ok
+                        }
+                        if !effect_ok {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "COMPOSITION_RENDER_VERIFY_FAILED",
+                                rule_id: r.id.clone(),
+                                field: "output.composition",
+                                message: "Image slices rule '${r.id}' failed split-run rendered verification.",
+                                suggestion: "",
+                            })
+                        }
+                    },
+                    .Overlay { .. } => {
+                        let adv0 = if split_on.len() > 0 { sum_shaped_advances(split_on[0]) } else { 0 }
+                        let adv1 = if split_on.len() > 1 { sum_shaped_advances(split_on[1]) } else { 0 }
+                        match (
+                            render_segments_zoom_any_rgba(ttf_bytes, [segs[0].clone()], 128, true, 0xFFFFFF, 0x000000, .None),
+                            render_segments_zoom_any_rgba(ttf_bytes, [segs[1].clone()], 128, true, 0xFFFFFF, 0x000000, .None),
+                            render_segments_zoom_any_rgba(ttf_bytes, segs, 128, true, 0xFFFFFF, 0x000000, .None),
+                        ) {
+                            (.Ok(b0), .Ok(b1), .Ok(b_both)) => {
+                                let ink0 = count_dark_rgba_pixels(b0, 220)
+                                let ink1 = count_dark_rgba_pixels(b1, 220)
+                                let ink_both = count_dark_rgba_pixels(b_both, 220)
+                                metric_px = count_same_origin_ink_diff_pixels(b_both, b0, 0xFFFFFF)
+                                let w2_render_ok = if !woff2_bytes.is_empty() {
+                                    if render_segments_zoom_any_rgba(woff2_bytes, segs, 128, true, 0xFFFFFF, 0x000000, .None) is .Ok(w2_bmp) {
+                                        count_differing_rgba_pixels(b_both, w2_bmp) == 0
+                                    } else { false }
+                                } else { true }
+                                effect_ok = adv0 > 0 && adv1 > 0 && ink0 > 0 && ink1 > 0 && ink_both > ink0 && metric_px > 0 && w2_render_ok
+                            },
+                            _ => { effect_ok = false },
+                        }
+                        if !effect_ok {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "COMPOSITION_RENDER_VERIFY_FAILED",
+                                rule_id: r.id.clone(),
+                                field: "output.composition",
+                                message: "Pattern overlay rule '${r.id}' failed 2-plane superimposed rendered verification.",
+                                suggestion: "",
+                            })
+                        }
+                    },
+                    .Reveal { center_em, width_em, .. } => {
+                        let has_colr_tables = if reloaded_ttf_opt is .Some(rt) {
+                            rt.has_colr && rt.has_cpal && rt.colr_incompatible_reason.is_none()
+                        } else { false }
+                        let iso_all_preserved = true
+                        for eq_b in iso_shape_eq {
+                            if !eq_b { iso_all_preserved = false }
+                        }
+                        let zw = std.f64.max(width_em.val() * 2.5, 0.06)
+                        let zoom_em_px = std.num.clamp<u32>(std.f64.floor(768.0 / zw).to_u32(), 256, 2560)
+                        let zvp = bglyph.platform.ZoomCropViewport.new(
+                            center_em[0].val(),
+                            center_em[1].val(),
+                            zw,
+                            zw,
+                        )
+                        if no_stencil_ctrl_opt is .Some(ctrl_ttf) {
+                            match (
+                                render_segments_zoom_any_rgba(ttf_bytes, segs, zoom_em_px, true, iso_bg, iso_fg, .Some(zvp)),
+                                render_segments_zoom_any_rgba(ctrl_ttf, segs, zoom_em_px, true, iso_bg, iso_fg, .Some(zvp)),
+                            ) {
+                                (.Ok(z_reveal), .Ok(z_ctrl)) => {
+                                    metric_px = count_differing_rgba_pixels(z_reveal, z_ctrl)
+                                    let w2_render_ok = if !woff2_bytes.is_empty() {
+                                        if render_segments_zoom_any_rgba(woff2_bytes, segs, zoom_em_px, true, iso_bg, iso_fg, .Some(zvp)) is .Ok(w2_z) {
+                                            count_differing_rgba_pixels(z_reveal, w2_z) == 0
+                                        } else { false }
+                                    } else { true }
+                                    effect_ok = has_colr_tables && iso_all_preserved && metric_px > 0 && w2_render_ok
+                                },
+                                _ => { effect_ok = false },
+                            }
+                        }
+                        if !effect_ok {
+                            diags.push(bglyph.model.Diagnostic {
+                                severity: .Error,
+                                code: "COMPOSITION_RENDER_VERIFY_FAILED",
+                                rule_id: r.id.clone(),
+                                field: "output.composition",
+                                message: "In-glyph reveal rule '${r.id}' failed COLR/CPAL isolated-glyph or high-DPI stencil verification (stencil diff = $metric_px px).",
+                                suggestion: "Ensure centerEm overlaps a dark stroke of a preceding character.",
+                            })
+                        }
+                    },
+                }
+
+                composition_checks.push(CompositionRuleCheck {
+                    rule_id: r.id.clone(),
+                    mode: mode_name,
+                    segments: move segs,
+                    split_ttf_woff2_equal: split_w2_eq,
+                    liga_off_restores_base: liga_off_ok,
+                    isolated_shape_identical: move iso_shape_eq,
+                    isolated_ink_diff_px: move iso_ink_diff,
+                    isolated_advance_identical: move iso_adv_eq,
+                    isolated_advance_delta_units: move iso_adv_delta,
+                    rendered_effect_verified: effect_ok,
+                    rendered_metric_px: metric_px,
+                })
+                continue
+            }
+
             let ttf_on = match shape_font_any(ttf_bytes, r.input, true) {
                 .Ok(v) => v,
                 .Err(msg) => {
@@ -1074,41 +1857,67 @@ pub fn verify_built_fonts_with_passphrases(
             hb_checked = true
             for r in proj.rules {
                 if !r.enabled || r.input.is_empty() || r.input.contains("\n") { continue }
-                let cmd_on = std.sys.Command {
-                    args: ["--no-glyph-names", ttf_path.clone(), r.input.clone()],
-                    ..std.sys.command(hb_bin)
+                let hb_targets: Vec<str> = if r.output is .Image { composition: .Some(comp), .. } {
+                    match comp {
+                        .Slices { segments, .. } => segments.clone(),
+                        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+                        .Reveal { segments, advance_adjust_em, .. } => {
+                            let req: Vec<str> = []
+                            for si in 0..segments.len() {
+                                let is_last = si + 1 == segments.len()
+                                let has_adj = si < advance_adjust_em.len() && std.f64.abs(advance_adjust_em[si].val()) > 0.0000001
+                                if is_last || has_adj {
+                                    req.push(segments[si].clone())
+                                }
+                            }
+                            req
+                        },
+                    }
+                } else {
+                    [r.input.clone()]
                 }
-                let cmd_off = std.sys.Command {
-                    args: ["--no-glyph-names", "--features=-liga", ttf_path.clone(), r.input.clone()],
-                    ..std.sys.command(hb_bin)
-                }
-                let out_on: Option<std.sys.Output> = try std.sys.Process.run(cmd_on)
-                let out_off: Option<std.sys.Output> = try std.sys.Process.run(cmd_off)
-                match (out_on, out_off) {
-                    (.Some(on_res), .Some(off_res)) => {
-                        if on_res.stdout.trim().is_empty() || on_res.stdout == off_res.stdout {
+
+                let rule_hb_ok = true
+                for target_s in hb_targets {
+                    let cmd_on = std.sys.Command {
+                        args: ["--no-glyph-names", ttf_path.clone(), target_s.clone()],
+                        ..std.sys.command(hb_bin)
+                    }
+                    let cmd_off = std.sys.Command {
+                        args: ["--no-glyph-names", "--features=-liga", ttf_path.clone(), target_s.clone()],
+                        ..std.sys.command(hb_bin)
+                    }
+                    let out_on: Option<std.sys.Output> = try std.sys.Process.run(cmd_on)
+                    let out_off: Option<std.sys.Output> = try std.sys.Process.run(cmd_off)
+                    match (out_on, out_off) {
+                        (.Some(on_res), .Some(off_res)) => {
+                            if on_res.stdout.trim().is_empty() || on_res.stdout == off_res.stdout {
+                                rule_hb_ok = false
+                                diags.push(bglyph.model.Diagnostic {
+                                    severity: .Error,
+                                    code: "HARFBUZZ_RULE_DID_NOT_FIRE",
+                                    rule_id: r.id.clone(),
+                                    field: "input",
+                                    message: "HarfBuzz hb-shape produced empty or identical GIDs with liga=on and liga=off for '$target_s'.",
+                                    suggestion: "",
+                                })
+                            }
+                        },
+                        _ => {
+                            rule_hb_ok = false
                             diags.push(bglyph.model.Diagnostic {
                                 severity: .Error,
-                                code: "HARFBUZZ_RULE_DID_NOT_FIRE",
+                                code: "HARFBUZZ_EXEC_FAILED",
                                 rule_id: r.id.clone(),
-                                field: "input",
-                                message: "HarfBuzz hb-shape produced empty or identical GIDs with liga=on and liga=off for '${r.input}'.",
+                                field: "hb-shape",
+                                message: "HarfBuzz hb-shape failed or exited with non-zero status on '$target_s'.",
                                 suggestion: "",
                             })
-                        } else {
-                            hb_checked_count += 1
-                        }
-                    },
-                    _ => {
-                        diags.push(bglyph.model.Diagnostic {
-                            severity: .Error,
-                            code: "HARFBUZZ_EXEC_FAILED",
-                            rule_id: r.id.clone(),
-                            field: "hb-shape",
-                            message: "HarfBuzz hb-shape failed or exited with non-zero status on '${r.input}'.",
-                            suggestion: "",
-                        })
-                    },
+                        },
+                    }
+                }
+                if rule_hb_ok && !hb_targets.is_empty() {
+                    hb_checked_count += 1
                 }
             }
         }
@@ -1328,6 +2137,8 @@ pub fn verify_built_fonts_with_passphrases(
         harfbuzz_checked_count: hb_checked_count,
         ots_checked,
         qr_checks: move qr_checks,
+        composition_checks: move composition_checks,
+        rule_plans: move rule_plans,
         diagnostics: move diags,
     }
 }

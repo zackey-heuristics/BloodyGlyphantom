@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BloodyGlyphantom — Pure-CSS Multi-Run Composition Font Comparison (Zero JS)</title>
+  <style>
+    /*
+     * Pure-CSS @font-face comparison page (ZERO JavaScript!).
+     * Build the sample fonts before opening this page:
+     *   bglyph build examples/01-slices.json --out examples/composition-browser/fonts/slices
+     *   bglyph build examples/02-overlay.json --out examples/composition-browser/fonts/overlay
+     *   bglyph build examples/03-reveal.json --out examples/composition-browser/fonts/reveal
+     *   bglyph build examples/04-etch.json --out examples/composition-browser/fonts/etch
+     *   bglyph build examples/05-custom-keyhole.json --out examples/composition-browser/fonts/keyhole
+     *   bglyph init /tmp/std_cmp && ... (or compare natural vs forced-box spans below)
+     */
+    @font-face {
+      font-family: "BG-Slices";
+      src: url("./fonts/slices/CompositionSlices.woff2") format("woff2"),
+           url("./fonts/slices/CompositionSlices.ttf") format("truetype");
+      font-display: block;
+    }
+    @font-face {
+      font-family: "BG-Overlay";
+      src: url("./fonts/overlay/CompositionOverlay.woff2") format("woff2"),
+           url("./fonts/overlay/CompositionOverlay.ttf") format("truetype");
+      font-display: block;
+    }
+    @font-face {
+      font-family: "BG-Reveal";
+      src: url("./fonts/reveal/CompositionReveal.woff2") format("woff2"),
+           url("./fonts/reveal/CompositionReveal.ttf") format("truetype");
+      font-display: block;
+    }
+    @font-face {
+      font-family: "BG-Etch";
+      src: url("./fonts/etch/CompositionEtch.woff2") format("woff2"),
+           url("./fonts/etch/CompositionEtch.ttf") format("truetype");
+      font-display: block;
+    }
+    @font-face {
+      font-family: "BG-Keyhole";
+      src: url("./fonts/keyhole/CompositionKeyholeSuite.woff2") format("woff2"),
+           url("./fonts/keyhole/CompositionKeyholeSuite.ttf") format("truetype");
+      font-display: block;
+    }
+    @font-face {
+      font-family: "BG-StandardLiga";
+      src: url("./fonts/standard/StandardTapeLiga.woff2") format("woff2"),
+           url("./fonts/standard/StandardTapeLiga.ttf") format("truetype");
+      font-display: block;
+    }
+
+    :root {
+      --page-bg: #f6f4ef;
+      --card-bg: #ffffff;
+      --border: #dfdAD0;
+      --ink: #1a181c;
+      --muted: #655e69;
+      --crimson: #b41e3a;
+      --stage-bg: #ffffff;
+      --stage-fg: #000000;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 64px;
+      background: var(--page-bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "BIZ UDPGothic", sans-serif;
+      line-height: 1.55;
+    }
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      font-size: 1.45rem;
+      margin: 0 0 6px;
+    }
+    .lead {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    /* Pure-CSS Radio Background Switcher (Zero JS) */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 22px;
+      position: sticky;
+      top: 10px;
+      z-index: 10;
+    }
+    .toolbar strong {
+      font-size: 0.85rem;
+      margin-right: 4px;
+    }
+    .toolbar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.84rem;
+      padding: 5px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+      background: #faf9f6;
+    }
+    body:has(#bg-white:checked) { --stage-bg: #ffffff; --stage-fg: #000000; }
+    body:has(#bg-paper:checked) { --stage-bg: #faf7f2; --stage-fg: #201922; }
+    body:has(#bg-gray:checked)  { --stage-bg: #888888; --stage-fg: #000000; }
+    body:has(#bg-dark:checked)  { --stage-bg: #181a1f; --stage-fg: #f4f6fa; }
+    body:has(#liga-off:checked) .specimen,
+    body:has(#liga-off:checked) .zoom-glyphs {
+      font-variant-ligatures: none;
+      font-feature-settings: "liga" 0;
+    }
+
+    section.card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 22px;
+    }
+    section.card h2 {
+      margin: 0 0 6px;
+      font-size: 1.12rem;
+    }
+    section.card p.desc {
+      margin: 0 0 14px;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 12px;
+    }
+    .cell {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 14px;
+      background: var(--stage-bg);
+      color: var(--stage-fg);
+      overflow-x: auto;
+    }
+    .cell .cap {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      opacity: 0.72;
+      margin-bottom: 6px;
+      display: block;
+    }
+    .specimen {
+      font-size: 42px;
+      line-height: 1.35;
+      font-variant-ligatures: common-ligatures;
+      font-feature-settings: "liga" 1;
+      white-space: nowrap;
+    }
+    /* Intentional multi-box boundary: forces independent OpenType shaping runs in every browser engine,
+       and white-space: pre preserves literal trailing ASCII spaces such as <span>最後 </span>! */
+    .split-runs > span {
+      display: inline-block;
+      white-space: pre;
+    }
+
+    .f-slices  { font-family: "BG-Slices", sans-serif; }
+    .f-overlay { font-family: "BG-Overlay", sans-serif; }
+    .f-reveal  { font-family: "BG-Reveal", sans-serif; }
+    .f-etch    { font-family: "BG-Etch", sans-serif; }
+    .f-keyhole { font-family: "BG-Keyhole", sans-serif; }
+    .f-std     { font-family: "BG-StandardLiga", sans-serif; }
+
+    /* Pure-CSS Vector High-DPI Zoom Crop Window (1em = 1600px, centered on "最" horizontal stroke!) */
+    .zoom-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-top: 14px;
+    }
+    .zoom-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      background: #faf9f6;
+      color: var(--ink);
+    }
+    .zoom-card .cap {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+      display: block;
+    }
+    .zoom-viewport {
+      width: 240px;
+      height: 180px;
+      overflow: hidden;
+      position: relative;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--stage-bg);
+      color: var(--stage-fg);
+    }
+    .zoom-glyphs {
+      position: absolute;
+      /* Center (0.9453em, 0.4316em above baseline) inside 240x180 viewport at 1600px/em */
+      font-size: 1600px;
+      line-height: 1;
+      left: calc(120px - 0.9453125em);
+      top: calc(90px - (0.88em - 0.431640625em));
+      white-space: pre;
+      font-variant-ligatures: common-ligatures;
+      font-feature-settings: "liga" 1;
+    }
+    /* Space-insertion false-positive shifts "通報" right by +0.5em ASCII space advance onto "後" (~1.445em) */
+    .zoom-glyphs.zoom-space-fp {
+      left: calc(120px - 1.4453125em);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>BloodyGlyphantom — 純 CSS `@font-face` 複数区間合成比較ページ（JavaScript 不使用）</h1>
+      <p class="lead">
+        自然な単一文字列と、<code>display: inline-block</code> の別 <code>&lt;span&gt;</code> ボックスで強制的に run を分割した文字列、単独区間、近似語・誤反応を、フォント単体（TTF / WOFF2）の描画のみで比較します。
+      </p>
+    </header>
+
+    <div class="toolbar">
+      <strong>検証背景 (CSSのみ):</strong>
+      <label><input type="radio" name="bg" id="bg-white" checked /> 純白 <code>#FFFFFF</code></label>
+      <label><input type="radio" name="bg" id="bg-paper" /> GUI明背景 <code>#FAF7F2</code></label>
+      <label><input type="radio" name="bg" id="bg-gray" /> 灰色 <code>#888888</code></label>
+      <label><input type="radio" name="bg" id="bg-dark" /> 暗色 <code>#181A1F</code></label>
+      <strong style="margin-left:10px;">OpenType liga:</strong>
+      <label><input type="radio" name="liga" id="liga-on" checked /> <code>liga=1</code></label>
+      <label><input type="radio" name="liga" id="liga-off" /> <code>liga=0</code>（元字形・送り幅復元）</label>
+    </div>
+
+    <section class="card">
+      <h2>対照：従来の通常合字（Standard ligature）</h2>
+      <p class="desc">単一 run ではカセット画像に置換されますが、強制的に <code>最後｜の｜通報</code> を別ボックスへ分割すると発火しません。</p>
+      <div class="grid">
+        <div class="cell">
+          <span class="cap">自然文字列: 最後の通報</span>
+          <div class="specimen f-std">最後の通報</div>
+        </div>
+        <div class="cell">
+          <span class="cap">強制3ボックス分割: &lt;span&gt;最後&lt;/span&gt;&lt;span&gt;の&lt;/span&gt;&lt;span&gt;通報&lt;/span&gt;</span>
+          <div class="specimen f-std split-runs"><span>最後</span><span>の</span><span>通報</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>① 画像を分割して並べる（Image slices — <code>01-slices.json</code>）</h2>
+      <p class="desc">3 区間が独立にシェープされても隣り合う断片が 1 枚のカセットになります。一方、単独の「の」や一般文「私の名前」にも中央断片が出る副作用を確認できます。</p>
+      <div class="grid">
+        <div class="cell">
+          <span class="cap">自然文字列: 最後の通報</span>
+          <div class="specimen f-slices">最後の通報</div>
+        </div>
+        <div class="cell">
+          <span class="cap">強制3ボックス分割: 最後｜の｜通報</span>
+          <div class="specimen f-slices split-runs"><span>最後</span><span>の</span><span>通報</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">単独区間: 「最後」 / 「の」 / 「通報」</span>
+          <div class="specimen f-slices split-runs"><span>最後</span> <span>の</span> <span>通報</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">一般文への副作用: 私の名前</span>
+          <div class="specimen f-slices">私の名前</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>② 模様を重ねる（Pattern overlay — <code>02-overlay.json</code>）</h2>
+      <p class="desc">各区間単独では被覆率 50% の点模様のみが見え、<code>旧市庁舎｜B2</code> が隣り合うと「031」が浮かびます。</p>
+      <div class="grid">
+        <div class="cell">
+          <span class="cap">自然文字列: 旧市庁舎B2</span>
+          <div class="specimen f-overlay">旧市庁舎B2</div>
+        </div>
+        <div class="cell">
+          <span class="cap">強制2ボックス分割: 旧市庁舎｜B2</span>
+          <div class="specimen f-overlay split-runs"><span>旧市庁舎</span><span>B2</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">単層1: 旧市庁舎 / 単層2: B2</span>
+          <div class="specimen f-overlay split-runs"><span>旧市庁舎</span> &nbsp;&nbsp; <span>B2</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">比較: 旧市庁舎B3 / 旧市庁舎 B2 / B2旧市庁舎</span>
+          <div class="specimen f-overlay" style="font-size:28px;">旧市庁舎B3 / 旧市庁舎 B2 / B2旧市庁舎</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>③ 文字の中に絵を浮かべる（In-glyph reveal — <code>03-reveal.json</code> &amp; <code>04-etch.json</code>）</h2>
+      <p class="desc"><code>#FFFFFF</code> 背景上では各単独区間は元書体と同じ字形に見え、そろったときだけ「最」の黒い横画（および <code>■REC</code> の <code>■</code>）の中に白いカセットが浮かびます。灰色・暗色背景に切り替えると固定色マスク自体が露出することも確認できます。</p>
+      <div class="grid">
+        <div class="cell">
+          <span class="cap">強制分割: 最後｜の｜通報</span>
+          <div class="specimen f-reveal split-runs"><span>最後</span><span>の</span><span>通報</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">単独: 最後 / の / 通報</span>
+          <div class="specimen f-reveal split-runs"><span>最後</span>&nbsp;<span>の</span>&nbsp;<span>通報</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">近似語: 最後を通報 / 最初の通報 / 最後の通信</span>
+          <div class="specimen f-reveal" style="font-size:26px;">最後を通報 / 最初の通報 / 最後の通信</div>
+        </div>
+        <div class="cell">
+          <span class="cap">詰めなし (04-etch): ■｜REC / □｜REC / ●｜REC</span>
+          <div class="specimen f-etch split-runs" style="font-size:34px;"><span>■</span><span>REC</span> &nbsp; <span>□</span><span>REC</span> &nbsp; <span>●</span><span>REC</span></div>
+        </div>
+      </div>
+
+      <div class="zoom-row">
+        <div class="zoom-card">
+          <span class="cap">ベクタ高倍率拡大 (1600px/em): 最後｜の｜通報（「最」の横画にカセット）</span>
+          <div class="zoom-viewport">
+            <div class="zoom-glyphs f-reveal split-runs"><span>最後</span><span>の</span><span>通報</span></div>
+          </div>
+        </div>
+        <div class="zoom-card">
+          <span class="cap">対照拡大: 最後｜を｜通報（「を」は詰めなし→黒画から外れる）</span>
+          <div class="zoom-viewport">
+            <div class="zoom-glyphs f-reveal split-runs"><span>最後</span><span>を</span><span>通報</span></div>
+          </div>
+        </div>
+        <div class="zoom-card">
+          <span class="cap">誤反応例拡大: 最後 ｜の｜通報（半角空白挿入→「後」の中画に重なる）</span>
+          <div class="zoom-viewport">
+            <div class="zoom-glyphs zoom-space-fp f-reveal split-runs"><span>最後 </span><span>の</span><span>通報</span></div>
+          </div>
+        </div>
+        <div class="zoom-card">
+          <span class="cap">末尾分割例: 最後｜の｜通｜報（「通報」自体が割れると不発）</span>
+          <div class="zoom-viewport">
+            <div class="zoom-glyphs f-reveal split-runs"><span>最後</span><span>の</span><span>通</span><span>報</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>カスタム画像・トリガー実演（<code>05-custom-keyhole.json</code> — 鍵穴図版＋3方式＋QR混在）</h2>
+      <p class="desc">任意の自作 PNG（<code>assets/keyhole.png</code>）と任意のトリガーで 3 方式と QR ルールを 1 フォントに共存させた例です。</p>
+      <div class="grid">
+        <div class="cell">
+          <span class="cap">① 分割: 地下室｜の｜扉</span>
+          <div class="specimen f-keyhole split-runs"><span>地下室</span><span>の</span><span>扉</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">② 重ね模様 (dark-on-light): 管理室｜K7</span>
+          <div class="specimen f-keyhole split-runs"><span>管理室</span><span>K7</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">③ 文字内絵: ◆｜LOCK vs ◇｜LOCK</span>
+          <div class="specimen f-keyhole split-runs"><span>◆</span><span>LOCK</span> &nbsp; <span>◇</span><span>LOCK</span></div>
+        </div>
+        <div class="cell">
+          <span class="cap">QR 共存: 第七保管庫</span>
+          <div class="specimen f-keyhole">第七保管庫</div>
+        </div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

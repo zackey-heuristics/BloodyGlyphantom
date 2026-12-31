@@ -604,7 +604,7 @@ pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs {
         let d0 = kanji_digits[idx % 10]
         let trig = "記録$d3$d2$d1$d0号"
         let out: bglyph.model.RuleOutput = if idx % 25 == 0 {
-            .Image { path: "assets/plan.png", threshold: (120 + (idx % 60)).to_u8(), extra_json: [] }
+            .Image { path: "assets/plan.png", threshold: (120 + (idx % 60)).to_u8(), composition: .None, extra_json: [] }
         } else if idx % 10 == 0 {
             .Qr { value: "https://example.com/archive/$idx", ecc: .M, extra_json: [] }
         } else if idx % 4 == 0 {
@@ -674,6 +674,7 @@ priv fn step_async_turn_and_settle(
     if !await_preview || !s.preview_computing {
         s.pending_main_bitmap = .None
         s.pending_base_bitmap = .None
+        s.pending_zoom_bitmap = .None
         return (ui_frame_ns, ui_frame_ns)
     }
 
@@ -682,6 +683,7 @@ priv fn step_async_turn_and_settle(
         if bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0) {
             s.pending_main_bitmap = .None
             s.pending_base_bitmap = .None
+            s.pending_zoom_bitmap = .None
             scene.invalidate()
             let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
         }
@@ -1043,12 +1045,209 @@ pub fn main() -> u8 {
         let att_none = generate_attachment_bench_project(bench_root.clone(), "none", 0, 0)
         let att_multi = generate_attachment_bench_project(bench_root.clone(), "multi12", 12, 0)
         let att_large = generate_attachment_bench_project(bench_root.clone(), "large8mb", 3, 8_388_608)
-        let att_prot = generate_protected_attachment_bench_project(bench_root)
+        let att_prot = generate_protected_attachment_bench_project(bench_root.clone())
+        let comp_proj = generate_composition_bench_project(bench_root)
 
         run_attachment_comparison_suite(att_none, "25 Rules / No Attachments (0 files)")
         run_attachment_comparison_suite(att_multi, "25 Rules / Multiple Attachments (12 files)")
         run_attachment_comparison_suite(att_large, "25 Rules / Large Attachment (3 files + 8 MiB WAV)")
         run_protected_attachment_bench_suite(att_prot)
+        run_composition_bench_suite(comp_proj)
         0
+    }
+}
+
+priv fn generate_composition_bench_project(base_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let proj_dir = bglyph.model.host_join(base_dir, "comp_bench_v3")
+    let proj_path = generate_benchmark_project(proj_dir, 25)
+    let real_dir = bglyph.model.project_dir_of(proj_path.clone())
+    let txt = (try std.sys.Fs.read_text(proj_path.clone())).ok() ?? ""
+    let .Ok(proj) = bglyph.model.parse_project_json(txt, proj_path.clone(), .En) else {
+        return proj_path
+    }
+    proj.schema_version = 3
+    proj.rules.push(bglyph.model.Rule {
+        id: "comp_slices",
+        enabled: true,
+        input: "地下室の扉",
+        output: .Image {
+            path: "assets/plan.png",
+            threshold: 144,
+            composition: .Some(.Slices {
+                segments: ["地下室", "の", "扉"],
+                weights: .Some([
+                    bglyph.model.FiniteF64.from_f64(34.0),
+                    bglyph.model.FiniteF64.from_f64(32.0),
+                    bglyph.model.FiniteF64.from_f64(34.0),
+                ]),
+                extra_json: [],
+            }),
+            extra_json: [],
+        },
+        extra_json: [],
+    })
+    proj.rules.push(bglyph.model.Rule {
+        id: "comp_overlay",
+        enabled: true,
+        input: "管理室B2",
+        output: .Image {
+            path: "assets/plan.png",
+            threshold: 144,
+            composition: .Some(.Overlay {
+                segments: ["管理室", "B2"],
+                seed: 217015,
+                polarity: .LightOnDark,
+                width_em: .Some(bglyph.model.FiniteF64.from_f64(1.875)),
+                extra_json: [],
+            }),
+            extra_json: [],
+        },
+        extra_json: [],
+    })
+    proj.rules.push(bglyph.model.Rule {
+        id: "comp_reveal",
+        enabled: true,
+        input: "最後の通報",
+        output: .Image {
+            path: "assets/plan.png",
+            threshold: 144,
+            composition: .Some(.Reveal {
+                segments: ["最後", "の", "通報"],
+                advance_adjust_em: [
+                    bglyph.model.FiniteF64.from_f64(-0.0625),
+                    bglyph.model.FiniteF64.from_f64(-0.0625),
+                    bglyph.model.FiniteF64.from_f64(0.0),
+                ],
+                center_em: [
+                    bglyph.model.FiniteF64.from_f64(0.9453125),
+                    bglyph.model.FiniteF64.from_f64(0.431640625),
+                ],
+                width_em: bglyph.model.FiniteF64.from_f64(0.046875),
+                ink_color: "#FFFFFF",
+                extra_json: [],
+            }),
+            extra_json: [],
+        },
+        extra_json: [],
+    })
+    let _ = real_dir
+    let _ = try std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(proj)))
+    proj_path
+}
+
+priv fn run_composition_bench_suite(proj_path: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bglyph.platform.PlatformSys,
+} {
+    write_out_str("\n=== SCHEMA v3 MULTI-SEGMENT COMPOSITION & HIGH-DPI ZOOM LOUPE BENCHMARK ===\n")
+
+    scope {
+        let mailbox = std.sync.Shared.new_mutex(bglyph.gui.WorkerMailbox.new())
+        let wake_ch = std.sync.Channel.new<u8>(1)
+        let wake_sink = wake_ch.sink()
+        let done_ch = std.sync.Channel.new<u8>(1)
+        let done_sink = done_ch.sink()
+
+        let shaper_cfg = bglyph.verify_font.resolve_shaper_env_config()
+        let worker_task = fork {
+            let mb_w = std.sync.Shared.share(mailbox)
+            defer std.sync.Shared.release_mutex(move mb_w)
+            bglyph.gui.run_worker_loop(shaper_cfg, mb_w, wake_ch, done_sink)
+        }
+
+        let s = bglyph.gui.init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        s.async_worker_active = true
+        let scene = ui.Scene.open<bglyph.gui.Msg>(256, 1280.0, 820.0)
+        scene.prefer(.Instant)
+        let fake_shell = ui.FakeShell {}
+        let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+        while s.preview_computing {
+            let _ = done_ch.recv_timeout(10_000_000_000)
+            let _ = bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0)
+            s.pending_main_bitmap = .None
+            s.pending_base_bitmap = .None
+            s.pending_zoom_bitmap = .None
+        }
+
+        let iters: u64 = 32
+        let reveal_idx = s.project.rules.len() - 1
+        let _ = step_async_turn_and_settle(mut s, .SelectRule { index: reveal_idx }, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+
+        // C1. Zoom pan / width / verification BG switches (MUST reuse compiled TTF: ttf_builds == 0, woff2_builds == 0!)
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        {
+            let ui_samples: Vec<u64> = Vec.with_capacity(iters)
+            let pv_samples: Vec<u64> = Vec.with_capacity(iters)
+            let bgs: [Option<u32>; 4] = [.Some(0xFFFFFF), .Some(0xFAF7F2), .Some(0x888888), .Some(0x181A1F)]
+            for i in 0..iters {
+                let msg: bglyph.gui.Msg = if (i % 2) == 0 {
+                    .SetPreviewBgPreset { rgb_opt: bgs[(i / 2) % 4] }
+                } else {
+                    .PanPreviewZoom { dx_em: if (i % 4) == 1 { 0.01 } else { -0.01 }, dy_em: 0.0 }
+                }
+                let (u_ns, p_ns) = step_async_turn_and_settle(mut s, move msg, mut scene, mut fake_shell, mailbox, wake_sink, done_ch, true)
+                ui_samples.push(u_ns)
+                pv_samples.push(p_ns)
+            }
+            let snap = s.perf_stats
+            print_stats_row(summarize_samples("C1. Zoom+BG change [UI]     ", ui_samples[0], move ui_samples, snap))
+            print_stats_row(summarize_samples("    Zoom+BG [2560px/em done]", pv_samples[0], move pv_samples, snap))
+        }
+
+        // C2. Reveal loupe drag burst (32 rapid drag events at 60Hz+ -> coalesced async compile + 2560px/em render, 0 WOFF2!)
+        bglyph.gui.reset_gui_perf_stats(mut s)
+        {
+            let burst_ui: Vec<u64> = Vec.with_capacity(iters)
+            let t_last: u64 = 0
+            for i in 0..iters {
+                let rx = 0.42f32 + (i.to_f32() * 0.005f32)
+                let (u_ns, _) = step_async_turn_and_settle(
+                    mut s,
+                    .DragRevealZoomLoupe { is_start: i == 0, ratio_x: rx, ratio_y: 0.50f32 },
+                    mut scene,
+                    mut fake_shell,
+                    mailbox,
+                    wake_sink,
+                    done_ch,
+                    false,
+                )
+                burst_ui.push(u_ns)
+                t_last = std.perf.now_ns()
+            }
+            while s.preview_computing {
+                let _ = done_ch.recv_timeout(10_000_000_000)
+                if bglyph.gui.pump_async_worker_mailbox(mut s, mailbox, wake_sink, 0) {
+                    s.pending_main_bitmap = .None
+                    s.pending_base_bitmap = .None
+                    s.pending_zoom_bitmap = .None
+                    scene.invalidate()
+                    let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, bglyph.gui.gui_draw)
+                }
+            }
+            let settle_ns = std.perf.now_ns() - t_last
+            print_stats_row(summarize_samples("C2. 32x Loupe Drag [UI/ev]  ", settle_ns, move burst_ui, s.perf_stats))
+        }
+
+        std.sync.Shared.with_mutex(mailbox) { mut mb =>
+            mb.shutdown = true
+            mb.pending_preview = .None
+            for ej in move std.mem.take(mut mb.pending_exports) {
+                ej.wipe()
+            }
+            mb.pending_disk_check = .None
+        }
+        wake_sink.close()
+        std.sync.Sink.release(move wake_sink)
+        let _ = worker_task.join_ok()
+        std.sync.Sink.release(move done_sink)
+        std.sync.Channel.release(move wake_ch)
+        std.sync.Channel.release(move done_ch)
+        std.sync.Shared.release_mutex(move mailbox)
     }
 }

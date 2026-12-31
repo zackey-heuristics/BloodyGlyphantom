@@ -266,14 +266,18 @@ fileInput.addEventListener("change", async () => {
 
 完全な動作実装は [`examples/browser-unlocker/index.html`](../examples/browser-unlocker/index.html) をそのまま参照・流用できます。
 
-### レシピ E：`bglyph-shaper.js` で OS・ブラウザ間の組版 run 分割差（日英混在・Chromium の漢字＋かな混在）を吸収する
+### レシピ E：`bglyph-shaper.js` で OS・ブラウザ間の組版 run 分割差（日英混在・漢字＋かな混在）を吸収する
 
-CSS の `@font-face` だけで表示トリガーを使う場合、ブラウザ内部の用字系分割（`RunSegmenter`）によって以下の制限が生じます。
+CSS の `@font-face` のみ、あるいはプレイヤーが OS のローカルテキストエディタに `.ttf` をインストールして使う場合、OS・ブラウザの組版エンジン（Script Itemizer / `RunSegmenter`）が GSUB 評価前に Unicode の用字系ごとに文字列を分割するため、以下の差が生じます。
 
-- `管理番号A-031` のような **日本語＋ASCII 英数字・空白・記号の混在** は、多くのブラウザで用字系境界ごとに別 run に分割されるため発火しません。
-- `あなたは誰ですか` のような **漢字＋ひらがな・カタカナ混在** は、Safari / Core Text では 1 区間として反応しますが、Chromium 系ブラウザ（Chrome / Edge の Blink）では漢字とかなが別 run に分割されるため発火しません。
+| トリガーの構成例 | macOS 単体（テキストエディット / Pages / Safari） | Chrome / Edge 単体（CSS `@font-face`） | Windows / Linux エディタ単体（メモ帳 / Word / GNOME / Kate / VS Code） | Web + `bglyph-shaper.js` |
+|---|---|---|---|---|
+| **単一用字系**（`旧市庁舎` / `あなたはだれですか` / `アーカイブ` / `warehouse`） | **○ 発火** | **○ 発火** | **○ 発火** | **○ 発火** |
+| **漢字＋かな混在**（`あなたは誰ですか`） | **○ 発火** | **✕ 不発**（Blink で分割） | **✕ 不発**（DirectWrite / Pango / Qt で分割） | **○ 発火** |
+| **日英・空白混在**（`管理番号A-031` / `管理番号Ａー０３１`） | **✕ 不発** | **✕ 不発** | **✕ 不発** | **○ 発火** |
 
-Web 物語ページに **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** を追加すると、同じ `.woff2`（または `.ttf`）の `cmap` / `GSUB` / `glyf` テーブルを JS 側で直接読み取り、**1 行を分割なしの単一 run として `GSUB` を適用**します。
+- **ローカルテキストエディタ配布時の指針：** Windows のメモ帳・Word（DirectWrite / Uniscribe）や Linux の GNOME Text Editor・Kate・LibreOffice（GTK/Pango・Qt）、Electron 系（VS Code・Obsidian）でも `Han`（漢字）と `Hiragana`／`Katakana`／`Latin` は別 run に分割されます。OS のテキストエディタ上で直接タイプさせる作品では、単一用字系のトリガー（漢字のみ・かなのみ・英数のみ）を選んでください。
+- **Web 物語ページでの統一解決策：** Web ページに **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyph-shaper.js)** を追加すると、同じ `.woff2`（または `.ttf`）の `cmap` / `GSUB` / `glyf` テーブルを JS 側で直接読み取り、**1 行を分割なしの単一 run として `GSUB` を適用**します。
 
 - **HTML / JS にトリガー語句を一切書かないためネタバレしません**（フォントバイナリ内の OpenType テーブルを直接評価します）。
 - **既存の書き出し済み `.woff2` / `.ttf` を作り直す必要はありません。**
@@ -310,6 +314,18 @@ Web 物語ページに **[`bglyph-shaper.js`](../examples/browser-unlocker/bglyp
 
 > [!NOTE]
 > `<input>` や `<textarea>` 要素の内部には HTML / `<svg>` を配置できず、日本語 IME 変換中に `.value` を直接書き換えると入力が崩れます。プレイヤーが打ち込む欄で単一 run 統一組版を使う場合は、上記 `shaper.bindInputPreview(inputEl, previewEl)` のように **入力欄のすぐ下に照合プレビュー枠（モニター表示枠）を並べる構成** にしてください。
+
+### レシピ F：純 CSS・フォント単体の複数区間合成（`slices` / `overlay` / `reveal`）と `bglyph-shaper.js` の使い分け
+
+漢字・かな混在（`最後の通報` → `最後 | の | 通報`）や日英混在（`旧市庁舎B2` → `旧市庁舎 | B2`）のように組版 run が分割される場面では、作品の配布形態に応じて次の 2 方式を使い分けられます。
+
+| 方式 | JavaScript | 全文一致時のみ発火か | `<textarea>` や OS エディタ直接入力 | 向いている用途 |
+|---|---|---|---|---|
+| **`bglyph-shaper.js`（レシピ E）** | 必要（外部依存ゼロの同梱 JS） | **はい**（1 行を単一 run として厳密に `GSUB` 評価。`COLR` v0 / `CPAL` v0 色レイヤー描画にも対応） | 隣接モニター枠（`bindInputPreview`）で対応 | Web 物語ページで一般文への副作用ゼロのまま `管理番号A-031` や `あなたは誰ですか` を全ブラウザ統一発火させたい場合 |
+| **Schema v3 複数区間画像合成（① `slices` / ② `overlay` / ③ `reveal`）** | **不要**（純 CSS `@font-face`・フォント単体） | **いいえ**（区間ごとの局所置換・配置の合成） | **そのまま対応**（`liga`・③は `COLR` v0 対応環境） | JS 無効ページ、フォントファイル単体配布、分割ボックス演出、文字の黒画の中に微細な絵を潜ませる演出（③ `reveal`） |
+
+- JS を 1 行も使わない純 CSS 比較ページのリファレンスとして [`examples/composition-browser/index.html`](../examples/composition-browser/index.html) を同梱しています（`bglyph-shaper.js` とは完全に分離しており、ブラウザ本来のシェーピングと `COLR` v0 描画を検証できます）。
+- ③ `reveal` を純 CSS で物語ページに載せる際は、要素の `background-color` をルールの `inkColor` と厳密に一致させ（例：`inkColor: "#FFFFFF"` なら `background: #ffffff; color: #111111;`）、`letter-spacing: 0` および `white-space: nowrap` を指定して字間や改行による位置ずれを防いでください。
 
 ---
 

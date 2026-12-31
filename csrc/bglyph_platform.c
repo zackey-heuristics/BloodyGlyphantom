@@ -433,17 +433,17 @@ int32_t bglyph_render_prepare_rgba(
     }
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat fg_comp[4] = {
-        ((fg_rgb >> 16) & 0xFF) / 255.0,
-        ((fg_rgb >> 8) & 0xFF) / 255.0,
-        (fg_rgb & 0xFF) / 255.0,
-        1.0
-    };
-    CGColorRef fg_color = CGColorCreate(cs, fg_comp);
+    CGFloat fg_r = ((fg_rgb >> 16) & 0xFF) / 255.0;
+    CGFloat fg_g = ((fg_rgb >> 8) & 0xFF) / 255.0;
+    CGFloat fg_b = (fg_rgb & 0xFF) / 255.0;
     int liga_val = liga_enabled ? 1 : 0;
     CFNumberRef liga_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &liga_val);
-    const void *keys[3] = { kCTFontAttributeName, kCTLigatureAttributeName, kCTForegroundColorAttributeName };
-    const void *vals[3] = { font, liga_num, fg_color };
+    const void *keys[3] = {
+        kCTFontAttributeName,
+        kCTLigatureAttributeName,
+        kCTForegroundColorFromContextAttributeName
+    };
+    const void *vals[3] = { font, liga_num, kCFBooleanTrue };
     CFDictionaryRef attrs = CFDictionaryCreate(
         kCFAllocatorDefault,
         keys,
@@ -466,13 +466,14 @@ int32_t bglyph_render_prepare_rgba(
     CTLineRef *lines = (CTLineRef *)calloc(max_lines, sizeof(CTLineRef));
     CGFloat *line_ascent = (CGFloat *)calloc(max_lines, sizeof(CGFloat));
     CGFloat *line_descent = (CGFloat *)calloc(max_lines, sizeof(CGFloat));
-    if (!lines || !line_ascent || !line_descent) {
+    CGFloat *line_left_overhang = (CGFloat *)calloc(max_lines, sizeof(CGFloat));
+    if (!lines || !line_ascent || !line_descent || !line_left_overhang) {
         free(lines);
         free(line_ascent);
         free(line_descent);
+        free(line_left_overhang);
         CFRelease(attrs);
         CFRelease(liga_num);
-        CGColorRelease(fg_color);
         CGColorSpaceRelease(cs);
         CFRelease(font);
         return -4;
@@ -501,9 +502,9 @@ int32_t bglyph_render_prepare_rgba(
                 free(lines);
                 free(line_ascent);
                 free(line_descent);
+                free(line_left_overhang);
                 CFRelease(attrs);
                 CFRelease(liga_num);
-                CGColorRelease(fg_color);
                 CGColorSpaceRelease(cs);
                 CFRelease(font);
                 return -2;
@@ -516,12 +517,13 @@ int32_t bglyph_render_prepare_rgba(
             CGFloat la = ascent, ld = descent, ll = leading;
             double adv_w = CTLineGetTypographicBounds(ct_line, &la, &ld, &ll);
             CGRect img_b = CTLineGetBoundsWithOptions(ct_line, 0);
+            CGFloat left_oh = img_b.origin.x < 0.0 ? ceil(-img_b.origin.x) : 0.0;
             CGFloat right_extent = (CGFloat)adv_w;
             if (img_b.origin.x + img_b.size.width > right_extent) {
                 right_extent = img_b.origin.x + img_b.size.width;
             }
-            if (right_extent > max_width) {
-                max_width = right_extent;
+            if (left_oh + right_extent > max_width) {
+                max_width = left_oh + right_extent;
             }
             if (la < ascent) la = ascent;
             if (ld < descent) ld = descent;
@@ -534,6 +536,7 @@ int32_t bglyph_render_prepare_rgba(
             lines[line_count] = ct_line;
             line_ascent[line_count] = ceil(la);
             line_descent[line_count] = ceil(ld);
+            line_left_overhang[line_count] = left_oh;
             line_count++;
             seg_start = i + 1;
         }
@@ -565,9 +568,9 @@ int32_t bglyph_render_prepare_rgba(
         free(lines);
         free(line_ascent);
         free(line_descent);
+        free(line_left_overhang);
         CFRelease(attrs);
         CFRelease(liga_num);
-        CGColorRelease(fg_color);
         CGColorSpaceRelease(cs);
         CFRelease(font);
         return -4;
@@ -589,9 +592,9 @@ int32_t bglyph_render_prepare_rgba(
         free(lines);
         free(line_ascent);
         free(line_descent);
+        free(line_left_overhang);
         CFRelease(attrs);
         CFRelease(liga_num);
-        CGColorRelease(fg_color);
         CGColorSpaceRelease(cs);
         CFRelease(font);
         return -4;
@@ -607,7 +610,8 @@ int32_t bglyph_render_prepare_rgba(
     for (size_t k = 0; k < line_count; k++) {
         cursor_y -= line_ascent[k];
         if (cursor_y >= -line_descent[k]) {
-            CGContextSetTextPosition(ctx, (CGFloat)pad, cursor_y);
+            CGContextSetRGBFillColor(ctx, fg_r, fg_g, fg_b, 1.0);
+            CGContextSetTextPosition(ctx, (CGFloat)pad + line_left_overhang[k], cursor_y);
             CTLineDraw(lines[k], ctx);
         }
         cursor_y -= line_descent[k] + ceil((CGFloat)font_px * 0.2);
@@ -622,9 +626,9 @@ int32_t bglyph_render_prepare_rgba(
     free(lines);
     free(line_ascent);
     free(line_descent);
+    free(line_left_overhang);
     CFRelease(attrs);
     CFRelease(liga_num);
-    CGColorRelease(fg_color);
     CGColorSpaceRelease(cs);
     CFRelease(font);
 
@@ -658,6 +662,51 @@ int32_t bglyph_render_prepare_rgba(
         return -4;
     }
 
+    /* Parse optional COLR v0 + CPAL v0 tables directly from SFNT bytes */
+    const uint8_t *colr_tbl = NULL, *cpal_tbl = NULL;
+    size_t colr_len = 0, cpal_len = 0;
+    if (font_len >= 12) {
+        uint16_t nt = (uint16_t)((font_ptr[4] << 8) | font_ptr[5]);
+        if (12u + (size_t)nt * 16u <= font_len) {
+            for (uint16_t ti = 0; ti < nt; ti++) {
+                size_t rec = 12u + (size_t)ti * 16u;
+                uint32_t toff = ((uint32_t)font_ptr[rec + 8] << 24) | ((uint32_t)font_ptr[rec + 9] << 16)
+                              | ((uint32_t)font_ptr[rec + 10] << 8) | (uint32_t)font_ptr[rec + 11];
+                uint32_t tlen = ((uint32_t)font_ptr[rec + 12] << 24) | ((uint32_t)font_ptr[rec + 13] << 16)
+                              | ((uint32_t)font_ptr[rec + 14] << 8) | (uint32_t)font_ptr[rec + 15];
+                if ((size_t)toff + (size_t)tlen <= font_len) {
+                    if (memcmp(font_ptr + rec, "COLR", 4) == 0) { colr_tbl = font_ptr + toff; colr_len = tlen; }
+                    else if (memcmp(font_ptr + rec, "CPAL", 4) == 0) { cpal_tbl = font_ptr + toff; cpal_len = tlen; }
+                }
+            }
+        }
+    }
+    int has_colr_v0 = 0;
+    uint16_t colr_num_base = 0, colr_num_layers = 0, cpal_num_crecs = 0, cpal_p0_idx = 0;
+    uint32_t colr_base_off = 0, colr_layer_off = 0, cpal_crec_off = 0;
+    if (colr_tbl && cpal_tbl && colr_len >= 14 && cpal_len >= 14) {
+        uint16_t cv = (uint16_t)((colr_tbl[0] << 8) | colr_tbl[1]);
+        uint16_t pv = (uint16_t)((cpal_tbl[0] << 8) | cpal_tbl[1]);
+        uint16_t npal = (uint16_t)((cpal_tbl[4] << 8) | cpal_tbl[5]);
+        if (cv == 0 && pv == 0 && npal >= 1) {
+            colr_num_base = (uint16_t)((colr_tbl[2] << 8) | colr_tbl[3]);
+            colr_base_off = ((uint32_t)colr_tbl[4] << 24) | ((uint32_t)colr_tbl[5] << 16)
+                          | ((uint32_t)colr_tbl[6] << 8) | (uint32_t)colr_tbl[7];
+            colr_layer_off = ((uint32_t)colr_tbl[8] << 24) | ((uint32_t)colr_tbl[9] << 16)
+                           | ((uint32_t)colr_tbl[10] << 8) | (uint32_t)colr_tbl[11];
+            colr_num_layers = (uint16_t)((colr_tbl[12] << 8) | colr_tbl[13]);
+            cpal_num_crecs = (uint16_t)((cpal_tbl[6] << 8) | cpal_tbl[7]);
+            cpal_crec_off = ((uint32_t)cpal_tbl[8] << 24) | ((uint32_t)cpal_tbl[9] << 16)
+                          | ((uint32_t)cpal_tbl[10] << 8) | (uint32_t)cpal_tbl[11];
+            cpal_p0_idx = (uint16_t)((cpal_tbl[12] << 8) | cpal_tbl[13]);
+            if ((size_t)colr_base_off + (size_t)colr_num_base * 6u <= colr_len
+                && (size_t)colr_layer_off + (size_t)colr_num_layers * 4u <= colr_len
+                && (size_t)cpal_crec_off + (size_t)cpal_num_crecs * 4u <= cpal_len) {
+                has_colr_v0 = 1;
+            }
+        }
+    }
+
     int32_t asc_px = (int32_t)((ft_face->size->metrics.ascender + 63) >> 6);
     int32_t desc_px = (int32_t)((-ft_face->size->metrics.descender + 63) >> 6);
     if (asc_px < (int32_t)(font_px * 4 / 5)) asc_px = (int32_t)(font_px * 4 / 5);
@@ -674,7 +723,10 @@ int32_t bglyph_render_prepare_rgba(
     if (max_lines > 512) max_lines = 512;
 
     hb_buffer_t **bufs = (hb_buffer_t **)calloc(max_lines, sizeof(hb_buffer_t *));
-    if (!bufs) {
+    int32_t *line_left_oh = (int32_t *)calloc(max_lines, sizeof(int32_t));
+    if (!bufs || !line_left_oh) {
+        free(bufs);
+        free(line_left_oh);
         hb_font_destroy(hb_font);
         FT_Done_Face(ft_face);
         FT_Done_FreeType(ft_lib);
@@ -706,12 +758,16 @@ int32_t bglyph_render_prepare_rgba(
             hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(b, &gc);
             hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &gc);
             int32_t pen_x = 0;
+            int32_t min_left = 0;
+            int32_t max_right = 0;
             for (unsigned int g = 0; g < gc; g++) {
                 int32_t adv = (int32_t)((pos[g].x_advance + 32) >> 6);
                 int32_t xo = (int32_t)((pos[g].x_offset + 32) >> 6);
-                if (FT_Load_Glyph(ft_face, infos[g].codepoint, FT_LOAD_DEFAULT) == 0) {
+                if (FT_Load_Glyph(ft_face, infos[g].codepoint, FT_LOAD_DEFAULT) == 0 && ft_face->glyph->metrics.width > 0) {
+                    int32_t left = pen_x + xo + (int32_t)(ft_face->glyph->metrics.horiBearingX >> 6);
                     int32_t right = pen_x + xo + (int32_t)((ft_face->glyph->metrics.horiBearingX + ft_face->glyph->metrics.width + 63) >> 6);
-                    if (right > max_line_w) max_line_w = right;
+                    if (left < min_left) min_left = left;
+                    if (right > max_right) max_right = right;
                     int32_t top = (int32_t)((ft_face->glyph->metrics.horiBearingY + 63) >> 6);
                     int32_t bot = (int32_t)((ft_face->glyph->metrics.height - ft_face->glyph->metrics.horiBearingY + 63) >> 6);
                     if (top > asc_px) asc_px = top;
@@ -719,7 +775,10 @@ int32_t bglyph_render_prepare_rgba(
                 }
                 pen_x += adv;
             }
-            if (pen_x > max_line_w) max_line_w = pen_x;
+            if (pen_x > max_right) max_right = pen_x;
+            int32_t loh = min_left < 0 ? -min_left : 0;
+            line_left_oh[line_count] = loh;
+            if (loh + max_right > max_line_w) max_line_w = loh + max_right;
             bufs[line_count++] = b;
             seg_start = i + 1;
         }
@@ -737,6 +796,7 @@ int32_t bglyph_render_prepare_rgba(
     if (!out_rgba) {
         for (size_t k = 0; k < line_count; k++) hb_buffer_destroy(bufs[k]);
         free(bufs);
+        free(line_left_oh);
         hb_font_destroy(hb_font);
         FT_Done_Face(ft_face);
         FT_Done_FreeType(ft_lib);
@@ -760,7 +820,7 @@ int32_t bglyph_render_prepare_rgba(
     int32_t cur_top = pad;
     for (size_t k = 0; k < line_count; k++) {
         int32_t baseline_y = cur_top + asc_px;
-        int32_t pen_x = pad;
+        int32_t pen_x = pad + line_left_oh[k];
         unsigned int gc = 0;
         hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(bufs[k], &gc);
         hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(bufs[k], &gc);
@@ -768,7 +828,68 @@ int32_t bglyph_render_prepare_rgba(
         for (unsigned int g = 0; g < gc; g++) {
             int32_t xo = (int32_t)((pos[g].x_offset + 32) >> 6);
             int32_t yo = (int32_t)((pos[g].y_offset + 32) >> 6);
-            if (FT_Load_Glyph(ft_face, infos[g].codepoint, FT_LOAD_RENDER) == 0) {
+            uint16_t cur_gid = (uint16_t)infos[g].codepoint;
+
+            int matched_colr = 0;
+            if (has_colr_v0) {
+                uint16_t lo = 0, hi = colr_num_base;
+                while (lo < hi) {
+                    uint16_t mid = (uint16_t)(lo + (hi - lo) / 2u);
+                    size_t brec = (size_t)colr_base_off + (size_t)mid * 6u;
+                    uint16_t bgid = (uint16_t)((colr_tbl[brec] << 8) | colr_tbl[brec + 1]);
+                    if (bgid == cur_gid) {
+                        uint16_t first_l = (uint16_t)((colr_tbl[brec + 2] << 8) | colr_tbl[brec + 3]);
+                        uint16_t num_l = (uint16_t)((colr_tbl[brec + 4] << 8) | colr_tbl[brec + 5]);
+                        matched_colr = 1;
+                        for (uint16_t li = 0; li < num_l && (uint32_t)first_l + li < colr_num_layers; li++) {
+                            size_t lrec = (size_t)colr_layer_off + (size_t)(first_l + li) * 4u;
+                            uint16_t lgid = (uint16_t)((colr_tbl[lrec] << 8) | colr_tbl[lrec + 1]);
+                            uint16_t pidx = (uint16_t)((colr_tbl[lrec + 2] << 8) | colr_tbl[lrec + 3]);
+                            uint8_t lr = fg_r, lg = fg_g, lb = fg_b, la = 255;
+                            if (pidx != 0xFFFFu && (uint32_t)cpal_p0_idx + pidx < cpal_num_crecs) {
+                                size_t crec = (size_t)cpal_crec_off + (size_t)(cpal_p0_idx + pidx) * 4u;
+                                lb = cpal_tbl[crec + 0];
+                                lg = cpal_tbl[crec + 1];
+                                lr = cpal_tbl[crec + 2];
+                                la = cpal_tbl[crec + 3];
+                            }
+                            if (la > 0 && FT_Load_Glyph(ft_face, lgid, FT_LOAD_RENDER) == 0) {
+                                FT_Bitmap *bm = &ft_face->glyph->bitmap;
+                                int32_t gx0 = pen_x + xo + ft_face->glyph->bitmap_left;
+                                int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
+                                for (unsigned int row = 0; row < bm->rows; row++) {
+                                    int32_t dy = gy0 + (int32_t)row;
+                                    if (dy < 0 || dy >= h) continue;
+                                    const uint8_t *src_row = bm->buffer + (int)row * bm->pitch;
+                                    for (unsigned int col = 0; col < bm->width; col++) {
+                                        int32_t dx = gx0 + (int32_t)col;
+                                        if (dx < 0 || dx >= w) continue;
+                                        uint32_t cov = 0;
+                                        if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) cov = src_row[col];
+                                        else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) cov = (src_row[col >> 3] & (0x80u >> (col & 7u))) ? 255u : 0u;
+                                        uint32_t alpha = (cov * (uint32_t)la + 127u) / 255u;
+                                        if (alpha > 0) {
+                                            size_t dst_ix = ((size_t)dy * (size_t)w + (size_t)dx) * 4u;
+                                            uint32_t inv = 255u - alpha;
+                                            out_rgba[dst_ix + 0] = (uint8_t)((out_rgba[dst_ix + 0] * inv + lr * alpha + 127u) / 255u);
+                                            out_rgba[dst_ix + 1] = (uint8_t)((out_rgba[dst_ix + 1] * inv + lg * alpha + 127u) / 255u);
+                                            out_rgba[dst_ix + 2] = (uint8_t)((out_rgba[dst_ix + 2] * inv + lb * alpha + 127u) / 255u);
+                                            out_rgba[dst_ix + 3] = 255;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    } else if (bgid < cur_gid) {
+                        lo = (uint16_t)(mid + 1u);
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+
+            if (!matched_colr && FT_Load_Glyph(ft_face, cur_gid, FT_LOAD_RENDER) == 0) {
                 FT_Bitmap *bm = &ft_face->glyph->bitmap;
                 int32_t gx0 = pen_x + xo + ft_face->glyph->bitmap_left;
                 int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
@@ -803,6 +924,7 @@ int32_t bglyph_render_prepare_rgba(
     }
 
     free(bufs);
+    free(line_left_oh);
     hb_font_destroy(hb_font);
     FT_Done_Face(ft_face);
     FT_Done_FreeType(ft_lib);
@@ -820,6 +942,587 @@ int32_t bglyph_render_prepare_rgba(
     (void)liga_enabled;
     (void)bg_rgb;
     (void)fg_rgb;
+    (void)out_w;
+    (void)out_h;
+    return -5;
+#endif
+}
+
+int32_t bglyph_render_segments_zoom_prepare_rgba(
+    const uint8_t *font_ptr,
+    size_t font_len,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    const uint32_t *seg_ends_ptr,
+    size_t seg_count,
+    int32_t font_px,
+    int32_t liga_enabled,
+    uint32_t bg_rgb,
+    uint32_t fg_rgb,
+    int32_t zoom_active,
+    double zoom_cx_em,
+    double zoom_cy_em,
+    double zoom_w_em,
+    double zoom_h_em,
+    int32_t *out_w,
+    int32_t *out_h
+) {
+    g_tls_rgba_used = 0;
+#ifdef __APPLE__
+    if (!font_ptr || font_len == 0 || font_px <= 0 || !out_w || !out_h) {
+        return -1;
+    }
+    if (seg_count == 0 || !seg_ends_ptr) {
+        return -2;
+    }
+    if (seg_count > 1024) {
+        seg_count = 1024;
+    }
+
+    CTFontDescriptorRef desc = get_cached_ct_descriptor(font_ptr, font_len);
+    if (!desc) {
+        return -1;
+    }
+    CTFontRef font = CTFontCreateWithFontDescriptor(desc, (CGFloat)font_px, NULL);
+    CFRelease(desc);
+    if (!font) {
+        return -1;
+    }
+
+    CGFloat ascent = CTFontGetAscent(font);
+    CGFloat descent = CTFontGetDescent(font);
+    CGFloat leading = CTFontGetLeading(font);
+    if (ascent + descent < (CGFloat)font_px) {
+        ascent = (CGFloat)font_px * 0.8;
+        descent = (CGFloat)font_px * 0.2;
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    int liga_val = liga_enabled ? 1 : 0;
+    CFNumberRef liga_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &liga_val);
+    const void *keys[3] = {
+        kCTFontAttributeName,
+        kCTLigatureAttributeName,
+        kCTForegroundColorFromContextAttributeName
+    };
+    const void *vals[3] = { font, liga_num, kCFBooleanTrue };
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        keys,
+        vals,
+        3,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+
+    CTLineRef *seg_lines = (CTLineRef *)calloc(seg_count, sizeof(CTLineRef));
+    double *seg_advs = (double *)calloc(seg_count, sizeof(double));
+    if (!seg_lines || !seg_advs) {
+        free(seg_lines);
+        free(seg_advs);
+        CFRelease(attrs);
+        CFRelease(liga_num);
+        CGColorSpaceRelease(cs);
+        CFRelease(font);
+        return -4;
+    }
+
+    size_t prev_end = 0;
+    double cum_pen_x = 0.0;
+    CGFloat min_left = 0.0;
+    CGFloat max_right = 0.0;
+    CGFloat max_asc = ascent;
+    CGFloat max_desc = descent;
+
+    for (size_t s = 0; s < seg_count; s++) {
+        size_t cur_end = (size_t)seg_ends_ptr[s];
+        if (cur_end < prev_end || cur_end > text_len) {
+            for (size_t k = 0; k < s; k++) {
+                if (seg_lines[k]) CFRelease(seg_lines[k]);
+            }
+            free(seg_lines);
+            free(seg_advs);
+            CFRelease(attrs);
+            CFRelease(liga_num);
+            CGColorSpaceRelease(cs);
+            CFRelease(font);
+            return -2;
+        }
+        size_t slen = cur_end - prev_end;
+        CFStringRef cstr = CFStringCreateWithBytes(
+            kCFAllocatorDefault,
+            text_ptr ? (text_ptr + prev_end) : (const uint8_t *)"",
+            (CFIndex)slen,
+            kCFStringEncodingUTF8,
+            false
+        );
+        if (!cstr) {
+            for (size_t k = 0; k < s; k++) {
+                if (seg_lines[k]) CFRelease(seg_lines[k]);
+            }
+            free(seg_lines);
+            free(seg_advs);
+            CFRelease(attrs);
+            CFRelease(liga_num);
+            CGColorSpaceRelease(cs);
+            CFRelease(font);
+            return -2;
+        }
+        CFAttributedStringRef castr = CFAttributedStringCreate(kCFAllocatorDefault, cstr, attrs);
+        CTLineRef ctl = CTLineCreateWithAttributedString(castr);
+        CFRelease(castr);
+        CFRelease(cstr);
+
+        CGFloat la = ascent, ld = descent, ll = leading;
+        double adv_w = CTLineGetTypographicBounds(ctl, &la, &ld, &ll);
+        CGRect img_b = CTLineGetBoundsWithOptions(ctl, 0);
+        CGFloat seg_l = (CGFloat)cum_pen_x + img_b.origin.x;
+        CGFloat seg_r = (CGFloat)(cum_pen_x + adv_w);
+        if ((CGFloat)cum_pen_x + img_b.origin.x + img_b.size.width > seg_r) {
+            seg_r = (CGFloat)cum_pen_x + img_b.origin.x + img_b.size.width;
+        }
+        if (seg_l < min_left) min_left = seg_l;
+        if (seg_r > max_right) max_right = seg_r;
+        if (la > max_asc) max_asc = la;
+        if (ld > max_desc) max_desc = ld;
+        if (-img_b.origin.y > max_desc) max_desc = -img_b.origin.y;
+        if (img_b.origin.y + img_b.size.height > max_asc) max_asc = img_b.origin.y + img_b.size.height;
+
+        seg_lines[s] = ctl;
+        seg_advs[s] = adv_w;
+        cum_pen_x += adv_w;
+        prev_end = cur_end;
+    }
+
+    int32_t w = 0;
+    int32_t h = 0;
+    CGFloat pen0_x = 0.0;
+    CGFloat base0_y = 0.0;
+
+    if (zoom_active) {
+        double zw = ceil(zoom_w_em * (double)font_px);
+        double zh = ceil(zoom_h_em * (double)font_px);
+        if (zw < 32.0) zw = 32.0;
+        if (zw > 1024.0) zw = 1024.0;
+        if (zh < 32.0) zh = 32.0;
+        if (zh > 1024.0) zh = 1024.0;
+        w = (int32_t)zw;
+        h = (int32_t)zh;
+        pen0_x = (CGFloat)w * 0.5 - (CGFloat)(zoom_cx_em * (double)font_px);
+        base0_y = (CGFloat)h * 0.5 - (CGFloat)(zoom_cy_em * (double)font_px);
+    } else {
+        int32_t pad = font_px / 4;
+        if (pad < 16) pad = 16;
+        CGFloat left_oh = min_left < 0.0 ? ceil(-min_left) : 0.0;
+        CGFloat span_w = left_oh + max_right;
+        if (span_w < (CGFloat)font_px) span_w = (CGFloat)font_px;
+        w = (int32_t)ceil(span_w) + pad * 2;
+        h = (int32_t)(ceil(max_asc) + ceil(max_desc)) + pad * 2;
+        if (w < font_px + pad * 2) w = font_px + pad * 2;
+        if (h < font_px + pad * 2) h = font_px + pad * 2;
+        if (w > 4096) w = 4096;
+        if (h > 4096) h = 4096;
+        pen0_x = (CGFloat)pad + left_oh;
+        base0_y = (CGFloat)h - (CGFloat)pad - ceil(max_asc);
+    }
+
+    size_t total_bytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *out_rgba = ensure_tls_rgba(total_bytes);
+    if (!out_rgba) {
+        for (size_t s = 0; s < seg_count; s++) {
+            if (seg_lines[s]) CFRelease(seg_lines[s]);
+        }
+        free(seg_lines);
+        free(seg_advs);
+        CFRelease(attrs);
+        CFRelease(liga_num);
+        CGColorSpaceRelease(cs);
+        CFRelease(font);
+        return -4;
+    }
+
+    CGContextRef ctx = CGBitmapContextCreate(
+        out_rgba,
+        (size_t)w,
+        (size_t)h,
+        8,
+        (size_t)w * 4,
+        cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    if (!ctx) {
+        for (size_t s = 0; s < seg_count; s++) {
+            if (seg_lines[s]) CFRelease(seg_lines[s]);
+        }
+        free(seg_lines);
+        free(seg_advs);
+        CFRelease(attrs);
+        CFRelease(liga_num);
+        CGColorSpaceRelease(cs);
+        CFRelease(font);
+        return -4;
+    }
+
+    CGFloat bg_r = ((bg_rgb >> 16) & 0xFF) / 255.0;
+    CGFloat bg_g = ((bg_rgb >> 8) & 0xFF) / 255.0;
+    CGFloat bg_b = (bg_rgb & 0xFF) / 255.0;
+    CGFloat fg_r = ((fg_rgb >> 16) & 0xFF) / 255.0;
+    CGFloat fg_g = ((fg_rgb >> 8) & 0xFF) / 255.0;
+    CGFloat fg_b = (fg_rgb & 0xFF) / 255.0;
+
+    CGContextSetRGBFillColor(ctx, bg_r, bg_g, bg_b, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h));
+
+    double cur_pen = (double)pen0_x;
+    for (size_t s = 0; s < seg_count; s++) {
+        CGContextSetRGBFillColor(ctx, fg_r, fg_g, fg_b, 1.0);
+        CGContextSetTextPosition(ctx, (CGFloat)cur_pen, base0_y);
+        CTLineDraw(seg_lines[s], ctx);
+        cur_pen += seg_advs[s];
+        CFRelease(seg_lines[s]);
+    }
+
+    for (size_t p = 3; p < total_bytes; p += 4) {
+        out_rgba[p] = 255;
+    }
+
+    CGContextRelease(ctx);
+    free(seg_lines);
+    free(seg_advs);
+    CFRelease(attrs);
+    CFRelease(liga_num);
+    CGColorSpaceRelease(cs);
+    CFRelease(font);
+
+    *out_w = w;
+    *out_h = h;
+    g_tls_rgba_used = total_bytes;
+    return (int32_t)total_bytes;
+
+#elif defined(BGLYPH_LINUX_HAS_FT_HB)
+    if (!font_ptr || font_len == 0 || font_px <= 0 || !out_w || !out_h) {
+        return -1;
+    }
+    if (seg_count == 0 || !seg_ends_ptr) {
+        return -2;
+    }
+    if (seg_count > 1024) seg_count = 1024;
+
+    FT_Library ft_lib = NULL;
+    if (FT_Init_FreeType(&ft_lib) != 0) return -4;
+    FT_Face ft_face = NULL;
+    if (FT_New_Memory_Face(ft_lib, (const FT_Byte *)font_ptr, (FT_Long)font_len, 0, &ft_face) != 0) {
+        FT_Done_FreeType(ft_lib);
+        return -1;
+    }
+    if (FT_Set_Pixel_Sizes(ft_face, 0, (FT_UInt)font_px) != 0) {
+        FT_Done_Face(ft_face);
+        FT_Done_FreeType(ft_lib);
+        return -1;
+    }
+    hb_font_t *hb_font = hb_ft_font_create_referenced(ft_face);
+    if (!hb_font) {
+        FT_Done_Face(ft_face);
+        FT_Done_FreeType(ft_lib);
+        return -4;
+    }
+
+    /* Parse optional COLR v0 + CPAL v0 */
+    const uint8_t *colr_tbl = NULL, *cpal_tbl = NULL;
+    size_t colr_len = 0, cpal_len = 0;
+    if (font_len >= 12) {
+        uint16_t nt = (uint16_t)((font_ptr[4] << 8) | font_ptr[5]);
+        if (12u + (size_t)nt * 16u <= font_len) {
+            for (uint16_t ti = 0; ti < nt; ti++) {
+                size_t rec = 12u + (size_t)ti * 16u;
+                uint32_t toff = ((uint32_t)font_ptr[rec + 8] << 24) | ((uint32_t)font_ptr[rec + 9] << 16)
+                              | ((uint32_t)font_ptr[rec + 10] << 8) | (uint32_t)font_ptr[rec + 11];
+                uint32_t tlen = ((uint32_t)font_ptr[rec + 12] << 24) | ((uint32_t)font_ptr[rec + 13] << 16)
+                              | ((uint32_t)font_ptr[rec + 14] << 8) | (uint32_t)font_ptr[rec + 15];
+                if ((size_t)toff + (size_t)tlen <= font_len) {
+                    if (memcmp(font_ptr + rec, "COLR", 4) == 0) { colr_tbl = font_ptr + toff; colr_len = tlen; }
+                    else if (memcmp(font_ptr + rec, "CPAL", 4) == 0) { cpal_tbl = font_ptr + toff; cpal_len = tlen; }
+                }
+            }
+        }
+    }
+    int has_colr_v0 = 0;
+    uint16_t colr_num_base = 0, colr_num_layers = 0, cpal_num_crecs = 0, cpal_p0_idx = 0;
+    uint32_t colr_base_off = 0, colr_layer_off = 0, cpal_crec_off = 0;
+    if (colr_tbl && cpal_tbl && colr_len >= 14 && cpal_len >= 14) {
+        uint16_t cv = (uint16_t)((colr_tbl[0] << 8) | colr_tbl[1]);
+        uint16_t pv = (uint16_t)((cpal_tbl[0] << 8) | cpal_tbl[1]);
+        uint16_t npal = (uint16_t)((cpal_tbl[4] << 8) | cpal_tbl[5]);
+        if (cv == 0 && pv == 0 && npal >= 1) {
+            colr_num_base = (uint16_t)((colr_tbl[2] << 8) | colr_tbl[3]);
+            colr_base_off = ((uint32_t)colr_tbl[4] << 24) | ((uint32_t)colr_tbl[5] << 16)
+                          | ((uint32_t)colr_tbl[6] << 8) | (uint32_t)colr_tbl[7];
+            colr_layer_off = ((uint32_t)colr_tbl[8] << 24) | ((uint32_t)colr_tbl[9] << 16)
+                           | ((uint32_t)colr_tbl[10] << 8) | (uint32_t)colr_tbl[11];
+            colr_num_layers = (uint16_t)((colr_tbl[12] << 8) | colr_tbl[13]);
+            cpal_num_crecs = (uint16_t)((cpal_tbl[6] << 8) | cpal_tbl[7]);
+            cpal_crec_off = ((uint32_t)cpal_tbl[8] << 24) | ((uint32_t)cpal_tbl[9] << 16)
+                          | ((uint32_t)cpal_tbl[10] << 8) | (uint32_t)cpal_tbl[11];
+            cpal_p0_idx = (uint16_t)((cpal_tbl[12] << 8) | cpal_tbl[13]);
+            if ((size_t)colr_base_off + (size_t)colr_num_base * 6u <= colr_len
+                && (size_t)colr_layer_off + (size_t)colr_num_layers * 4u <= colr_len
+                && (size_t)cpal_crec_off + (size_t)cpal_num_crecs * 4u <= cpal_len) {
+                has_colr_v0 = 1;
+            }
+        }
+    }
+
+    hb_buffer_t **bufs = (hb_buffer_t **)calloc(seg_count, sizeof(hb_buffer_t *));
+    if (!bufs) {
+        hb_font_destroy(hb_font);
+        FT_Done_Face(ft_face);
+        FT_Done_FreeType(ft_lib);
+        return -4;
+    }
+
+    hb_feature_t feat;
+    feat.tag = HB_TAG('l', 'i', 'g', 'a');
+    feat.value = liga_enabled ? 1u : 0u;
+    feat.start = HB_FEATURE_GLOBAL_START;
+    feat.end = HB_FEATURE_GLOBAL_END;
+
+    int32_t asc_px = (int32_t)((ft_face->size->metrics.ascender + 63) >> 6);
+    int32_t desc_px = (int32_t)((-ft_face->size->metrics.descender + 63) >> 6);
+    if (asc_px < (int32_t)(font_px * 4 / 5)) asc_px = (int32_t)(font_px * 4 / 5);
+    if (desc_px < (int32_t)(font_px / 5)) desc_px = (int32_t)(font_px / 5);
+
+    size_t prev_end = 0;
+    int64_t pen_26_6 = 0;
+    int32_t min_left = 0;
+    int32_t max_right = 0;
+
+    for (size_t s = 0; s < seg_count; s++) {
+        size_t cur_end = (size_t)seg_ends_ptr[s];
+        if (cur_end < prev_end || cur_end > text_len) {
+            for (size_t k = 0; k < s; k++) hb_buffer_destroy(bufs[k]);
+            free(bufs);
+            hb_font_destroy(hb_font);
+            FT_Done_Face(ft_face);
+            FT_Done_FreeType(ft_lib);
+            return -2;
+        }
+        size_t slen = cur_end - prev_end;
+        hb_buffer_t *b = hb_buffer_create();
+        if (slen > 0 && text_ptr) {
+            hb_buffer_add_utf8(b, (const char *)(text_ptr + prev_end), (int)slen, 0, (int)slen);
+        }
+        hb_buffer_guess_segment_properties(b);
+        hb_shape(hb_font, b, &feat, 1);
+
+        if (!zoom_active) {
+            unsigned int gc = 0;
+            hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(b, &gc);
+            hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &gc);
+            for (unsigned int g = 0; g < gc; g++) {
+                int32_t px = (int32_t)((pen_26_6 + pos[g].x_offset + 32) >> 6);
+                if (FT_Load_Glyph(ft_face, infos[g].codepoint, FT_LOAD_DEFAULT) == 0 && ft_face->glyph->metrics.width > 0) {
+                    int32_t left = px + (int32_t)(ft_face->glyph->metrics.horiBearingX >> 6);
+                    int32_t right = px + (int32_t)((ft_face->glyph->metrics.horiBearingX + ft_face->glyph->metrics.width + 63) >> 6);
+                    if (left < min_left) min_left = left;
+                    if (right > max_right) max_right = right;
+                    int32_t top = (int32_t)((ft_face->glyph->metrics.horiBearingY + 63) >> 6);
+                    int32_t bot = (int32_t)((ft_face->glyph->metrics.height - ft_face->glyph->metrics.horiBearingY + 63) >> 6);
+                    if (top > asc_px) asc_px = top;
+                    if (bot > desc_px) desc_px = bot;
+                }
+                pen_26_6 += pos[g].x_advance;
+            }
+        } else {
+            unsigned int gc = 0;
+            hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, &gc);
+            for (unsigned int g = 0; g < gc; g++) pen_26_6 += pos[g].x_advance;
+        }
+        bufs[s] = b;
+        prev_end = cur_end;
+    }
+
+    int32_t end_px = (int32_t)((pen_26_6 + 32) >> 6);
+    if (end_px > max_right) max_right = end_px;
+
+    int32_t w = 0, h = 0;
+    int64_t pen0_26_6 = 0;
+    int32_t baseline_y = 0;
+
+    if (zoom_active) {
+        double zw = ceil(zoom_w_em * (double)font_px);
+        double zh = ceil(zoom_h_em * (double)font_px);
+        if (zw < 32.0) zw = 32.0;
+        if (zw > 1024.0) zw = 1024.0;
+        if (zh < 32.0) zh = 32.0;
+        if (zh > 1024.0) zh = 1024.0;
+        w = (int32_t)zw;
+        h = (int32_t)zh;
+        pen0_26_6 = llround(((double)w * 0.5 - zoom_cx_em * (double)font_px) * 64.0);
+        baseline_y = (int32_t)llround((double)h * 0.5 + zoom_cy_em * (double)font_px);
+    } else {
+        int32_t pad = font_px / 4;
+        if (pad < 16) pad = 16;
+        int32_t loh = min_left < 0 ? -min_left : 0;
+        int32_t span_w = loh + max_right;
+        if (span_w < font_px) span_w = font_px;
+        w = span_w + pad * 2;
+        h = asc_px + desc_px + pad * 2;
+        if (w > 4096) w = 4096;
+        if (h > 4096) h = 4096;
+        pen0_26_6 = (int64_t)(pad + loh) * 64;
+        baseline_y = pad + asc_px;
+    }
+
+    size_t total_bytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *out_rgba = ensure_tls_rgba(total_bytes);
+    if (!out_rgba) {
+        for (size_t s = 0; s < seg_count; s++) hb_buffer_destroy(bufs[s]);
+        free(bufs);
+        hb_font_destroy(hb_font);
+        FT_Done_Face(ft_face);
+        FT_Done_FreeType(ft_lib);
+        return -4;
+    }
+
+    uint8_t bg_r = (uint8_t)((bg_rgb >> 16) & 0xFF);
+    uint8_t bg_g = (uint8_t)((bg_rgb >> 8) & 0xFF);
+    uint8_t bg_b = (uint8_t)(bg_rgb & 0xFF);
+    uint8_t fg_r = (uint8_t)((fg_rgb >> 16) & 0xFF);
+    uint8_t fg_g = (uint8_t)((fg_rgb >> 8) & 0xFF);
+    uint8_t fg_b = (uint8_t)(fg_rgb & 0xFF);
+
+    for (size_t px = 0; px < (size_t)w * (size_t)h; px++) {
+        out_rgba[px * 4 + 0] = bg_r;
+        out_rgba[px * 4 + 1] = bg_g;
+        out_rgba[px * 4 + 2] = bg_b;
+        out_rgba[px * 4 + 3] = 255;
+    }
+
+    int64_t cur_26_6 = pen0_26_6;
+    for (size_t s = 0; s < seg_count; s++) {
+        unsigned int gc = 0;
+        hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(bufs[s], &gc);
+        hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(bufs[s], &gc);
+
+        for (unsigned int g = 0; g < gc; g++) {
+            int32_t draw_x = (int32_t)((cur_26_6 + pos[g].x_offset + 32) >> 6);
+            int32_t yo = (int32_t)((pos[g].y_offset + 32) >> 6);
+            uint16_t cur_gid = (uint16_t)infos[g].codepoint;
+
+            int matched_colr = 0;
+            if (has_colr_v0) {
+                uint16_t lo = 0, hi = colr_num_base;
+                while (lo < hi) {
+                    uint16_t mid = (uint16_t)(lo + (hi - lo) / 2u);
+                    size_t brec = (size_t)colr_base_off + (size_t)mid * 6u;
+                    uint16_t bgid = (uint16_t)((colr_tbl[brec] << 8) | colr_tbl[brec + 1]);
+                    if (bgid == cur_gid) {
+                        uint16_t first_l = (uint16_t)((colr_tbl[brec + 2] << 8) | colr_tbl[brec + 3]);
+                        uint16_t num_l = (uint16_t)((colr_tbl[brec + 4] << 8) | colr_tbl[brec + 5]);
+                        matched_colr = 1;
+                        for (uint16_t li = 0; li < num_l && (uint32_t)first_l + li < colr_num_layers; li++) {
+                            size_t lrec = (size_t)colr_layer_off + (size_t)(first_l + li) * 4u;
+                            uint16_t lgid = (uint16_t)((colr_tbl[lrec] << 8) | colr_tbl[lrec + 1]);
+                            uint16_t pidx = (uint16_t)((colr_tbl[lrec + 2] << 8) | colr_tbl[lrec + 3]);
+                            uint8_t lr = fg_r, lg = fg_g, lb = fg_b, la = 255;
+                            if (pidx != 0xFFFFu && (uint32_t)cpal_p0_idx + pidx < cpal_num_crecs) {
+                                size_t crec = (size_t)cpal_crec_off + (size_t)(cpal_p0_idx + pidx) * 4u;
+                                lb = cpal_tbl[crec + 0];
+                                lg = cpal_tbl[crec + 1];
+                                lr = cpal_tbl[crec + 2];
+                                la = cpal_tbl[crec + 3];
+                            }
+                            if (la > 0 && FT_Load_Glyph(ft_face, lgid, FT_LOAD_RENDER) == 0) {
+                                FT_Bitmap *bm = &ft_face->glyph->bitmap;
+                                int32_t gx0 = draw_x + ft_face->glyph->bitmap_left;
+                                int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
+                                for (unsigned int row = 0; row < bm->rows; row++) {
+                                    int32_t dy = gy0 + (int32_t)row;
+                                    if (dy < 0 || dy >= h) continue;
+                                    const uint8_t *src_row = bm->buffer + (int)row * bm->pitch;
+                                    for (unsigned int col = 0; col < bm->width; col++) {
+                                        int32_t dx = gx0 + (int32_t)col;
+                                        if (dx < 0 || dx >= w) continue;
+                                        uint32_t cov = 0;
+                                        if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) cov = src_row[col];
+                                        else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) cov = (src_row[col >> 3] & (0x80u >> (col & 7u))) ? 255u : 0u;
+                                        uint32_t alpha = (cov * (uint32_t)la + 127u) / 255u;
+                                        if (alpha > 0) {
+                                            size_t dst_ix = ((size_t)dy * (size_t)w + (size_t)dx) * 4u;
+                                            uint32_t inv = 255u - alpha;
+                                            out_rgba[dst_ix + 0] = (uint8_t)((out_rgba[dst_ix + 0] * inv + lr * alpha + 127u) / 255u);
+                                            out_rgba[dst_ix + 1] = (uint8_t)((out_rgba[dst_ix + 1] * inv + lg * alpha + 127u) / 255u);
+                                            out_rgba[dst_ix + 2] = (uint8_t)((out_rgba[dst_ix + 2] * inv + lb * alpha + 127u) / 255u);
+                                            out_rgba[dst_ix + 3] = 255;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    } else if (bgid < cur_gid) {
+                        lo = (uint16_t)(mid + 1u);
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+
+            if (!matched_colr && FT_Load_Glyph(ft_face, cur_gid, FT_LOAD_RENDER) == 0) {
+                FT_Bitmap *bm = &ft_face->glyph->bitmap;
+                int32_t gx0 = draw_x + ft_face->glyph->bitmap_left;
+                int32_t gy0 = baseline_y - yo - ft_face->glyph->bitmap_top;
+                for (unsigned int row = 0; row < bm->rows; row++) {
+                    int32_t dy = gy0 + (int32_t)row;
+                    if (dy < 0 || dy >= h) continue;
+                    const uint8_t *src_row = bm->buffer + (int)row * bm->pitch;
+                    for (unsigned int col = 0; col < bm->width; col++) {
+                        int32_t dx = gx0 + (int32_t)col;
+                        if (dx < 0 || dx >= w) continue;
+                        uint32_t alpha = 0;
+                        if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) alpha = src_row[col];
+                        else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) alpha = (src_row[col >> 3] & (0x80u >> (col & 7u))) ? 255u : 0u;
+                        if (alpha > 0) {
+                            size_t dst_ix = ((size_t)dy * (size_t)w + (size_t)dx) * 4u;
+                            uint32_t inv = 255u - alpha;
+                            out_rgba[dst_ix + 0] = (uint8_t)((out_rgba[dst_ix + 0] * inv + fg_r * alpha + 127u) / 255u);
+                            out_rgba[dst_ix + 1] = (uint8_t)((out_rgba[dst_ix + 1] * inv + fg_g * alpha + 127u) / 255u);
+                            out_rgba[dst_ix + 2] = (uint8_t)((out_rgba[dst_ix + 2] * inv + fg_b * alpha + 127u) / 255u);
+                            out_rgba[dst_ix + 3] = 255;
+                        }
+                    }
+                }
+            }
+            cur_26_6 += pos[g].x_advance;
+        }
+        hb_buffer_destroy(bufs[s]);
+    }
+
+    free(bufs);
+    hb_font_destroy(hb_font);
+    FT_Done_Face(ft_face);
+    FT_Done_FreeType(ft_lib);
+
+    *out_w = w;
+    *out_h = h;
+    g_tls_rgba_used = total_bytes;
+    return (int32_t)total_bytes;
+#else
+    (void)font_ptr;
+    (void)font_len;
+    (void)text_ptr;
+    (void)text_len;
+    (void)seg_ends_ptr;
+    (void)seg_count;
+    (void)font_px;
+    (void)liga_enabled;
+    (void)bg_rgb;
+    (void)fg_rgb;
+    (void)zoom_active;
+    (void)zoom_cx_em;
+    (void)zoom_cy_em;
+    (void)zoom_w_em;
+    (void)zoom_h_em;
     (void)out_w;
     (void)out_h;
     return -5;

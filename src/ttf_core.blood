@@ -12,8 +12,25 @@ pub enum TtfParseError {
     MissingRequiredTable { tag: str }
     CorruptTable { tag: str, detail: str }
     GsubIncompatible { detail: str }
+    ColorTableIncompatible { detail: str }
     GlyphLimitExceeded { total: u64 }
     ContourError { err: bglyph.contour.ContourError }
+}
+
+@derive(Eq, Show)
+pub enum AppendedGlyph {
+    SimpleOutline { outline: bglyph.contour.GlyphOutline }
+    CloneBaseGlyphWithAdvance {
+        src_base_gid: u16,
+        advance_width: u16,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColrV0GlyphSpec {
+    pub base_gid: u16
+    pub layer_gid: u16
+    pub rgb: u32
 }
 
 @derive(Eq, Show)
@@ -48,6 +65,9 @@ pub struct ParsedBaseFont {
     pub has_gsub: bool
     pub has_gpos: bool
     pub has_gdef: bool
+    pub has_colr: bool
+    pub has_cpal: bool
+    pub colr_incompatible_reason: Option<str>
     pub metadata: FontLicenseMetadata
     pub cmap: Map<u32, u16>
     pub h_advances: Vec<u16>
@@ -687,6 +707,12 @@ pub fn parse_base_ttf(bytes: [u8]) -> ParsedBaseFont fails { TtfParseError } {
     }
     let metadata = parse_name_metadata(name_tbl)?
 
+    let colr_view_opt = find_table_view(tables, b"COLR")
+    let cpal_view_opt = find_table_view(tables, b"CPAL")
+    let has_colr = colr_view_opt.is_some()
+    let has_cpal = cpal_view_opt.is_some()
+    let colr_incompat = inspect_base_colr_cpal_compatibility(colr_view_opt, cpal_view_opt)
+
     ParsedBaseFont {
         upem,
         index_to_loc_format,
@@ -708,6 +734,9 @@ pub fn parse_base_ttf(bytes: [u8]) -> ParsedBaseFont fails { TtfParseError } {
         has_gsub: has_table(tables, b"GSUB"),
         has_gpos: has_table(tables, b"GPOS"),
         has_gdef: has_table(tables, b"GDEF"),
+        has_colr,
+        has_cpal,
+        colr_incompatible_reason: move colr_incompat,
         metadata: move metadata,
         cmap: move cmap_parsed.0,
         h_advances: move h_advances,
@@ -1290,6 +1319,197 @@ pub fn merge_gsub_non_destructive(
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
+/// Inspects optional pre-existing `COLR` / `CPAL` tables in a base font and returns `.None` if
+/// non-destructive `COLR` v0 + `CPAL` v0 merging is supported, or `.Some(reason)` if a `reveal` rule must be refused.
+pub fn inspect_base_colr_cpal_compatibility(
+    existing_colr: Option<[u8]>,
+    existing_cpal: Option<[u8]>,
+) -> Option<str> {
+    if existing_colr.is_none() && existing_cpal.is_none() {
+        return .None
+    }
+    if existing_colr.is_some() != existing_cpal.is_some() {
+        return .Some("orphan COLR or CPAL table without its companion table")
+    }
+    let .Some(colr) = existing_colr else { return .None }
+    let .Some(cpal) = existing_cpal else { return .None }
+    if colr.len() < 14 {
+        return .Some("truncated COLR header (< 14 bytes)")
+    }
+    if cpal.len() < 14 {
+        return .Some("truncated CPAL header (< 14 bytes)")
+    }
+    let colr_ver = (colr[0].to_u16() << 8) | colr[1].to_u16()
+    if colr_ver != 0 {
+        return .Some("COLR v$colr_ver present (only COLR v0 can be merged safely)")
+    }
+    let cpal_ver = (cpal[0].to_u16() << 8) | cpal[1].to_u16()
+    if cpal_ver != 0 {
+        return .Some("CPAL v$cpal_ver present (only CPAL v0 can be merged safely)")
+    }
+    let num_palettes = (cpal[4].to_u16() << 8) | cpal[5].to_u16()
+    if num_palettes != 1 {
+        return .Some("CPAL defines $num_palettes palettes (only single-palette CPAL v0 can be extended non-destructively)")
+    }
+    let num_entries = ((cpal[2].to_u16() << 8) | cpal[3].to_u16()).to_u64()
+    let num_crecs = ((cpal[6].to_u16() << 8) | cpal[7].to_u16()).to_u64()
+    let crec_off = ((cpal[8].to_u32() << 24) | (cpal[9].to_u32() << 16) | (cpal[10].to_u32() << 8) | cpal[11].to_u32()).to_u64()
+    let p0_idx = ((cpal[12].to_u16() << 8) | cpal[13].to_u16()).to_u64()
+    if p0_idx != 0 || num_entries != num_crecs || crec_off + num_crecs * 4 > cpal.len() {
+        return .Some("CPAL v0 ColorRecord array bounds or non-zero palette base index cannot be extended safely")
+    }
+    let num_base = ((colr[2].to_u16() << 8) | colr[3].to_u16()).to_u64()
+    let base_off = ((colr[4].to_u32() << 24) | (colr[5].to_u32() << 16) | (colr[6].to_u32() << 8) | colr[7].to_u32()).to_u64()
+    let layer_off = ((colr[8].to_u32() << 24) | (colr[9].to_u32() << 16) | (colr[10].to_u32() << 8) | colr[11].to_u32()).to_u64()
+    let num_layers = ((colr[12].to_u16() << 8) | colr[13].to_u16()).to_u64()
+    if base_off + num_base * 6 > colr.len() || layer_off + num_layers * 4 > colr.len() {
+        return .Some("COLR v0 BaseGlyphRecord or LayerRecord array extends past table end")
+    }
+    .None
+}
+
+@derive(Eq)
+priv struct ColrBaseEntry {
+    base_gid: u16
+    layers: Vec<(u16, u16)>
+}
+
+/// Builds fresh `COLR` v0 + `CPAL` v0 tables or non-destructively merges new opaque `ColrV0GlyphSpec`
+/// records into an existing single-palette `COLR` v0 + `CPAL` v0 pair.
+pub fn merge_colr_cpal_v0_non_destructive(
+    existing_colr: Option<[u8]>,
+    existing_cpal: Option<[u8]>,
+    new_specs: [ColrV0GlyphSpec],
+) -> Option<(Vec<u8>, Vec<u8>)> fails { TtfParseError } {
+    if new_specs.is_empty() {
+        return .None
+    }
+    if inspect_base_colr_cpal_compatibility(existing_colr, existing_cpal) is .Some(reason) {
+        fail TtfParseError.ColorTableIncompatible { detail: reason }
+    }
+
+    let colors_bgra: Vec<[u8; 4]> = []
+    let base_entries: Vec<ColrBaseEntry> = []
+
+    if existing_cpal is .Some(cpal) {
+        let num_crecs = u16_at(cpal, 6, "CPAL")?.to_u64()
+        let crec_off = u32_at(cpal, 8, "CPAL")?.to_u64()
+        for i in 0..num_crecs {
+            let at = crec_off + i * 4
+            colors_bgra.push([cpal[at], cpal[at + 1], cpal[at + 2], cpal[at + 3]])
+        }
+    }
+
+    if existing_colr is .Some(colr) {
+        let num_base = u16_at(colr, 2, "COLR")?.to_u64()
+        let base_off = u32_at(colr, 4, "COLR")?.to_u64()
+        let layer_off = u32_at(colr, 8, "COLR")?.to_u64()
+        let num_layers = u16_at(colr, 12, "COLR")?.to_u64()
+        for i in 0..num_base {
+            let rec = base_off + i * 6
+            let bgid = u16_at(colr, rec, "COLR")?
+            let first_l = u16_at(colr, rec + 2, "COLR")?.to_u64()
+            let cnt_l = u16_at(colr, rec + 4, "COLR")?.to_u64()
+            if first_l + cnt_l > num_layers {
+                fail TtfParseError.ColorTableIncompatible { detail: "existing COLR v0 layer range out of bounds" }
+            }
+            let ls: Vec<(u16, u16)> = Vec.with_capacity(cnt_l)
+            for k in 0..cnt_l {
+                let lpos = layer_off + (first_l + k) * 4
+                ls.push((u16_at(colr, lpos, "COLR")?, u16_at(colr, lpos + 2, "COLR")?))
+            }
+            base_entries.push(ColrBaseEntry { base_gid: bgid, layers: move ls })
+        }
+    }
+
+    for sp in new_specs {
+        let bgra: [u8; 4] = [
+            (sp.rgb & 0xFF).to_u8(),
+            ((sp.rgb >> 8) & 0xFF).to_u8(),
+            ((sp.rgb >> 16) & 0xFF).to_u8(),
+            0xFFu8,
+        ]
+        let found_idx: Option<u16> = .None
+        for ci in 0..colors_bgra.len() {
+            if colors_bgra[ci] == bgra && ci < 0xFFFEu64 {
+                found_idx = .Some(ci.to_u16())
+                break
+            }
+        }
+        let pal_idx: u16 = if found_idx is .Some(ix) {
+            ix
+        } else {
+            if colors_bgra.len() >= 0xFFFEu64 {
+                fail TtfParseError.ColorTableIncompatible { detail: "CPAL v0 palette entry limit (65534) exceeded" }
+            }
+            let ix = colors_bgra.len().to_u16()
+            colors_bgra.push(bgra)
+            ix
+        }
+        base_entries.push(ColrBaseEntry {
+            base_gid: sp.base_gid,
+            layers: [(sp.layer_gid, pal_idx)],
+        })
+    }
+
+    // OpenType COLR v0 requires BaseGlyphRecords strictly sorted by base_gid ASC
+    base_entries.sort_by { a, b => a.base_gid.cmp(b.base_gid) }
+    for i in 1..base_entries.len() {
+        if base_entries[i - 1].base_gid == base_entries[i].base_gid {
+            fail TtfParseError.ColorTableIncompatible { detail: "duplicate baseGlyphID in COLR v0 records" }
+        }
+    }
+
+    let flat_layers: Vec<(u16, u16)> = []
+    let base_recs: Vec<(u16, u16, u16)> = Vec.with_capacity(base_entries.len())
+    for be in base_entries {
+        if flat_layers.len() + be.layers.len() > 65535 {
+            fail TtfParseError.ColorTableIncompatible { detail: "COLR v0 LayerRecord count exceeds 65535" }
+        }
+        let first_idx = flat_layers.len().to_u16()
+        let lcnt = be.layers.len().to_u16()
+        for lp in be.layers {
+            flat_layers.push(lp)
+        }
+        base_recs.push((be.base_gid, first_idx, lcnt))
+    }
+    if base_recs.len() > 65535 {
+        fail TtfParseError.ColorTableIncompatible { detail: "COLR v0 BaseGlyphRecord count exceeds 65535" }
+    }
+
+    let base_off_u32: u32 = 14
+    let layer_off_u32: u32 = 14 + (base_recs.len() * 6).to_u32()
+    let colr_out = std.bytes.Bytes.with_capacity(layer_off_u32.to_u64() + flat_layers.len() * 4)
+    colr_out.push_u16_be(0) // version = 0
+    colr_out.push_u16_be(base_recs.len().to_u16())
+    colr_out.push_u32_be(base_off_u32)
+    colr_out.push_u32_be(layer_off_u32)
+    colr_out.push_u16_be(flat_layers.len().to_u16())
+    for br in base_recs {
+        colr_out.push_u16_be(br.0)
+        colr_out.push_u16_be(br.1)
+        colr_out.push_u16_be(br.2)
+    }
+    for lr in flat_layers {
+        colr_out.push_u16_be(lr.0)
+        colr_out.push_u16_be(lr.1)
+    }
+
+    let num_c = colors_bgra.len().to_u16()
+    let cpal_out = std.bytes.Bytes.with_capacity(14 + colors_bgra.len() * 4)
+    cpal_out.push_u16_be(0)     // version = 0
+    cpal_out.push_u16_be(num_c) // numPaletteEntries
+    cpal_out.push_u16_be(1)     // numPalettes = 1
+    cpal_out.push_u16_be(num_c) // numColorRecords
+    cpal_out.push_u32_be(14)    // colorRecordsArrayOffset = 12 + 2 * 1 = 14
+    cpal_out.push_u16_be(0)     // colorRecordIndices[0] = 0
+    for c in colors_bgra {
+        cpal_out.push_bytes(c)
+    }
+
+    .Some((std.bytes.Bytes.into_vec(move colr_out), std.bytes.Bytes.into_vec(move cpal_out)))
+}
+
 /// Appends new glyphs `origNumGlyphs .. origNumGlyphs + appended.len() - 1`, updates `glyf`,
 /// `loca` (promoting to long format 1 when needed), `hmtx`, `hhea`, `maxp`, `head` (deterministic
 /// timestamps & bounds), `name` (preserving base license records), `post` (if format 2.0), and
@@ -1300,6 +1520,20 @@ pub fn build_derived_ttf(
     appended_glyphs: [bglyph.contour.GlyphOutline],
     new_gsub_lookups: [Vec<u8>],
 ) -> Vec<u8> fails { TtfParseError } {
+    let specs: Vec<AppendedGlyph> = Vec.with_capacity(appended_glyphs.len())
+    for g in appended_glyphs {
+        specs.push(AppendedGlyph.SimpleOutline { outline: g.clone() })
+    }
+    build_derived_ttf_ex(base, new_family, specs, new_gsub_lookups, [])?
+}
+
+pub fn build_derived_ttf_ex(
+    base: view ParsedBaseFont,
+    new_family: str,
+    appended_glyphs: [AppendedGlyph],
+    new_gsub_lookups: [Vec<u8>],
+    colr_v0_specs: [ColrV0GlyphSpec],
+) -> Vec<u8> fails { TtfParseError } {
     let orig_ng = base.num_glyphs.to_u64()
     let total_ng = orig_ng + appended_glyphs.len()
     if total_ng > 65535 {
@@ -1308,6 +1542,9 @@ pub fn build_derived_ttf(
 
     let .Some(orig_glyf) = find_table_view(base.tables, b"glyf") else {
         fail TtfParseError.MissingRequiredTable { tag: "glyf" }
+    }
+    let .Some(orig_hhea) = find_table_view(base.tables, b"hhea") else {
+        fail TtfParseError.MissingRequiredTable { tag: "hhea" }
     }
 
     // Build combined glyf (4-byte aligning the boundary before appending new glyphs)
@@ -1334,22 +1571,75 @@ pub fn build_derived_ttf(
     let font_ymax = base.head_ymax
     let max_pts = base.max_points
     let max_cnts = base.max_contours
+    let min_lsb = i16_at(orig_hhea, 12, "hhea")?
+    let min_rsb = i16_at(orig_hhea, 14, "hhea")?
+    let xmax_ext = i16_at(orig_hhea, 16, "hhea")?
+
+    let appended_advs: Vec<u16> = Vec.with_capacity(appended_glyphs.len())
+    let appended_lsbs: Vec<i16> = Vec.with_capacity(appended_glyphs.len())
 
     for ag in appended_glyphs {
         all_loca.push(glyf.len().to_u32())
-        let enc = bglyph.contour.encode_simple_glyf(ag) catch {
-            e => fail TtfParseError.ContourError { err: e },
-        }
-        glyf.push_bytes(enc)
-        let pts = ag.point_count().to_u16()
-        let cnts = ag.contour_count().to_u16()
-        if pts > max_pts { max_pts = pts }
-        if cnts > max_cnts { max_cnts = cnts }
-        if cnts > 0 {
-            if ag.x_min < font_xmin { font_xmin = ag.x_min }
-            if ag.y_min < font_ymin { font_ymin = ag.y_min }
-            if ag.x_max > font_xmax { font_xmax = ag.x_max }
-            if ag.y_max > font_ymax { font_ymax = ag.y_max }
+        match ag {
+            .SimpleOutline { outline } => {
+                let enc = bglyph.contour.encode_simple_glyf(outline) catch {
+                    e => fail TtfParseError.ContourError { err: e },
+                }
+                glyf.push_bytes(enc)
+                let pts = outline.point_count().to_u16()
+                let cnts = outline.contour_count().to_u16()
+                if pts > max_pts { max_pts = pts }
+                if cnts > max_cnts { max_cnts = cnts }
+                let eff_lsb: i16 = if cnts > 0 { outline.lsb } else { 0i16 }
+                appended_advs.push(outline.advance_width)
+                appended_lsbs.push(eff_lsb)
+                if cnts > 0 {
+                    if outline.x_min < font_xmin { font_xmin = outline.x_min }
+                    if outline.y_min < font_ymin { font_ymin = outline.y_min }
+                    if outline.x_max > font_xmax { font_xmax = outline.x_max }
+                    if outline.y_max > font_ymax { font_ymax = outline.y_max }
+                    if eff_lsb < min_lsb { min_lsb = eff_lsb }
+                    let width_i32 = outline.x_max.to_i32() - outline.x_min.to_i32()
+                    let ext_i32 = std.num.clamp<i32>(eff_lsb.to_i32() + width_i32, -32768, 32767)
+                    let rsb_i32 = std.num.clamp<i32>(outline.advance_width.to_i32() - ext_i32, -32768, 32767)
+                    if rsb_i32.to_i16() < min_rsb { min_rsb = rsb_i32.to_i16() }
+                    if ext_i32.to_i16() > xmax_ext { xmax_ext = ext_i32.to_i16() }
+                }
+            },
+            .CloneBaseGlyphWithAdvance { src_base_gid, advance_width } => {
+                let sg = src_base_gid.to_u64()
+                if sg >= orig_ng {
+                    fail TtfParseError.CorruptTable { tag: "glyf", detail: "cloned base GID out of range" }
+                }
+                let g0 = base.loca_offsets[sg].to_u64()
+                let g1 = base.loca_offsets[sg + 1].to_u64()
+                let orig_lsb = base.h_lsbs[sg]
+                appended_advs.push(advance_width)
+                appended_lsbs.push(orig_lsb)
+                if g1 > g0 && g1 <= orig_glyf.len() {
+                    let raw_slice = orig_glyf[g0..g1]
+                    glyf.push_bytes(raw_slice)
+                    while (glyf.len() & 3) != 0 {
+                        glyf.push_byte(0)
+                    }
+                    if raw_slice.len() >= 10 {
+                        let gx0 = i16_at(raw_slice, 2, "glyf")?
+                        let gy0 = i16_at(raw_slice, 4, "glyf")?
+                        let gx1 = i16_at(raw_slice, 6, "glyf")?
+                        let gy1 = i16_at(raw_slice, 8, "glyf")?
+                        if gx0 < font_xmin { font_xmin = gx0 }
+                        if gy0 < font_ymin { font_ymin = gy0 }
+                        if gx1 > font_xmax { font_xmax = gx1 }
+                        if gy1 > font_ymax { font_ymax = gy1 }
+                        if orig_lsb < min_lsb { min_lsb = orig_lsb }
+                        let width_i32 = gx1.to_i32() - gx0.to_i32()
+                        let ext_i32 = std.num.clamp<i32>(orig_lsb.to_i32() + width_i32, -32768, 32767)
+                        let rsb_i32 = std.num.clamp<i32>(advance_width.to_i32() - ext_i32, -32768, 32767)
+                        if rsb_i32.to_i16() < min_rsb { min_rsb = rsb_i32.to_i16() }
+                        if ext_i32.to_i16() > xmax_ext { xmax_ext = ext_i32.to_i16() }
+                    }
+                }
+            },
         }
     }
     all_loca.push(glyf.len().to_u32())
@@ -1377,23 +1667,33 @@ pub fn build_derived_ttf(
         hmtx.push_u16_be(adv)
         hmtx.push_u16_be(lsb.to_u16())
     }
-    for ag in appended_glyphs {
-        if ag.advance_width > adv_max { adv_max = ag.advance_width }
-        hmtx.push_u16_be(ag.advance_width)
-        hmtx.push_u16_be(ag.lsb.to_u16())
+    for i in 0..appended_advs.len() {
+        let adv = appended_advs[i]
+        let lsb = appended_lsbs[i]
+        if adv > adv_max { adv_max = adv }
+        hmtx.push_u16_be(adv)
+        hmtx.push_u16_be(lsb.to_u16())
     }
     let hmtx_vec = std.bytes.Bytes.into_vec(move hmtx)
 
-    // Merge GSUB
+    // Merge GSUB and optional COLR v0 / CPAL v0
     let existing_gsub_opt: Option<[u8]> = find_table_view(base.tables, b"GSUB")
     let merged_gsub = merge_gsub_non_destructive(existing_gsub_opt, new_gsub_lookups)?
+    let existing_colr_opt: Option<[u8]> = find_table_view(base.tables, b"COLR")
+    let existing_cpal_opt: Option<[u8]> = find_table_view(base.tables, b"CPAL")
+    let merged_colr_cpal = merge_colr_cpal_v0_non_destructive(existing_colr_opt, existing_cpal_opt, colr_v0_specs)?
 
-    let out_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(base.tables.len() + 1)
+    let out_tables: Vec<bglyph.ttf_minimal.RawTable> = Vec.with_capacity(base.tables.len() + 3)
     let wrote_gsub = false
+    let wrote_colr = false
+    let wrote_cpal = false
 
     for i in 0..base.tables.len() {
         let tag = base.tables[i].tag
-        if tag == b"glyf" {
+        if tag == b"DSIG" {
+            // Strip invalidated Authenticode DSIG signature table when emitting modified SFNT tables
+            continue
+        } else if tag == b"glyf" {
             out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: glyf_vec.clone() })
         } else if tag == b"loca" {
             out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: loca_vec.clone() })
@@ -1406,6 +1706,9 @@ pub fn build_derived_ttf(
             if adv_max > old_max {
                 write_u16_at(mut dm, 10, adv_max)
             }
+            write_u16_at(mut dm, 12, min_lsb.to_u16())
+            write_u16_at(mut dm, 14, min_rsb.to_u16())
+            write_u16_at(mut dm, 16, xmax_ext.to_u16())
             write_u16_at(mut dm, 34, total_ng.to_u16())
             out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move d })
         } else if tag == b"maxp" {
@@ -1487,6 +1790,20 @@ pub fn build_derived_ttf(
             if merged_gsub is .Some(mg) {
                 out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: mg.clone() })
             }
+        } else if tag == b"COLR" {
+            if merged_colr_cpal is .Some(pair) {
+                wrote_colr = true
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: pair.0.clone() })
+            } else {
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: base.tables[i].data.clone() })
+            }
+        } else if tag == b"CPAL" {
+            if merged_colr_cpal is .Some(pair) {
+                wrote_cpal = true
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: pair.1.clone() })
+            } else {
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: base.tables[i].data.clone() })
+            }
         } else {
             out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: base.tables[i].data.clone() })
         }
@@ -1495,6 +1812,14 @@ pub fn build_derived_ttf(
     if !wrote_gsub {
         if move merged_gsub is .Some(mg) {
             out_tables.push(bglyph.ttf_minimal.RawTable { tag: b"GSUB", data: move mg })
+        }
+    }
+    if merged_colr_cpal is .Some(pair) {
+        if !wrote_colr {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag: b"COLR", data: pair.0.clone() })
+        }
+        if !wrote_cpal {
+            out_tables.push(bglyph.ttf_minimal.RawTable { tag: b"CPAL", data: pair.1.clone() })
         }
     }
 

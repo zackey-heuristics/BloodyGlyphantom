@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 3,
+  "font": {
+    "family": "Composition Keyhole Suite",
+    "base": "assets/BIZUDGothic-Regular.ttf"
+  },
+  "rules": [
+    {
+      "id": "custom-slices",
+      "enabled": true,
+      "input": "地下室の扉",
+      "output": {
+        "type": "image",
+        "path": "assets/keyhole.png",
+        "threshold": 128,
+        "composition": {
+          "mode": "slices",
+          "segments": [
+            "地下室",
+            "の",
+            "扉"
+          ],
+          "weights": [
+            40,
+            20,
+            40
+          ]
+        }
+      }
+    },
+    {
+      "id": "custom-overlay",
+      "enabled": true,
+      "input": "管理室K7",
+      "output": {
+        "type": "image",
+        "path": "assets/keyhole.png",
+        "threshold": 128,
+        "composition": {
+          "mode": "overlay",
+          "segments": [
+            "管理室",
+            "K7"
+          ],
+          "seed": 771031,
+          "polarity": "dark-on-light",
+          "widthEm": 1.5
+        }
+      }
+    },
+    {
+      "id": "custom-reveal",
+      "enabled": true,
+      "input": "◆LOCK",
+      "output": {
+        "type": "image",
+        "path": "assets/keyhole.png",
+        "threshold": 128,
+        "composition": {
+          "mode": "reveal",
+          "segments": [
+            "◆",
+            "LOCK"
+          ],
+          "advanceAdjustEm": [
+            0,
+            0
+          ],
+          "centerEm": [
+            0.5,
+            0.3798828125
+          ],
+          "widthEm": 0.42,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    },
+    {
+      "id": "custom-qr",
+      "enabled": true,
+      "input": "第七保管庫",
+      "output": {
+        "type": "qr",
+        "value": "https://example.com/vault/k7",
+        "ecc": "M"
+      }
+    }
+  ],
+  "attachments": []
+}

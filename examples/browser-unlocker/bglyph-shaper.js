@@ -680,7 +680,7 @@
   // 2. Font Container (.ttf / .woff2) Table Extractor
   // ============================================================================
   const NEEDED_SHAPER_TABLES = new Set([
-    "head", "hhea", "maxp", "cmap", "hmtx", "loca", "glyf", "GDEF", "GSUB"
+    "head", "hhea", "maxp", "cmap", "hmtx", "loca", "glyf", "GDEF", "GSUB", "COLR", "CPAL"
   ]);
   const FORBIDDEN_DYNAMIC_TABLES = new Set(["CFF ", "CFF2", "fvar", "gvar"]);
 
@@ -2003,6 +2003,82 @@
     const gdefClassFn = parseGdefGlyphClass(tables.GDEF || null);
     const gsubEngine = parseGsubTable(tables.GSUB || null, gdefClassFn);
     const glyphDecoder = buildGlyphDecoder(glyf, locaOffsets, numGlyphs);
+    const colrV0Map = parseColrCpalV0(tables.COLR || null, tables.CPAL || null);
+
+    function parseColrCpalV0(colrBytes, cpalBytes) {
+      if (!colrBytes || !cpalBytes || colrBytes.length < 14 || cpalBytes.length < 12) {
+        return null;
+      }
+      const colrVer = u16At(colrBytes, 0, "COLR");
+      const numBase = u16At(colrBytes, 2, "COLR");
+      const baseOff = u32At(colrBytes, 4, "COLR");
+      const layerOff = u32At(colrBytes, 8, "COLR");
+      const numLayer = u16At(colrBytes, 12, "COLR");
+      if (colrVer !== 0 || numBase === 0) return null;
+      if (baseOff + numBase * 6 > colrBytes.length || layerOff + numLayer * 4 > colrBytes.length) {
+        return null;
+      }
+
+      const cpalVer = u16At(cpalBytes, 0, "CPAL");
+      const numPalEntries = u16At(cpalBytes, 2, "CPAL");
+      const numPalettes = u16At(cpalBytes, 4, "CPAL");
+      const numColors = u16At(cpalBytes, 6, "CPAL");
+      const firstColorOff = u32At(cpalBytes, 8, "CPAL");
+      if (cpalVer > 1 || numPalettes === 0 || 12 + numPalettes * 2 > cpalBytes.length) {
+        return null;
+      }
+      const pal0Base = u16At(cpalBytes, 12, "CPAL");
+      if (firstColorOff + numColors * 4 > cpalBytes.length) return null;
+
+      function hexByte(b) {
+        return (b < 16 ? "0" : "") + b.toString(16).toUpperCase();
+      }
+
+      const map = new Map();
+      for (let i = 0; i < numBase; i++) {
+        const bAt = baseOff + i * 6;
+        const baseGid = u16At(colrBytes, bAt, "COLR");
+        const firstL = u16At(colrBytes, bAt + 2, "COLR");
+        const countL = u16At(colrBytes, bAt + 4, "COLR");
+        if (firstL + countL > numLayer) continue;
+        const layers = [];
+        for (let k = 0; k < countL; k++) {
+          const lAt = layerOff + (firstL + k) * 4;
+          const layerGid = u16At(colrBytes, lAt, "COLR");
+          const palIdx = u16At(colrBytes, lAt + 2, "COLR");
+          if (palIdx === 0xffff) {
+            layers.push({ layerGid, fill: null, opacity: 1 });
+          } else if (palIdx < numPalEntries && pal0Base + palIdx < numColors) {
+            const cAt = firstColorOff + (pal0Base + palIdx) * 4;
+            const b = cpalBytes[cAt];
+            const g = cpalBytes[cAt + 1];
+            const r = cpalBytes[cAt + 2];
+            const a = cpalBytes[cAt + 3];
+            layers.push({
+              layerGid,
+              fill: "#" + hexByte(r) + hexByte(g) + hexByte(b),
+              opacity: a / 255
+            });
+          } else {
+            layers.push({ layerGid, fill: null, opacity: 1 });
+          }
+        }
+        map.set(baseGid, layers);
+      }
+      return map.size > 0 ? map : null;
+    }
+
+    function pushLayerPath(layersOut, fill, opacity, pathStr) {
+      if (!pathStr || opacity <= 0) return;
+      if (layersOut.length > 0) {
+        const prev = layersOut[layersOut.length - 1];
+        if (prev.fill === fill && Math.abs(prev.opacity - opacity) < 1e-6) {
+          prev.d += pathStr;
+          return;
+        }
+      }
+      layersOut.push({ fill, opacity, d: pathStr });
+    }
 
     function resolveFeatures(opts) {
       if (opts && Array.isArray(opts.features)) {
@@ -2014,6 +2090,7 @@
 
     function buildSpanSvgSpec(glyphItems) {
       const pathParts = [];
+      const paintLayers = [];
       let penX = 0;
       let yTop = ascent;
       let yBottom = descent;
@@ -2021,10 +2098,30 @@
       for (let i = 0; i < glyphItems.length; i++) {
         const g = glyphItems[i].gid;
         const adv = glyphItems[i].advance;
-        const geom = glyphDecoder.appendGlyphSvgPath(g, penX, pathParts);
-        if (!geom.empty) {
-          if (geom.yMax > yTop) yTop = geom.yMax;
-          if (geom.yMin < yBottom) yBottom = geom.yMin;
+        const colrLayers = colrV0Map ? colrV0Map.get(g) : null;
+        if (colrLayers) {
+          for (let k = 0; k < colrLayers.length; k++) {
+            const cl = colrLayers[k];
+            const lParts = [];
+            const lGeom = glyphDecoder.appendGlyphSvgPath(cl.layerGid, penX, lParts);
+            if (!lGeom.empty) {
+              if (lGeom.yMax > yTop) yTop = lGeom.yMax;
+              if (lGeom.yMin < yBottom) yBottom = lGeom.yMin;
+              const lStr = lParts.join("");
+              pushLayerPath(paintLayers, cl.fill, cl.opacity, lStr);
+              if (cl.fill === null) pathParts.push(lStr);
+            }
+          }
+        } else {
+          const gParts = [];
+          const geom = glyphDecoder.appendGlyphSvgPath(g, penX, gParts);
+          if (!geom.empty) {
+            if (geom.yMax > yTop) yTop = geom.yMax;
+            if (geom.yMin < yBottom) yBottom = geom.yMin;
+            const gStr = gParts.join("");
+            pathParts.push(gStr);
+            pushLayerPath(paintLayers, null, 1, gStr);
+          }
         }
         penX += adv;
       }
@@ -2033,6 +2130,7 @@
       const viewHeight = Math.max(1, yTop - yBottom);
       return {
         pathData: pathParts.join(""),
+        layers: paintLayers,
         viewBox: "0 " + fmtCoord(-yTop) + " " + fmtCoord(viewWidth) + " " + fmtCoord(viewHeight),
         widthEm: viewWidth / upem,
         heightEm: viewHeight / upem,
@@ -2145,10 +2243,57 @@
     function renderToSVGString(text, opts) {
       const lines = shapeText(text, opts);
       const lineStep = (ascent - descent + Math.max(0, lineGap)) * 1.15;
-      const pathParts = [];
+      const paintLayers = [];
       let maxWidth = upem;
       let yMaxTop = ascent;
       let yMinBottom = descent;
+
+      function emitShiftedGlyph(gid, penX, yShift, li, fill, opacity) {
+        const localParts = [];
+        if (yShift === 0) {
+          const geom = glyphDecoder.appendGlyphSvgPath(gid, penX, localParts);
+          if (!geom.empty) {
+            if (li === 0 && geom.yMax > yMaxTop) yMaxTop = geom.yMax;
+            if (geom.yMin < yMinBottom) yMinBottom = geom.yMin;
+            pushLayerPath(paintLayers, fill, opacity, localParts.join(""));
+          }
+          return;
+        }
+        const geomRef = glyphDecoder.getGlyphGeometry(gid);
+        if (geomRef.empty) return;
+        const shiftedMin = geomRef.yMin - yShift;
+        if (shiftedMin < yMinBottom) yMinBottom = shiftedMin;
+        for (let c = 0; c < geomRef.contours.length; c++) {
+          const exp = geomRef.contours[c];
+          const E = exp.length;
+          let startOn = 0;
+          for (let s = 0; s < E; s++) {
+            if (exp[s].onCurve) { startOn = s; break; }
+          }
+          const p0 = exp[startOn];
+          localParts.push("M" + fmtCoord(penX + p0.x) + " " + fmtCoord(-p0.y + yShift));
+          let k = 0;
+          while (k < E) {
+            const n1 = exp[(startOn + k + 1) % E];
+            if (n1.onCurve) {
+              if (k + 1 < E) {
+                localParts.push("L" + fmtCoord(penX + n1.x) + " " + fmtCoord(-n1.y + yShift));
+              }
+              k += 1;
+            } else {
+              const n2 = exp[(startOn + k + 2) % E];
+              localParts.push(
+                "Q" +
+                  fmtCoord(penX + n1.x) + " " + fmtCoord(-n1.y + yShift) + " " +
+                  fmtCoord(penX + n2.x) + " " + fmtCoord(-n2.y + yShift)
+              );
+              k += 2;
+            }
+          }
+          localParts.push("Z");
+        }
+        pushLayerPath(paintLayers, fill, opacity, localParts.join(""));
+      }
 
       for (let li = 0; li < lines.length; li++) {
         const ln = lines[li];
@@ -2156,47 +2301,13 @@
         let penX = 0;
         for (let gi = 0; gi < ln.glyphs.length; gi++) {
           const g = ln.glyphs[gi];
-          const localParts = [];
-          const geom = glyphDecoder.appendGlyphSvgPath(g.gid, penX, localParts);
-          if (!geom.empty) {
-            if (li === 0 && geom.yMax > yMaxTop) yMaxTop = geom.yMax;
-            const shiftedMin = geom.yMin - yShift;
-            if (shiftedMin < yMinBottom) yMinBottom = shiftedMin;
-            if (yShift === 0) {
-              for (let p = 0; p < localParts.length; p++) pathParts.push(localParts[p]);
-            } else {
-              // Offset Y coordinates down by +yShift in SVG Y-down space
-              const geomRef = glyphDecoder.getGlyphGeometry(g.gid);
-              for (let c = 0; c < geomRef.contours.length; c++) {
-                const exp = geomRef.contours[c];
-                const E = exp.length;
-                let startOn = 0;
-                for (let s = 0; s < E; s++) {
-                  if (exp[s].onCurve) { startOn = s; break; }
-                }
-                const p0 = exp[startOn];
-                pathParts.push("M" + fmtCoord(penX + p0.x) + " " + fmtCoord(-p0.y + yShift));
-                let k = 0;
-                while (k < E) {
-                  const n1 = exp[(startOn + k + 1) % E];
-                  if (n1.onCurve) {
-                    if (k + 1 < E) {
-                      pathParts.push("L" + fmtCoord(penX + n1.x) + " " + fmtCoord(-n1.y + yShift));
-                    }
-                    k += 1;
-                  } else {
-                    const n2 = exp[(startOn + k + 2) % E];
-                    pathParts.push(
-                      "Q" +
-                        fmtCoord(penX + n1.x) + " " + fmtCoord(-n1.y + yShift) + " " +
-                        fmtCoord(penX + n2.x) + " " + fmtCoord(-n2.y + yShift)
-                    );
-                    k += 2;
-                  }
-                }
-                pathParts.push("Z");
-              }
+          const colrLayers = colrV0Map ? colrV0Map.get(g.gid) : null;
+          if (colrLayers) {
+            for (let k = 0; k < colrLayers.length; k++) {
+              emitShiftedGlyph(colrLayers[k].layerGid, penX, yShift, li, colrLayers[k].fill, colrLayers[k].opacity);
             }
+          } else {
+            emitShiftedGlyph(g.gid, penX, yShift, li, null, 1);
           }
           penX += g.advance;
         }
@@ -2209,11 +2320,18 @@
       const vb = "0 " + fmtCoord(-yMaxTop) + " " + fmtCoord(maxWidth) + " " + fmtCoord(totalH);
       const wEm = (maxWidth / upem).toFixed(4);
       const hEm = (totalH / upem).toFixed(4);
+      let pathsXml = "";
+      for (let i = 0; i < paintLayers.length; i++) {
+        const pl = paintLayers[i];
+        const fillAttr = pl.fill ? ' fill="' + pl.fill + '"' : "";
+        const opAttr = pl.opacity < 0.999 ? ' fill-opacity="' + pl.opacity.toFixed(4) + '"' : "";
+        pathsXml += '<path d="' + pl.d + '"' + fillAttr + opAttr + "/>";
+      }
       return (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + vb + '" ' +
         'style="width:' + wEm + "em;height:" + hEm + 'em;overflow:visible" ' +
         'fill="currentColor" aria-hidden="true" focusable="false">' +
-        '<path d="' + pathParts.join("") + '"/></svg>'
+        pathsXml + "</svg>"
       );
     }
 
@@ -2232,7 +2350,16 @@
       svgEl.style.verticalAlign = spec.verticalAlignEm.toFixed(4) + "em";
       svgEl.style.overflow = "visible";
 
-      if (spec.pathData) {
+      if (spec.layers && spec.layers.length > 0) {
+        for (let i = 0; i < spec.layers.length; i++) {
+          const pl = spec.layers[i];
+          const pathEl = doc.createElementNS(SVG_NS, "path");
+          pathEl.setAttribute("d", pl.d);
+          if (pl.fill) pathEl.setAttribute("fill", pl.fill);
+          if (pl.opacity < 0.999) pathEl.setAttribute("fill-opacity", pl.opacity.toFixed(4));
+          svgEl.appendChild(pathEl);
+        }
+      } else if (spec.pathData) {
         const pathEl = doc.createElementNS(SVG_NS, "path");
         pathEl.setAttribute("d", spec.pathData);
         svgEl.appendChild(pathEl);
@@ -2369,6 +2496,7 @@
       lineGap,
       numGlyphs,
       hasGsub: Boolean(gsubEngine),
+      hasColrV0: Boolean(colrV0Map),
       mapCodepoint,
       shapeLine,
       shapeText,

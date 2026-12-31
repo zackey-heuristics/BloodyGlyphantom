@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 3,
+  "font": {
+    "family": "Composition Etch",
+    "base": "assets/BIZUDGothic-Regular.ttf"
+  },
+  "rules": [
+    {
+      "id": "04-etch",
+      "enabled": true,
+      "input": "■REC",
+      "output": {
+        "type": "image",
+        "path": "assets/tape.png",
+        "threshold": 144,
+        "composition": {
+          "mode": "reveal",
+          "segments": [
+            "■",
+            "REC"
+          ],
+          "advanceAdjustEm": [
+            0,
+            0
+          ],
+          "centerEm": [
+            0.5,
+            0.3798828125
+          ],
+          "widthEm": 0.65625,
+          "inkColor": "#FFFFFF"
+        }
+      }
+    }
+  ],
+  "attachments": []
+}

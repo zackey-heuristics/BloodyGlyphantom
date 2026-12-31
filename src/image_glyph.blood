@@ -15,6 +15,17 @@ pub enum ImageGlyphError {
 }
 
 @derive(Eq, Show)
+pub struct BinaryImageMask {
+    pub format: ImageFormat
+    pub orig_width: u32
+    pub orig_height: u32
+    pub grid_width: u32
+    pub grid_height: u32
+    pub dark_pixels: u64
+    pub dark: Vec<bool>
+}
+
+@derive(Eq, Show)
 pub struct ImageGlyphResult {
     pub format: ImageFormat
     pub orig_width: u32
@@ -55,15 +66,12 @@ pub fn detect_png_or_jpeg(bytes: [u8]) -> ImageFormat fails { ImageGlyphError } 
 }
 
 /// Decodes a PNG or JPEG image, composites transparency onto white, resizes while preserving
-/// aspect ratio, thresholds luminance, and builds merged TrueType contours.
-pub fn compile_image_to_glyph(
+/// aspect ratio up to `max_grid_dim`, and thresholds luminance into a binary mask (`true` = dark ink).
+pub fn decode_image_to_binary_mask(
     bytes: [u8],
     threshold: u8,
     max_grid_dim: u32,
-    upem: u16,
-    ascent: i16,
-    descent: i16,
-) -> ImageGlyphResult fails { ImageGlyphError } {
+) -> BinaryImageMask fails { ImageGlyphError } {
     let fmt = detect_png_or_jpeg(bytes)?
     let decoded = image.decode(bytes, image.Caps.default()) catch {
         _ => fail ImageGlyphError.DecodeFailed,
@@ -120,10 +128,32 @@ pub fn compile_image_to_glyph(
         dark.push(is_dark)
     }
 
+    BinaryImageMask {
+        format: fmt,
+        orig_width: orig_w,
+        orig_height: orig_h,
+        grid_width: target_w,
+        grid_height: target_h,
+        dark_pixels: dark_count,
+        dark: move dark,
+    }
+}
+
+/// Decodes a PNG or JPEG image, composites transparency onto white, resizes while preserving
+/// aspect ratio, thresholds luminance, and builds merged TrueType contours.
+pub fn compile_image_to_glyph(
+    bytes: [u8],
+    threshold: u8,
+    max_grid_dim: u32,
+    upem: u16,
+    ascent: i16,
+    descent: i16,
+) -> ImageGlyphResult fails { ImageGlyphError } {
+    let mask = decode_image_to_binary_mask(bytes, threshold, max_grid_dim)?
     let outline = bglyph.contour.bitmap_to_outline(
-        dark,
-        target_w,
-        target_h,
+        mask.dark,
+        mask.grid_width,
+        mask.grid_height,
         2,
         upem,
         ascent,
@@ -135,13 +165,13 @@ pub fn compile_image_to_glyph(
     let pts = outline.point_count()
     let cnts = outline.contour_count()
     ImageGlyphResult {
-        format: fmt,
-        orig_width: orig_w,
-        orig_height: orig_h,
-        grid_width: target_w,
-        grid_height: target_h,
-        dark_pixels: dark_count,
-        empty_after_threshold: dark_count == 0,
+        format: mask.format,
+        orig_width: mask.orig_width,
+        orig_height: mask.orig_height,
+        grid_width: mask.grid_width,
+        grid_height: mask.grid_height,
+        dark_pixels: mask.dark_pixels,
+        empty_after_threshold: mask.dark_pixels == 0,
         high_complexity: pts > HIGH_POINT_THRESHOLD || cnts > HIGH_CONTOUR_THRESHOLD,
         outline: move outline,
     }

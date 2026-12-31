@@ -28,6 +28,8 @@ pub struct GlyphOutline {
 @derive(Copy, Eq, Show)
 pub enum ContourError {
     InvalidDimensions
+    CoordinateOverflow
+    ZeroWidthSlice { index: u64 }
     TooManyContours { count: u64 }
     TooManyPoints { count: u64 }
 }
@@ -123,6 +125,417 @@ priv struct ActiveSpan {
     c1: u32
     r0: u32
     r1: u32
+}
+
+/// Coalesces a top-to-bottom binary grid (`dark.len() == grid_w * grid_h`) into merged axis-aligned
+/// `RectI16` rectangles inside `[x_left .. x_left + span_w]` and `[y_top - span_h .. y_top]`,
+/// pre-rounding shared grid coordinates so adjacent cells never form seam gaps.
+pub fn bitmap_to_rects_in_box(
+    dark: [bool],
+    grid_w: u32,
+    grid_h: u32,
+    x_left: i64,
+    y_top: i64,
+    span_w: i64,
+    span_h: i64,
+) -> Vec<RectI16> fails { ContourError } {
+    if grid_w == 0 || grid_h == 0 || span_w <= 0 || span_h <= 0 {
+        fail ContourError.InvalidDimensions
+    }
+    let expected = grid_w.to_u64() * grid_h.to_u64()
+    if dark.len() != expected {
+        fail ContourError.InvalidDimensions
+    }
+    let x_right = x_left + span_w
+    let y_bot = y_top - span_h
+    if x_left < -32768 || x_right > 32767 || y_bot < -32768 || y_top > 32767 {
+        fail ContourError.CoordinateOverflow
+    }
+
+    let gw = grid_w.to_i64()
+    let gh = grid_h.to_i64()
+    let gx: Vec<i16> = Vec.with_capacity((grid_w + 1).to_u64())
+    for c in 0..=gw {
+        let dx = (c * span_w * 2 + gw) / (gw * 2)
+        gx.push((x_left + dx).to_i16())
+    }
+    let gy: Vec<i16> = Vec.with_capacity((grid_h + 1).to_u64())
+    for r in 0..=gh {
+        let dy = (r * span_h * 2 + gh) / (gh * 2)
+        gy.push((y_top - dy).to_i16())
+    }
+
+    let active: Vec<ActiveSpan> = []
+    let rects: Vec<RectI16> = []
+
+    for r in 0..grid_h {
+        let row_spans: Vec<(u32, u32)> = []
+        let c: u32 = 0
+        while c < grid_w {
+            let idx = r.to_u64() * grid_w.to_u64() + c.to_u64()
+            if !dark[idx] {
+                c += 1
+                continue
+            }
+            let c_start = c
+            c += 1
+            while c < grid_w && dark[r.to_u64() * grid_w.to_u64() + c.to_u64()] {
+                c += 1
+            }
+            row_spans.push((c_start, c))
+        }
+
+        let next_active: Vec<ActiveSpan> = Vec.with_capacity(row_spans.len())
+        let used_new: Vec<bool> = Vec.filled(row_spans.len(), false)
+
+        for prev in active {
+            let matched = false
+            for j in 0..row_spans.len() {
+                if !used_new[j] && row_spans[j].0 == prev.c0 && row_spans[j].1 == prev.c1 {
+                    used_new[j] = true
+                    next_active.push(ActiveSpan {
+                        c0: prev.c0,
+                        c1: prev.c1,
+                        r0: prev.r0,
+                        r1: r + 1,
+                    })
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                let x0 = gx[prev.c0.to_u64()]
+                let x1 = gx[prev.c1.to_u64()]
+                let y1 = gy[prev.r0.to_u64()]
+                let y0 = gy[prev.r1.to_u64()]
+                if x0 < x1 && y0 < y1 {
+                    rects.push(RectI16 { x0, y0, x1, y1 })
+                }
+            }
+        }
+
+        for j in 0..row_spans.len() {
+            if !used_new[j] {
+                next_active.push(ActiveSpan {
+                    c0: row_spans[j].0,
+                    c1: row_spans[j].1,
+                    r0: r,
+                    r1: r + 1,
+                })
+            }
+        }
+        active = move next_active
+    }
+
+    for prev in active {
+        let x0 = gx[prev.c0.to_u64()]
+        let x1 = gx[prev.c1.to_u64()]
+        let y1 = gy[prev.r0.to_u64()]
+        let y0 = gy[prev.r1.to_u64()]
+        if x0 < x1 && y0 < y1 {
+            rects.push(RectI16 { x0, y0, x1, y1 })
+        }
+    }
+
+    if rects.len() > 32767 {
+        fail ContourError.TooManyContours { count: rects.len() }
+    }
+    if rects.len() * 4 > 65535 {
+        fail ContourError.TooManyPoints { count: rects.len() * 4 }
+    }
+    rects
+}
+
+priv fn clip_poly_min_x(poly: [PtI16], min_x: i32) -> Vec<PtI16> {
+    let n = poly.len()
+    if n < 3 { return [] }
+    let out: Vec<PtI16> = Vec.with_capacity(n + 2)
+    for i in 0..n {
+        let cur = poly[i]
+        let prev = poly[(i + n - 1) % n]
+        let cur_in = cur.x.to_i32() >= min_x
+        let prev_in = prev.x.to_i32() >= min_x
+        if cur_in != prev_in {
+            let dx = (cur.x.to_i32() - prev.x.to_i32()).to_f64()
+            let t = (min_x - prev.x.to_i32()).to_f64() / dx
+            let iy = std.f64.round(prev.y.to_f64() + t * (cur.y.to_i32() - prev.y.to_i32()).to_f64()).to_i32()
+            let iy_c = std.num.clamp<i32>(iy, -32768, 32767).to_i16()
+            out.push(PtI16 { x: min_x.to_i16(), y: iy_c })
+        }
+        if cur_in {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+priv fn clip_poly_max_x(poly: [PtI16], max_x: i32) -> Vec<PtI16> {
+    let n = poly.len()
+    if n < 3 { return [] }
+    let out: Vec<PtI16> = Vec.with_capacity(n + 2)
+    for i in 0..n {
+        let cur = poly[i]
+        let prev = poly[(i + n - 1) % n]
+        let cur_in = cur.x.to_i32() <= max_x
+        let prev_in = prev.x.to_i32() <= max_x
+        if cur_in != prev_in {
+            let dx = (cur.x.to_i32() - prev.x.to_i32()).to_f64()
+            let t = (max_x - prev.x.to_i32()).to_f64() / dx
+            let iy = std.f64.round(prev.y.to_f64() + t * (cur.y.to_i32() - prev.y.to_i32()).to_f64()).to_i32()
+            let iy_c = std.num.clamp<i32>(iy, -32768, 32767).to_i16()
+            out.push(PtI16 { x: max_x.to_i16(), y: iy_c })
+        }
+        if cur_in {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+priv fn polygon_signed_area2(poly: [PtI16]) -> i64 {
+    let n = poly.len()
+    if n < 3 { return 0 }
+    let sum: i64 = 0
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        sum += a.x.to_i64() * b.y.to_i64() - b.x.to_i64() * a.y.to_i64()
+    }
+    sum
+}
+
+/// Slices a compiled full-image `GlyphOutline` across `weights.len() >= 2` vertical bands using
+/// shared rounded integer cut boundaries (`0 = cuts[0] < cuts[1] < ... < cuts[N] = full.advance_width`),
+/// translating each slice's contours to local `[0 .. slice_width]` coordinates so adjacent advances sum
+/// to `full.advance_width` with zero seam gaps or per-slice rescaling.
+pub fn slice_outline_by_weights(
+    full: view GlyphOutline,
+    weights: [f64],
+) -> (Vec<GlyphOutline>, Vec<i32>) fails { ContourError } {
+    let n = weights.len()
+    if n < 2 || full.advance_width == 0 {
+        fail ContourError.InvalidDimensions
+    }
+    let sum_w: f64 = 0.0
+    for w in weights {
+        if !(w > 0.0) {
+            fail ContourError.InvalidDimensions
+        }
+        sum_w += w
+    }
+    if !(sum_w > 0.0) {
+        fail ContourError.InvalidDimensions
+    }
+
+    let total_adv = full.advance_width.to_i32()
+    let cuts: Vec<i32> = Vec.with_capacity(n + 1)
+    cuts.push(0)
+    let cum: f64 = 0.0
+    for k in 0..(n - 1) {
+        cum += weights[k]
+        let c_val = std.f64.round(total_adv.to_f64() * (cum / sum_w)).to_i32()
+        cuts.push(c_val)
+    }
+    cuts.push(total_adv)
+
+    for k in 0..n {
+        if cuts[k + 1] - cuts[k] <= 0 {
+            fail ContourError.ZeroWidthSlice { index: k }
+        }
+    }
+
+    let slices: Vec<GlyphOutline> = Vec.with_capacity(n)
+    for k in 0..n {
+        let lo = cuts[k]
+        let hi = cuts[k + 1]
+        let slice_adv = (hi - lo).to_u16()
+        let out_contours: Vec<Vec<PtI16>> = []
+        let x_min: i16 = 32767
+        let y_min: i16 = 32767
+        let x_max: i16 = -32767
+        let y_max: i16 = -32767
+
+        for cnt in full.contours {
+            let c1 = clip_poly_min_x(cnt, lo)
+            if c1.len() < 3 { continue }
+            let c2 = clip_poly_max_x(c1, hi)
+            if c2.len() < 3 { continue }
+
+            // Deduplicate consecutive identical points and shift X by `-lo`
+            let shifted: Vec<PtI16> = Vec.with_capacity(c2.len())
+            for pt in c2 {
+                let sx = (pt.x.to_i32() - lo).to_i16()
+                let sy = pt.y
+                if shifted.len() > 0 && shifted[shifted.len() - 1].x == sx && shifted[shifted.len() - 1].y == sy {
+                    continue
+                }
+                shifted.push(PtI16 { x: sx, y: sy })
+            }
+            if shifted.len() > 1 && shifted[0].x == shifted[shifted.len() - 1].x && shifted[0].y == shifted[shifted.len() - 1].y {
+                let _ = try shifted.pop()
+            }
+            if shifted.len() < 3 || polygon_signed_area2(shifted) == 0 {
+                continue
+            }
+            for pt in shifted {
+                if pt.x < x_min { x_min = pt.x }
+                if pt.y < y_min { y_min = pt.y }
+                if pt.x > x_max { x_max = pt.x }
+                if pt.y > y_max { y_max = pt.y }
+            }
+            out_contours.push(move shifted)
+        }
+
+        if out_contours.is_empty() {
+            slices.push(empty_outline(slice_adv))
+        } else {
+            slices.push(GlyphOutline {
+                contours: move out_contours,
+                advance_width: slice_adv,
+                lsb: x_min,
+                x_min,
+                y_min,
+                x_max,
+                y_max,
+            })
+        }
+    }
+    (move slices, move cuts)
+}
+
+@derive(Eq, Show)
+pub struct OverlayPlanesResult {
+    pub plane0: GlyphOutline
+    pub plane1: GlyphOutline
+    pub sub_w: u32
+    pub sub_h: u32
+    pub pattern_w_units: i32
+    pub pattern_h_units: i32
+    pub origin0_x: i32
+    pub origin1_x: i32
+    pub y_top: i32
+    pub plane0_bits: Vec<bool>
+    pub plane1_bits: Vec<bool>
+}
+
+/// Builds two deterministic 2x2-subcell visual-cryptography share planes (each exactly 50% subcell coverage)
+/// using the documented 32-bit LCG `s = (1664525 * s + 1013904223) mod 2^32` and mask set `[3, 5, 6, 9, 10, 12]`.
+/// Plane 0 and Plane 1 both carry positive advance widths, while Plane 1 shifts its contours left by `-plane0.advance_width`
+/// so independent adjacent runs physically superimpose at the exact same coordinates.
+pub fn build_overlay_planes(
+    dark: [bool],
+    grid_w: u32,
+    grid_h: u32,
+    seed: u32,
+    light_on_dark: bool,
+    width_em_opt: Option<f64>,
+    upem: u16,
+    ascent: i16,
+    descent: i16,
+) -> OverlayPlanesResult fails { ContourError } {
+    if grid_w == 0 || grid_h == 0 || dark.len() != grid_w.to_u64() * grid_h.to_u64() {
+        fail ContourError.InvalidDimensions
+    }
+    let sub_w = grid_w * 2
+    let sub_h = grid_h * 2
+    let sub_total = sub_w.to_u64() * sub_h.to_u64()
+    let plane0_bits: Vec<bool> = Vec.filled(sub_total, false)
+    let plane1_bits: Vec<bool> = Vec.filled(sub_total, false)
+    let masks: [u8; 6] = [3, 5, 6, 9, 10, 12]
+
+    let s: u64 = seed.to_u64() & 0xFFFF_FFFFu64
+    for y in 0..grid_h {
+        for x in 0..grid_w {
+            s = (1664525u64 * s + 1013904223u64) & 0xFFFF_FFFFu64
+            let pick = (6u64 * s) >> 32
+            let m0 = masks[if pick < 6 { pick } else { 5 }]
+            let is_dark = dark[y.to_u64() * grid_w.to_u64() + x.to_u64()]
+            let use_same = if light_on_dark { is_dark } else { !is_dark }
+            let m1: u8 = if use_same { m0 } else { (~m0) & 0x0Fu8 }
+
+            for r in 0..4u8 {
+                let dx = (r & 1u8).to_u32()
+                let dy = (r >> 1u8).to_u32()
+                let p = (y * 2 + dy).to_u64() * sub_w.to_u64() + (x * 2 + dx).to_u64()
+                plane0_bits[p] = ((m0 >> r) & 1u8) != 0
+                plane1_bits[p] = ((m1 >> r) & 1u8) != 0
+            }
+        }
+    }
+
+    let em = upem.to_i64()
+    let asc = ascent.to_i64()
+    let desc = descent.to_i64()
+    let box_h = if asc > desc { asc - desc } else { em }
+
+    let pat_w: i64 = if width_em_opt is .Some(we) {
+        std.num.max<i64>(2, std.f64.round(we * upem.to_f64()).to_i64())
+    } else {
+        // Default: fit height to 0.85 em while preserving aspect ratio (clamped within safe i16 bounds)
+        let def_h = std.num.max<i64>(2, (em * 85 + 50) / 100)
+        std.num.clamp<i64>((def_h * sub_w.to_i64() * 2 + sub_h.to_i64()) / (sub_h.to_i64() * 2), 2, 12000)
+    }
+    let pat_h: i64 = std.num.max<i64>(2, (pat_w * sub_h.to_i64() * 2 + sub_w.to_i64()) / (sub_w.to_i64() * 2))
+    if pat_w > 16000 || pat_h > 16000 {
+        fail ContourError.CoordinateOverflow
+    }
+
+    // Both segments carry positive advance widths; default to 1 em each when pattern fits within 2 em,
+    // or expand symmetrically so total advance >= pat_w.
+    let seg_adv_i64 = std.num.max<i64>(em, (pat_w + 1) / 2)
+    if seg_adv_i64 > 16000 {
+        fail ContourError.CoordinateOverflow
+    }
+    let total_adv = seg_adv_i64 * 2
+    let origin0: i64 = (total_adv - pat_w) / 2
+    let origin1: i64 = origin0 - seg_adv_i64
+    let y_top: i64 = desc + (box_h + pat_h) / 2
+
+    let rects0 = bitmap_to_rects_in_box(plane0_bits, sub_w, sub_h, origin0, y_top, pat_w, pat_h)?
+    let rects1 = bitmap_to_rects_in_box(plane1_bits, sub_w, sub_h, origin1, y_top, pat_w, pat_h)?
+    let adv_u16 = seg_adv_i64.to_u16()
+
+    OverlayPlanesResult {
+        plane0: outlines_from_rects(rects0, adv_u16),
+        plane1: outlines_from_rects(rects1, adv_u16),
+        sub_w,
+        sub_h,
+        pattern_w_units: pat_w.to_i32(),
+        pattern_h_units: pat_h.to_i32(),
+        origin0_x: origin0.to_i32(),
+        origin1_x: origin1.to_i32(),
+        y_top: y_top.to_i32(),
+        plane0_bits: move plane0_bits,
+        plane1_bits: move plane1_bits,
+    }
+}
+
+/// Builds a zero-advance stencil layer `GlyphOutline` centered at `(local_cx, local_cy)` in font design units
+/// with unpadded exact width `w_units` and aspect-preserving height `h_units`.
+pub fn build_reveal_stencil_outline(
+    dark: [bool],
+    grid_w: u32,
+    grid_h: u32,
+    local_cx: i32,
+    local_cy: i32,
+    w_units: i32,
+    h_units: i32,
+) -> GlyphOutline fails { ContourError } {
+    if grid_w == 0 || grid_h == 0 || w_units <= 0 || h_units <= 0 {
+        fail ContourError.InvalidDimensions
+    }
+    let x_left = std.f64.round(local_cx.to_f64() - w_units.to_f64() * 0.5).to_i64()
+    let y_top = std.f64.round(local_cy.to_f64() + h_units.to_f64() * 0.5).to_i64()
+    let rects = bitmap_to_rects_in_box(
+        dark,
+        grid_w,
+        grid_h,
+        x_left,
+        y_top,
+        w_units.to_i64(),
+        h_units.to_i64(),
+    )?
+    outlines_from_rects(rects, 0u16)
 }
 
 /// Converts a top-to-bottom monochrome grid (`dark.len() == grid_w * grid_h`) into merged

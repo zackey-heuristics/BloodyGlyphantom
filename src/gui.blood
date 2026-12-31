@@ -439,7 +439,32 @@ pub enum Msg {
     SetRuleThreshold { val: f32 }
     SetRuleQrEcc { ecc_idx: u64 }
 
-    // Preview controls
+    // Multi-segment Image Composition authoring actions (4 modes: standard, slices, overlay, reveal)
+    SetRuleImageCompositionMode { mode_idx: u64 }
+    ToggleRuleSegmentBoundary { boundary_idx: u64 }
+    SuggestRuleSegments
+    ApplySuggestedRuleSegments
+    DismissSuggestedRuleSegments
+    SetRuleSliceWeightText { seg_idx: u64, text: str }
+    AdjustRuleSliceWeight { seg_idx: u64, delta: f64 }
+    ResetRuleSliceEqualWeights
+    SetRuleOverlaySeedText { text: str }
+    StepRuleOverlaySeed
+    SetRuleOverlayPolarity { pol_idx: u64 }
+    SetRuleOverlayWidthSlider { val: f32 }
+    SetRuleOverlayWidthText { text: str }
+    AutoPlaceRevealOnStroke
+    SetRuleRevealCenterSlider { axis: u64, val: f32 }
+    SetRuleRevealCenterText { axis: u64, text: str }
+    DragRevealZoomLoupe { is_start: bool, ratio_x: f32, ratio_y: f32 }
+    SetRuleRevealWidthSlider { val: f32 }
+    SetRuleRevealWidthText { text: str }
+    SetRuleRevealInkColor { text: str }
+    SetRuleRevealAdvanceSlider { seg_idx: u64, val: f32 }
+    SetRuleRevealAdvanceText { seg_idx: u64, text: str }
+    ZeroRuleRevealAdvanceAdjust
+
+    // Preview controls & Multi-run / Background / High-DPI Zoom Loupe controls (0 TTF rebuilds!)
     SetPreviewMode { mode_idx: u64 }
     SetPreviewWord { text: str }
     SetPreviewManuscriptLine { line_idx: u64, text: str }
@@ -448,6 +473,17 @@ pub enum Msg {
     TogglePreviewCompareBase
     TogglePreviewDarkBg
     SetPreviewSize { val: f32 }
+    SetPreviewRunMode { mode_idx: u64 }
+    SelectPreviewIsolatedSegment { seg_idx: u64 }
+    ApplyPreviewComparisonPreset { run_mode: u64, segments: Vec<str> }
+    SetPreviewCustomSegmentsInput { text: str }
+    SetPreviewBgPreset { rgb_opt: Option<u32> }
+    SetPreviewBgCustomHex { text: str }
+    TogglePreviewZoomLoupe
+    CenterPreviewZoomOnRule
+    PanPreviewZoom { dx_em: f64, dy_em: f64 }
+    SetPreviewZoomWidthSlider { val: f32 }
+    SetPreviewZoomEmPx { em_px: u32 }
 
     // Proposal review actions
     LoadProposalDialog
@@ -558,10 +594,16 @@ pub struct PreviewJob {
     pub project_dir: str
     pub effective_project: bglyph.model.Project
     pub preview_text: str
+    pub preview_run_mode: u64
+    pub preview_segments: Vec<str>
     pub preview_liga: bool
     pub preview_compare_base: bool
     pub preview_dark_bg: bool
+    pub preview_bg_rgb: u32
+    pub preview_fg_rgb: u32
     pub preview_size_px: u32
+    pub zoom_viewport: Option<bglyph.platform.ZoomCropViewport>
+    pub zoom_em_px: u32
     pub want_bitmap: bool
 }
 
@@ -581,6 +623,7 @@ pub struct PreviewResult {
     pub shaped_gid_summary: str
     pub main_bitmap: Option<bglyph.platform.RenderedBitmap>
     pub base_bitmap: Option<bglyph.platform.RenderedBitmap>
+    pub zoom_bitmap: Option<bglyph.platform.RenderedBitmap>
 }
 
 pub struct ExportJob {
@@ -728,6 +771,7 @@ pub struct RuleOutputDraft {
     pub url_val: Option<str>
     pub image_path: Option<str>
     pub image_threshold: Option<u8>
+    pub image_composition: Option<bglyph.model.ImageComposition>
     pub qr_val: Option<str>
     pub qr_ecc: Option<bglyph.qr.QrEcc>
 }
@@ -738,6 +782,7 @@ pub fn RuleOutputDraft.empty() -> RuleOutputDraft {
         url_val: .None,
         image_path: .None,
         image_threshold: .None,
+        image_composition: .None,
         qr_val: .None,
         qr_ecc: .None,
     }
@@ -926,18 +971,32 @@ pub struct GuiState {
     pub sync_worker_ctx: PreviewWorkerCtx
 
     // Preview settings & GPU texture handles (mutated strictly on UI thread)
+    pub suggested_segments_preview: Option<(str, Vec<str>)>
     pub preview_mode: u64 // 0 = Try Phrase, 1 = Paste Manuscript
     pub preview_word: str
     pub manuscript_lines: Vec<str>
+    pub preview_run_mode: u64 // 0 = Natural, 1 = Split Segments, 2 = Isolated Segment, 3 = Near-Miss / Custom
+    pub preview_isolated_idx: u64
+    pub preview_custom_segments: Vec<str>
+    pub preview_custom_segments_input: str
     pub preview_liga: bool
     pub preview_compare_base: bool
     pub preview_dark_bg: bool
+    pub preview_bg_override: Option<u32>
+    pub preview_bg_hex_input: str
     pub preview_size_px: u32
+    pub preview_zoom_enabled: bool
+    pub preview_zoom_cx_em: f64
+    pub preview_zoom_cy_em: f64
+    pub preview_zoom_width_em: f64
+    pub preview_zoom_em_px: u32
     pub preview_dirty: bool
     pub pending_main_bitmap: Option<bglyph.platform.RenderedBitmap>
     pub pending_base_bitmap: Option<bglyph.platform.RenderedBitmap>
+    pub pending_zoom_bitmap: Option<bglyph.platform.RenderedBitmap>
     pub pending_clear_main_image: bool
     pub pending_clear_base_image: bool
+    pub pending_clear_zoom_image: bool
 
     pub preview_img_id: ui.ImageId
     pub preview_img_w: u32
@@ -945,6 +1004,9 @@ pub struct GuiState {
     pub base_preview_img_id: ui.ImageId
     pub base_preview_img_w: u32
     pub base_preview_img_h: u32
+    pub zoom_img_id: ui.ImageId
+    pub zoom_img_w: u32
+    pub zoom_img_h: u32
     pub brand_icon_img_id: ui.ImageId
     pub brand_icon_dark_id: ui.ImageId
     pub brand_icon_light_id: ui.ImageId
@@ -1302,24 +1364,41 @@ pub fn init_gui_state(
         pending_disk_check: false,
         perf_stats: GuiPerfStats.zero(),
         sync_worker_ctx: PreviewWorkerCtx.new(),
+        suggested_segments_preview: .None,
         preview_mode: 0,
         preview_word: "旧市庁舎 / warehouse / 第七倉庫",
         manuscript_lines: sample_manuscript_lines(),
+        preview_run_mode: 0,
+        preview_isolated_idx: 0,
+        preview_custom_segments: [],
+        preview_custom_segments_input: "",
         preview_liga: true,
         preview_compare_base: false,
         preview_dark_bg: !resolved_light_mode,
+        preview_bg_override: .None,
+        preview_bg_hex_input: "#FFFFFF",
         preview_size_px: 44,
+        preview_zoom_enabled: false,
+        preview_zoom_cx_em: 0.5,
+        preview_zoom_cy_em: 0.42,
+        preview_zoom_width_em: 0.16,
+        preview_zoom_em_px: 2560,
         preview_dirty: true,
         pending_main_bitmap: .None,
         pending_base_bitmap: .None,
+        pending_zoom_bitmap: .None,
         pending_clear_main_image: false,
         pending_clear_base_image: false,
+        pending_clear_zoom_image: false,
         preview_img_id: ui.ImageId.none(),
         preview_img_w: 0,
         preview_img_h: 0,
         base_preview_img_id: ui.ImageId.none(),
         base_preview_img_w: 0,
         base_preview_img_h: 0,
+        zoom_img_id: ui.ImageId.none(),
+        zoom_img_w: 0,
+        zoom_img_h: 0,
         brand_icon_img_id: ui.ImageId.none(),
         brand_icon_dark_id: ui.ImageId.none(),
         brand_icon_light_id: ui.ImageId.none(),
@@ -1411,11 +1490,15 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs, b
             s.shaped_gid_summary = ""
             s.pending_clear_main_image = true
             s.pending_clear_base_image = true
+            s.pending_clear_zoom_image = true
+            s.suggested_segments_preview = .None
+            s.preview_bg_override = .None
             s.preview_dirty = true
             s.status_banner = "Loaded $path"
             s.status_is_error = false
             if s.project.rules.len() > 0 {
                 s.preview_word = s.project.rules[0].input.clone()
+                sync_preview_for_rule_selection(mut s, 0, true)
             }
             rebuild_filtered_rules(mut s)
             scan_proposals_in_dir(mut s, dir)
@@ -1507,6 +1590,144 @@ pub fn active_preview_text(s: view GuiState) -> str {
     }
 }
 
+priv fn rule_composition_segments(r: view bglyph.model.Rule) -> Option<Vec<str>> {
+    if r.output is .Image { composition: .Some(comp), .. } {
+        .Some(match comp {
+            .Slices { segments, .. } => segments.clone(),
+            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+            .Reveal { segments, .. } => segments.clone(),
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn sync_preview_for_rule_selection(mut s: GuiState, rule_idx: u64, on_project_load: bool) {
+    s.suggested_segments_preview = .None
+    if rule_idx >= s.project.rules.len() {
+        return
+    }
+    let r = s.project.rules[rule_idx].clone()
+    if r.output is .Image { composition: .Some(comp), .. } {
+        let segs: Vec<str> = match comp {
+            .Slices { segments, .. } => segments.clone(),
+            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+            .Reveal { segments, .. } => segments.clone(),
+        }
+        s.preview_isolated_idx = 0
+        s.preview_custom_segments = segs.clone()
+        s.preview_custom_segments_input = std.text.join(segs, "｜")
+        if on_project_load || s.preview_run_mode == 0 {
+            s.preview_run_mode = 1
+        }
+        match comp {
+            .Reveal { center_em, width_em, ink_color, .. } => {
+                s.preview_zoom_enabled = true
+                s.preview_zoom_cx_em = center_em[0].val()
+                s.preview_zoom_cy_em = center_em[1].val()
+                s.preview_zoom_width_em = std.f64.clamp(width_em.val() * 2.5, 0.05, 1.8)
+                s.preview_zoom_em_px = std.num.clamp<u32>(
+                    std.f64.floor(512.0 / s.preview_zoom_width_em).to_u32(),
+                    512,
+                    2560,
+                )
+                if on_project_load {
+                    if bglyph.model.parse_opaque_hex_rgb(ink_color) is .Some(pair) {
+                        s.preview_bg_override = .Some(pair.1)
+                        s.preview_bg_hex_input = pair.0
+                    }
+                }
+            },
+            .Overlay { width_em, .. } => {
+                if on_project_load {
+                    s.preview_zoom_enabled = false
+                }
+                let wv = if width_em is .Some(we) { we.val() } else { 1.875 }
+                s.preview_zoom_cx_em = 1.0
+                s.preview_zoom_cy_em = 0.42
+                s.preview_zoom_width_em = std.f64.clamp(wv * 1.1, 0.25, 3.0)
+                s.preview_zoom_em_px = 1024
+            },
+            .Slices { .. } => {
+                if on_project_load {
+                    s.preview_zoom_enabled = false
+                }
+                s.preview_zoom_cx_em = 0.8
+                s.preview_zoom_cy_em = 0.42
+                s.preview_zoom_width_em = 1.5
+                s.preview_zoom_em_px = 1024
+            },
+        }
+    } else {
+        if s.preview_run_mode != 0 {
+            s.preview_run_mode = 0
+        }
+        if s.preview_zoom_enabled {
+            s.preview_zoom_enabled = false
+            s.pending_clear_zoom_image = true
+        }
+    }
+}
+
+priv fn active_preview_bg_fg(s: view GuiState) -> (u32, u32) {
+    if s.preview_bg_override is .Some(rgb) {
+        let r = (rgb >> 16) & 0xFF
+        let g = (rgb >> 8) & 0xFF
+        let b = rgb & 0xFF
+        let luma = (r * 299 + g * 587 + b * 114) / 1000
+        let fg: u32 = if luma >= 128 { 0x000000 } else { 0xF7F3FA }
+        (rgb, fg)
+    } else if s.preview_dark_bg {
+        (0x15121B, 0xF7F3FA)
+    } else {
+        (0xFAF7F2, 0x201922)
+    }
+}
+
+priv fn active_preview_segments(s: view GuiState, eff_proj: view bglyph.model.Project) -> (u64, Vec<str>) {
+    if s.preview_mode != 0 || s.preview_run_mode == 0 {
+        return (0u64, [active_preview_text(s)])
+    }
+    let rule_segs: Option<Vec<str>> = if s.selected_rule_idx < eff_proj.rules.len() {
+        rule_composition_segments(eff_proj.rules[s.selected_rule_idx])
+    } else {
+        .None
+    }
+    if s.preview_run_mode == 1 {
+        if rule_segs is .Some(rs) {
+            return (1u64, rs)
+        }
+        if !s.preview_custom_segments.is_empty() {
+            return (1u64, s.preview_custom_segments.clone())
+        }
+        let sug = bglyph.compiler.suggest_composition_segments(s.preview_word.clone(), "slices")
+        return (1u64, if sug.is_empty() { [s.preview_word.clone()] } else { sug })
+    }
+    if s.preview_run_mode == 2 {
+        let base_segs: Vec<str> = if rule_segs is .Some(rs) {
+            rs
+        } else if !s.preview_custom_segments.is_empty() {
+            s.preview_custom_segments.clone()
+        } else {
+            let one: Vec<str> = [s.preview_word.clone()]
+            one
+        }
+        if base_segs.is_empty() {
+            return (2u64, [s.preview_word.clone()])
+        }
+        let ix = std.num.min<u64>(s.preview_isolated_idx, base_segs.len() - 1)
+        return (2u64, [base_segs[ix].clone()])
+    }
+    // mode 3: near-miss / custom comparison segments
+    if !s.preview_custom_segments.is_empty() {
+        return (3u64, s.preview_custom_segments.clone())
+    }
+    if rule_segs is .Some(rs) {
+        return (3u64, rs)
+    }
+    (3u64, [s.preview_word.clone()])
+}
+
 /// Captures a coalesced `PreviewJob` if the project/rules generation or visible preview parameters changed.
 /// Returns `.None` when nothing new needs to be compiled or rendered.
 pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
@@ -1526,7 +1747,26 @@ pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
     if !s.preview_compare_base {
         s.pending_clear_base_image = true
     }
+    if !s.preview_zoom_enabled {
+        s.pending_clear_zoom_image = true
+    }
     s.preview_computing = true
+
+    let eff_proj = effective_project_for_build(s)
+    let (eff_run_mode, eff_segs) = active_preview_segments(s, eff_proj)
+    let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
+    let zoom_vp: Option<bglyph.platform.ZoomCropViewport> = if s.preview_zoom_enabled && s.preview_mode == 0 {
+        let zw = std.f64.clamp(s.preview_zoom_width_em, 0.02, 4.0)
+        .Some(bglyph.platform.ZoomCropViewport.new(s.preview_zoom_cx_em, s.preview_zoom_cy_em, zw, zw))
+    } else {
+        .None
+    }
+    let eff_zoom_px: u32 = if zoom_vp is .Some(z) {
+        let max_by_canvas = std.f64.floor(576.0 / std.f64.max(z.width_em.val(), 0.02)).to_u32()
+        std.num.clamp<u32>(std.num.min<u32>(s.preview_zoom_em_px, std.num.max<u32>(256, max_by_canvas)), 128, 2560)
+    } else {
+        s.preview_zoom_em_px
+    }
 
     .Some(PreviewJob {
         project_epoch: s.project_epoch,
@@ -1534,12 +1774,18 @@ pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
         request_id: s.preview_request_id,
         lang: s.lang,
         project_dir: s.project_dir.clone(),
-        effective_project: effective_project_for_build(s),
+        effective_project: move eff_proj,
         preview_text: active_preview_text(s),
+        preview_run_mode: eff_run_mode,
+        preview_segments: move eff_segs,
         preview_liga: s.preview_liga,
         preview_compare_base: s.preview_compare_base,
         preview_dark_bg: s.preview_dark_bg,
+        preview_bg_rgb: bg_rgb,
+        preview_fg_rgb: fg_rgb,
         preview_size_px: s.preview_size_px,
+        zoom_viewport: zoom_vp,
+        zoom_em_px: eff_zoom_px,
         want_bitmap: vis,
     })
 }
@@ -1599,48 +1845,124 @@ pub fn execute_preview_job(
     let gid_summary = ""
     let main_bmp: Option<bglyph.platform.RenderedBitmap> = .None
     let base_bmp: Option<bglyph.platform.RenderedBitmap> = .None
+    let zoom_bmp: Option<bglyph.platform.RenderedBitmap> = .None
 
     if job.want_bitmap && ctx.cached_compile_ok {
-        let bg_rgb: u32 = if job.preview_dark_bg { 0x15121B } else { 0xFAF7F2 }
-        let fg_rgb: u32 = if job.preview_dark_bg { 0xF7F3FA } else { 0x201922 }
+        let bg_rgb = job.preview_bg_rgb
+        let fg_rgb = job.preview_fg_rgb
         if ctx.cached_ttf_bytes is .Some(ttf) {
-            let lines = job.preview_text.lines()
-            let first_line = if lines.len() > 0 { lines[0].clone() } else { job.preview_text.clone() }
-            if bglyph.verify_font.shape_font_any_gids_with_cfg(ctx.shaper_cfg, ttf, first_line, job.preview_liga) is .Ok(gids) {
-                let parts: Vec<str> = []
-                let lim = std.num.min<u64>(gids.len(), 24)
-                for gi in 0..lim {
-                    parts.push("${gids[gi]}")
+            if job.preview_run_mode == 0 {
+                let lines = job.preview_text.lines()
+                let first_line = if lines.len() > 0 { lines[0].clone() } else { job.preview_text.clone() }
+                if bglyph.verify_font.shape_font_any_gids_with_cfg(ctx.shaper_cfg, ttf, first_line.clone(), job.preview_liga) is .Ok(gids) {
+                    let parts: Vec<str> = []
+                    let lim = std.num.min<u64>(gids.len(), 24)
+                    for gi in 0..lim {
+                        parts.push("${gids[gi]}")
+                    }
+                    let suffix = if gids.len() > 24 { " ..." } else { "" }
+                    gid_summary = "GIDs (${gids.len()}): [${std.text.join(parts, ", ")}$suffix]"
                 }
-                let suffix = if gids.len() > 24 { " ..." } else { "" }
-                gid_summary = "GIDs (${gids.len()}): [${std.text.join(parts, ", ")}$suffix]"
-            }
-            if bglyph.verify_font.render_font_any_rgba_with_cfg(
-                ctx.shaper_cfg,
-                ttf,
-                job.preview_text.clone(),
-                job.preview_size_px,
-                job.preview_liga,
-                bg_rgb,
-                fg_rgb,
-            ) is .Ok(bmp) {
-                renders_done += 1
-                main_bmp = .Some(bmp)
-            }
-        }
-        if job.preview_compare_base {
-            if bglyph.compiler.cached_base_raw_bytes(ctx.compile_cache) is .Some(bttf) {
                 if bglyph.verify_font.render_font_any_rgba_with_cfg(
                     ctx.shaper_cfg,
-                    bttf,
+                    ttf,
                     job.preview_text.clone(),
                     job.preview_size_px,
                     job.preview_liga,
                     bg_rgb,
                     fg_rgb,
-                ) is .Ok(bbmp) {
+                ) is .Ok(bmp) {
                     renders_done += 1
-                    base_bmp = .Some(bbmp)
+                    main_bmp = .Some(bmp)
+                }
+                if job.zoom_viewport is .Some(zvp) {
+                    if bglyph.verify_font.render_segments_zoom_any_rgba_with_cfg(
+                        ctx.shaper_cfg,
+                        ttf,
+                        [first_line],
+                        job.zoom_em_px,
+                        job.preview_liga,
+                        bg_rgb,
+                        fg_rgb,
+                        .Some(zvp),
+                    ) is .Ok(zbmp) {
+                        renders_done += 1
+                        zoom_bmp = .Some(zbmp)
+                    }
+                }
+            } else {
+                if bglyph.verify_font.shape_segments_any_with_cfg(ctx.shaper_cfg, ttf, job.preview_segments, job.preview_liga) is .Ok(seg_rows) {
+                    let seg_parts: Vec<str> = []
+                    for srow in seg_rows {
+                        let gparts: Vec<str> = []
+                        let sum_a: i64 = 0
+                        for sg in srow {
+                            gparts.push("${sg.gid}")
+                            sum_a += sg.advance.to_i64()
+                        }
+                        seg_parts.push("[${std.text.join(gparts, ",")}] (adv=$sum_a)")
+                    }
+                    gid_summary = "Runs (${seg_rows.len()}): ${std.text.join(seg_parts, " | ")}"
+                }
+                if bglyph.verify_font.render_segments_zoom_any_rgba_with_cfg(
+                    ctx.shaper_cfg,
+                    ttf,
+                    job.preview_segments,
+                    job.preview_size_px,
+                    job.preview_liga,
+                    bg_rgb,
+                    fg_rgb,
+                    .None,
+                ) is .Ok(bmp) {
+                    renders_done += 1
+                    main_bmp = .Some(bmp)
+                }
+                if job.zoom_viewport is .Some(zvp) {
+                    if bglyph.verify_font.render_segments_zoom_any_rgba_with_cfg(
+                        ctx.shaper_cfg,
+                        ttf,
+                        job.preview_segments,
+                        job.zoom_em_px,
+                        job.preview_liga,
+                        bg_rgb,
+                        fg_rgb,
+                        .Some(zvp),
+                    ) is .Ok(zbmp) {
+                        renders_done += 1
+                        zoom_bmp = .Some(zbmp)
+                    }
+                }
+            }
+        }
+        if job.preview_compare_base {
+            if bglyph.compiler.cached_base_raw_bytes(ctx.compile_cache) is .Some(bttf) {
+                if job.preview_run_mode == 0 {
+                    if bglyph.verify_font.render_font_any_rgba_with_cfg(
+                        ctx.shaper_cfg,
+                        bttf,
+                        job.preview_text.clone(),
+                        job.preview_size_px,
+                        job.preview_liga,
+                        bg_rgb,
+                        fg_rgb,
+                    ) is .Ok(bbmp) {
+                        renders_done += 1
+                        base_bmp = .Some(bbmp)
+                    }
+                } else {
+                    if bglyph.verify_font.render_segments_zoom_any_rgba_with_cfg(
+                        ctx.shaper_cfg,
+                        bttf,
+                        job.preview_segments,
+                        job.preview_size_px,
+                        job.preview_liga,
+                        bg_rgb,
+                        fg_rgb,
+                        .None,
+                    ) is .Ok(bbmp) {
+                        renders_done += 1
+                        base_bmp = .Some(bbmp)
+                    }
                 }
             }
         }
@@ -1673,6 +1995,7 @@ pub fn execute_preview_job(
         shaped_gid_summary: gid_summary,
         main_bitmap: move main_bmp,
         base_bitmap: move base_bmp,
+        zoom_bitmap: move zoom_bmp,
     }
 }
 
@@ -1735,6 +2058,12 @@ pub fn apply_preview_result(mut s: GuiState, move res: PreviewResult) -> bool {
         } else if !s.preview_compare_base {
             s.pending_clear_base_image = true
         }
+        if res.zoom_bitmap is .Some(zbmp) {
+            s.pending_zoom_bitmap = .Some(zbmp)
+            s.pending_clear_zoom_image = false
+        } else if !s.preview_zoom_enabled {
+            s.pending_clear_zoom_image = true
+        }
     } else {
         // Never keep displaying a stale valid preview image when the latest build failed!
         s.cached_ttf_bytes = .None
@@ -1742,8 +2071,10 @@ pub fn apply_preview_result(mut s: GuiState, move res: PreviewResult) -> bool {
         s.shaped_gid_summary = ""
         s.pending_main_bitmap = .None
         s.pending_base_bitmap = .None
+        s.pending_zoom_bitmap = .None
         s.pending_clear_main_image = true
         s.pending_clear_base_image = true
+        s.pending_clear_zoom_image = true
     }
     true
 }
@@ -3553,9 +3884,10 @@ priv fn record_rule_output_draft(
     match out {
         .Text { value, .. } => { d.text_val = .Some(value.clone()) },
         .Url { value, .. } => { d.url_val = .Some(value.clone()) },
-        .Image { path, threshold, .. } => {
+        .Image { path, threshold, composition, .. } => {
             d.image_path = .Some(path.clone())
             d.image_threshold = .Some(threshold)
+            d.image_composition = composition.clone()
         },
         .Qr { value, ecc, .. } => {
             d.qr_val = .Some(value.clone())
@@ -3623,6 +3955,247 @@ priv fn sanitize_id_seed(raw: str) -> str {
     }
     let trimmed = out.trim()
     if trimmed.is_empty() { "file" } else { trimmed }
+}
+
+priv fn format_gui_hex_rgb(rgb: u32) -> str {
+    let hex_digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ]
+    let out: Vec<u8> = Vec.with_capacity(7)
+    out.push('#')
+    for sh in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let nib = ((rgb >> sh) & 0xF).to_u64()
+        out.push(hex_digits[nib])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn round_em_6(val: f64) -> bglyph.model.FiniteF64 {
+    let r = std.f64.round(val * 1_000_000.0) / 1_000_000.0
+    bglyph.model.FiniteF64.from_f64(if r == 0.0 { 0.0 } else { r })
+}
+
+priv fn parse_gui_finite_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let .Ok(jv) = try std.json.Value.parse(t) else { return .None }
+    let .Some(num) = jv.as_f64() else { return .None }
+    if std.f64.is_nan(num) || std.f64.is_infinite(num) { return .None }
+    .Some(num)
+}
+
+priv fn format_clean_em(val: bglyph.model.FiniteF64) -> str {
+    let w = std.json.Writer.new()
+    bglyph.model.write_clean_json_num(mut w, val)
+    w.finish()
+}
+
+priv fn split_pipe_delimited_segments(raw: str) -> Vec<str> {
+    let norm = raw.replace("｜", "|")
+    let out: Vec<str> = []
+    for part in norm.split("|") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn zero_em() -> bglyph.model.FiniteF64 {
+    bglyph.model.FiniteF64.from_f64(0.0)
+}
+
+priv fn call_auto_reveal_stroke_placement(
+    s: view GuiState,
+    segs: [str],
+    adj_em: [bglyph.model.FiniteF64],
+) -> Option<([f64; 2], f64)> {
+    let .Some(bttf) = s.cached_base_ttf_bytes else { return .None }
+    let .Some(lb) = s.light_base else { return .None }
+    let adj_f: Vec<f64> = Vec.with_capacity(adj_em.len())
+    for a in adj_em { adj_f.push(a.val()) }
+    bglyph.compiler.suggest_reveal_stroke_center(
+        bttf,
+        lb.cmap,
+        lb.h_advances,
+        lb.upem,
+        segs,
+        adj_f,
+    )
+}
+
+/// Reconciles `old_segs` against an edited `new_input` by preserving existing split byte boundaries
+/// that still land on valid atomic character cluster boundaries, falling back to `suggest_composition_segments`
+/// only when all previous split positions were removed.
+priv fn reconcile_composition_on_input_edit(
+    comp: view bglyph.model.ImageComposition,
+    new_input: str,
+) -> bglyph.model.ImageComposition {
+    let clusters = bglyph.compiler.split_atomic_clusters(new_input.clone())
+    let mode_str = comp.mode_str()
+    let old_segs: Vec<str> = match comp {
+        .Slices { segments, .. } => segments.clone(),
+        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+        .Reveal { segments, .. } => segments.clone(),
+    }
+
+    let next_segs: Vec<str> = if clusters.len() < 2 {
+        [new_input.clone()]
+    } else {
+        let old_cuts: Set<u64> = Set.new()
+        let acc_old: u64 = 0
+        for i in 0..(if old_segs.len() > 0 { old_segs.len() - 1 } else { 0 }) {
+            acc_old += old_segs[i].len()
+            let _ = old_cuts.insert(acc_old)
+        }
+
+        let matched_cuts: Vec<u64> = []
+        let acc_new: u64 = 0
+        for ci in 0..(clusters.len() - 1) {
+            acc_new += clusters[ci].len()
+            if old_cuts.contains(acc_new) {
+                matched_cuts.push(acc_new)
+            }
+        }
+
+        if mode_str == "overlay" {
+            if !matched_cuts.is_empty() {
+                let c0 = matched_cuts[0]
+                let s0: view str = new_input[0..c0]
+                let s1: view str = new_input[c0..new_input.len()]
+                [s0.to_owned(), s1.to_owned()]
+            } else {
+                bglyph.compiler.suggest_composition_segments(new_input.clone(), "overlay")
+            }
+        } else if !matched_cuts.is_empty() {
+            let built: Vec<str> = Vec.with_capacity(matched_cuts.len() + 1)
+            let prev: u64 = 0
+            for cut in matched_cuts {
+                let sv: view str = new_input[prev..cut]
+                built.push(sv.to_owned())
+                prev = cut
+            }
+            let tail: view str = new_input[prev..new_input.len()]
+            built.push(tail.to_owned())
+            built
+        } else {
+            bglyph.compiler.suggest_composition_segments(new_input.clone(), mode_str)
+        }
+    }
+
+    match comp {
+        .Slices { weights, extra_json, .. } => {
+            let next_w: Option<Vec<bglyph.model.FiniteF64>> = if weights is .Some(ws) {
+                let nw: Vec<bglyph.model.FiniteF64> = Vec.with_capacity(next_segs.len())
+                for i in 0..next_segs.len() {
+                    if i < ws.len() {
+                        nw.push(ws[i])
+                    } else {
+                        nw.push(bglyph.model.FiniteF64.from_f64(1.0))
+                    }
+                }
+                .Some(move nw)
+            } else {
+                .None
+            }
+            .Slices { segments: move next_segs, weights: move next_w, extra_json: extra_json.clone() }
+        },
+        .Overlay { seed, polarity, width_em, extra_json, .. } => {
+            let s0 = if next_segs.len() > 0 { next_segs[0].clone() } else { new_input.clone() }
+            let s1 = if next_segs.len() > 1 { next_segs[1].clone() } else { "" }
+            let ov_segs: Vec<str> = [s0, s1]
+            .Overlay {
+                segments: move ov_segs,
+                seed,
+                polarity,
+                width_em,
+                extra_json: extra_json.clone(),
+            }
+        },
+        .Reveal { advance_adjust_em, center_em, width_em, ink_color, extra_json, .. } => {
+            let n = next_segs.len()
+            let nadj: Vec<bglyph.model.FiniteF64> = Vec.with_capacity(n)
+            for i in 0..n {
+                if i + 1 == n {
+                    nadj.push(zero_em())
+                } else if i + 1 < advance_adjust_em.len() {
+                    nadj.push(advance_adjust_em[i])
+                } else {
+                    nadj.push(zero_em())
+                }
+            }
+            .Reveal {
+                segments: move next_segs,
+                advance_adjust_em: move nadj,
+                center_em,
+                width_em,
+                ink_color: ink_color.clone(),
+                extra_json: extra_json.clone(),
+            }
+        },
+    }
+}
+
+priv fn build_default_composition_for_mode(
+    s: view GuiState,
+    input: str,
+    mode_idx: u64,
+    prev_comp: Option<bglyph.model.ImageComposition>,
+) -> Option<bglyph.model.ImageComposition> {
+    if mode_idx == 0 {
+        return .None
+    }
+    if mode_idx == 1 {
+        if prev_comp is .Some(pc) {
+            if pc is .Slices { .. } {
+                return .Some(reconcile_composition_on_input_edit(pc, input))
+            }
+        }
+        let segs = bglyph.compiler.suggest_composition_segments(input, "slices")
+        return .Some(.Slices { segments: move segs, weights: .None, extra_json: [] })
+    }
+    if mode_idx == 2 {
+        if prev_comp is .Some(pc) {
+            if pc is .Overlay { .. } {
+                return .Some(reconcile_composition_on_input_edit(pc, input))
+            }
+        }
+        let segs = bglyph.compiler.suggest_composition_segments(input.clone(), "overlay")
+        let s0 = if segs.len() > 0 { segs[0].clone() } else { input }
+        let s1 = if segs.len() > 1 { segs[1].clone() } else { "" }
+        let ov_segs: Vec<str> = [s0, s1]
+        return .Some(.Overlay {
+            segments: move ov_segs,
+            seed: 217015u32,
+            polarity: .LightOnDark,
+            width_em: .Some(bglyph.model.FiniteF64.from_f64(1.875)),
+            extra_json: [],
+        })
+    }
+    // mode_idx == 3 -> Reveal
+    if prev_comp is .Some(pc) {
+        if pc is .Reveal { .. } {
+            return .Some(reconcile_composition_on_input_edit(pc, input))
+        }
+    }
+    let segs = bglyph.compiler.suggest_composition_segments(input, "reveal")
+    let n = segs.len()
+    let adj: Vec<bglyph.model.FiniteF64> = Vec.filled(n, zero_em())
+    let (cx, cy, w_sug): (f64, f64, f64) = if call_auto_reveal_stroke_placement(s, segs, adj) is .Some(res) {
+        (res.0[0], res.0[1], res.1)
+    } else {
+        (0.5, 0.42, 0.0625)
+    }
+    let def_ink = if s.light_mode { "#FFFFFF" } else { "#181A1F" }
+    .Some(.Reveal {
+        segments: move segs,
+        advance_adjust_em: move adj,
+        center_em: [round_em_6(cx), round_em_6(cy)],
+        width_em: round_em_6(w_sug),
+        ink_color: def_ink,
+        extra_json: [],
+    })
 }
 
 priv fn format_neutral_item_id(n: u64) -> str {
@@ -4454,12 +5027,23 @@ pub fn gui_update(
         .SelectRule { index } => {
             if index < s.project.rules.len() {
                 s.selected_rule_idx = index
+                let prev_rm = s.preview_run_mode
+                let prev_ze = s.preview_zoom_enabled
+                let prev_zcx = s.preview_zoom_cx_em
+                let prev_zcy = s.preview_zoom_cy_em
+                sync_preview_for_rule_selection(mut s, index, false)
+                let changed_view = s.preview_run_mode != prev_rm
+                    || s.preview_zoom_enabled != prev_ze
+                    || s.preview_zoom_cx_em != prev_zcx
+                    || s.preview_zoom_cy_em != prev_zcy
                 if s.preview_mode == 0 && !s.project.rules[index].input.is_empty() {
                     let next_w = s.project.rules[index].input.clone()
-                    if s.preview_word != next_w {
+                    if s.preview_word != next_w || changed_view {
                         s.preview_word = next_w
                         bump_preview_only(mut s)
                     }
+                } else if changed_view {
+                    bump_preview_only(mut s)
                 }
             }
         },
@@ -4598,8 +5182,27 @@ pub fn gui_update(
         },
         .SetRuleInput { text } => {
             if s.selected_rule_idx < s.project.rules.len() && s.project.rules[s.selected_rule_idx].input != text {
+                let ix = s.selected_rule_idx
                 push_undo_snapshot(mut s)
-                s.project.rules[s.selected_rule_idx].input = text.clone()
+                s.project.rules[ix].input = text.clone()
+                s.suggested_segments_preview = .None
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(comp), extra_json } {
+                    let next_comp = reconcile_composition_on_input_edit(comp, text.clone())
+                    let next_segs: Vec<str> = match next_comp {
+                        .Slices { segments, .. } => segments.clone(),
+                        .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+                        .Reveal { segments, .. } => segments.clone(),
+                    }
+                    s.preview_custom_segments = next_segs.clone()
+                    s.preview_custom_segments_input = std.text.join(next_segs, "｜")
+                    s.project.rules[ix].output = .Image {
+                        path: path.clone(),
+                        threshold,
+                        composition: .Some(move next_comp),
+                        extra_json: extra_json.clone(),
+                    }
+                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                }
                 if s.preview_mode == 0 {
                     s.preview_word = text
                 }
@@ -4643,7 +5246,8 @@ pub fn gui_update(
                     2 => {
                         let ip = draft.image_path ?? "assets/plan.png"
                         let ith = draft.image_threshold ?? 144u8
-                        .Image { path: ip, threshold: ith, extra_json: [] }
+                        let icomp = draft.image_composition
+                        .Image { path: ip, threshold: ith, composition: icomp, extra_json: [] }
                     },
                     _ => {
                         let qv = if draft.qr_val is .Some(v) {
@@ -4694,11 +5298,12 @@ pub fn gui_update(
             if s.selected_rule_idx < s.project.rules.len() {
                 let ix = s.selected_rule_idx
                 let norm_txt = normalize_portable_rel_path(text)
-                if s.project.rules[ix].output is .Image { path, threshold, extra_json } {
+                if s.project.rules[ix].output is .Image { path, threshold, composition, extra_json } {
                     if path != norm_txt {
+                        let comp = composition.clone()
                         let ex = extra_json.clone()
                         push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image { path: norm_txt, threshold, extra_json: ex }
+                        s.project.rules[ix].output = .Image { path: norm_txt, threshold, composition: comp, extra_json: ex }
                         record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     }
@@ -4733,12 +5338,13 @@ pub fn gui_update(
             if s.selected_rule_idx < s.project.rules.len() {
                 let ix = s.selected_rule_idx
                 let clamped = std.num.clamp<i64>(val.round().to_i64(), 0, 255).to_u8()
-                if s.project.rules[ix].output is .Image { path, threshold, extra_json } {
+                if s.project.rules[ix].output is .Image { path, threshold, composition, extra_json } {
                     if threshold != clamped {
                         let p = path.clone()
+                        let comp = composition.clone()
                         let ex = extra_json.clone()
                         push_undo_snapshot(mut s)
-                        s.project.rules[ix].output = .Image { path: p, threshold: clamped, extra_json: ex }
+                        s.project.rules[ix].output = .Image { path: p, threshold: clamped, composition: comp, extra_json: ex }
                         record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
                         mark_project_edited_fast(mut s, false)
                     }
@@ -4767,6 +5373,874 @@ pub fn gui_update(
             }
         },
 
+        // Multi-segment Image Composition authoring actions
+        .SetRuleImageCompositionMode { mode_idx } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let target_mode: u64 = if mode_idx >= 3 { 3 } else { mode_idx }
+                let trig = s.project.rules[ix].input.clone()
+                let rid = s.project.rules[ix].id.clone()
+                if s.project.rules[ix].output is .Image { path, threshold, composition, extra_json } {
+                    let cur_mode: u64 = match composition {
+                        .None => 0,
+                        .Some(.Slices { .. }) => 1,
+                        .Some(.Overlay { .. }) => 2,
+                        .Some(.Reveal { .. }) => 3,
+                    }
+                    if cur_mode != target_mode {
+                        let p = path.clone()
+                        let ex = extra_json.clone()
+                        let prev_draft_comp = if (try s.rule_output_drafts.get(rid.clone())).ok() is .Some(dr) {
+                            dr.image_composition
+                        } else {
+                            composition.clone()
+                        }
+                        let next_comp = build_default_composition_for_mode(s, trig, target_mode, prev_draft_comp)
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: next_comp,
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, rid, s.project.rules[ix].output)
+                        sync_preview_for_rule_selection(mut s, ix, false)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .ToggleRuleSegmentBoundary { boundary_idx } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let trig = s.project.rules[ix].input.clone()
+                let clusters = bglyph.compiler.split_atomic_clusters(trig)
+                if clusters.len() >= 2 && boundary_idx + 1 < clusters.len() {
+                    if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(comp), extra_json } {
+                        let cur_segs: Vec<str> = match comp {
+                            .Slices { segments, .. } => segments.clone(),
+                            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+                            .Reveal { segments, .. } => segments.clone(),
+                        }
+                        let m = clusters.len()
+                        let cut_bytes: Set<u64> = Set.new()
+                        let acc_cur: u64 = 0
+                        for si in 0..(if cur_segs.len() > 0 { cur_segs.len() - 1 } else { 0 }) {
+                            acc_cur += cur_segs[si].len()
+                            let _ = cut_bytes.insert(acc_cur)
+                        }
+                        let is_split: Vec<bool> = Vec.filled(m - 1, false)
+                        let acc_cl: u64 = 0
+                        let active_splits: u64 = 0
+                        for bi in 0..(m - 1) {
+                            acc_cl += clusters[bi].len()
+                            if cut_bytes.contains(acc_cl) {
+                                is_split[bi] = true
+                                active_splits += 1
+                            }
+                        }
+
+                        if comp is .Overlay { seed, polarity, width_em, extra_json: cex, .. } {
+                            // Overlay strictly has 2 segments -> move the single split directly to `boundary_idx`
+                            let s0 = ""
+                            let s1 = ""
+                            for ci in 0..m {
+                                if ci <= boundary_idx { s0.push(clusters[ci]) } else { s1.push(clusters[ci]) }
+                            }
+                            if !s0.is_empty() && !s1.is_empty() {
+                                let p = path.clone()
+                                let ex = extra_json.clone()
+                                let ov_segs: Vec<str> = [s0.clone(), s1.clone()]
+                                let cex_c = cex.clone()
+                                push_undo_snapshot(mut s)
+                                s.project.rules[ix].output = .Image {
+                                    path: p,
+                                    threshold,
+                                    composition: .Some(.Overlay { segments: move ov_segs, seed, polarity, width_em, extra_json: move cex_c }),
+                                    extra_json: ex,
+                                }
+                                s.preview_custom_segments = [s0, s1]
+                                s.preview_custom_segments_input = std.text.join(s.preview_custom_segments.clone(), "｜")
+                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                mark_project_edited_fast(mut s, false)
+                            }
+                        } else {
+                            // Slices or Reveal: N >= 2 segments (>= 1 active split)
+                            if is_split[boundary_idx] && active_splits <= 1 {
+                                s.status_banner = if s.lang == .Ja {
+                                    "最低 2 区間が必要です（外す前に別の文字間を区切ってください）"
+                                } else {
+                                    "At least 2 segments are required (add another split before removing this one)."
+                                }
+                                s.status_is_error = false
+                                return
+                            }
+                            // Determine which segment index `seg_k` contains or precedes `boundary_idx`
+                            let seg_k: u64 = 0
+                            for bi in 0..boundary_idx {
+                                if is_split[bi] { seg_k += 1 }
+                            }
+                            let removing = is_split[boundary_idx]
+                            is_split[boundary_idx] = !removing
+
+                            let next_segs: Vec<str> = []
+                            let buf_s = ""
+                            for ci in 0..m {
+                                buf_s.push(clusters[ci])
+                                if ci + 1 < m && is_split[ci] {
+                                    next_segs.push(buf_s.clone())
+                                    buf_s = ""
+                                }
+                            }
+                            if !buf_s.is_empty() {
+                                next_segs.push(move buf_s)
+                            }
+
+                            let next_comp: bglyph.model.ImageComposition = match comp {
+                                .Slices { weights, extra_json: cex, .. } => {
+                                    let next_w: Option<Vec<bglyph.model.FiniteF64>> = if weights is .Some(ws) {
+                                        let nw: Vec<bglyph.model.FiniteF64> = []
+                                        if removing {
+                                            for wi in 0..ws.len() {
+                                                if wi == seg_k && wi + 1 < ws.len() {
+                                                    nw.push(round_em_6(ws[wi].val() + ws[wi + 1].val()))
+                                                } else if wi == seg_k + 1 {
+                                                    // merged into seg_k
+                                                } else {
+                                                    nw.push(ws[wi])
+                                                }
+                                            }
+                                        } else {
+                                            for wi in 0..ws.len() {
+                                                if wi == seg_k {
+                                                    let half = std.f64.max(1.0, std.f64.round(ws[wi].val() * 0.5))
+                                                    nw.push(bglyph.model.FiniteF64.from_f64(half))
+                                                    nw.push(bglyph.model.FiniteF64.from_f64(half))
+                                                } else {
+                                                    nw.push(ws[wi])
+                                                }
+                                            }
+                                        }
+                                        if nw.len() == next_segs.len() { .Some(move nw) } else { .None }
+                                    } else {
+                                        .None
+                                    }
+                                    .Slices { segments: next_segs.clone(), weights: move next_w, extra_json: cex.clone() }
+                                },
+                                .Reveal { advance_adjust_em, center_em, width_em, ink_color, extra_json: cex, .. } => {
+                                    let nadj: Vec<bglyph.model.FiniteF64> = []
+                                    if removing {
+                                        for ai in 0..advance_adjust_em.len() {
+                                            if ai == seg_k && ai + 1 < advance_adjust_em.len() {
+                                                let is_merged_last = ai + 2 == advance_adjust_em.len()
+                                                if is_merged_last {
+                                                    nadj.push(zero_em())
+                                                } else {
+                                                    nadj.push(round_em_6(advance_adjust_em[ai].val() + advance_adjust_em[ai + 1].val()))
+                                                }
+                                            } else if ai == seg_k + 1 {
+                                                // merged
+                                            } else {
+                                                nadj.push(advance_adjust_em[ai])
+                                            }
+                                        }
+                                    } else {
+                                        for ai in 0..advance_adjust_em.len() {
+                                            if ai == seg_k {
+                                                nadj.push(zero_em())
+                                                nadj.push(advance_adjust_em[ai])
+                                            } else {
+                                                nadj.push(advance_adjust_em[ai])
+                                            }
+                                        }
+                                    }
+                                    while nadj.len() < next_segs.len() {
+                                        nadj.push(zero_em())
+                                    }
+                                    if !nadj.is_empty() {
+                                        nadj[nadj.len() - 1] = zero_em()
+                                    }
+                                    .Reveal {
+                                        segments: next_segs.clone(),
+                                        advance_adjust_em: move nadj,
+                                        center_em,
+                                        width_em,
+                                        ink_color: ink_color.clone(),
+                                        extra_json: cex.clone(),
+                                    }
+                                },
+                                .Overlay { seed, polarity, width_em, extra_json: cex, .. } => {
+                                    let ov_segs: Vec<str> = [next_segs[0].clone(), next_segs[1].clone()]
+                                    .Overlay {
+                                        segments: move ov_segs,
+                                        seed,
+                                        polarity,
+                                        width_em,
+                                        extra_json: cex.clone(),
+                                    }
+                                },
+                            }
+                            let p = path.clone()
+                            let ex = extra_json.clone()
+                            push_undo_snapshot(mut s)
+                            s.project.rules[ix].output = .Image {
+                                path: p,
+                                threshold,
+                                composition: .Some(move next_comp),
+                                extra_json: ex,
+                            }
+                            s.preview_custom_segments = next_segs.clone()
+                            s.preview_custom_segments_input = std.text.join(next_segs, "｜")
+                            s.preview_isolated_idx = 0
+                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                            mark_project_edited_fast(mut s, false)
+                        }
+                    }
+                }
+            }
+        },
+        .SuggestRuleSegments => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let r = s.project.rules[s.selected_rule_idx].clone()
+                if r.output is .Image { composition: .Some(comp), .. } {
+                    let cand = bglyph.compiler.suggest_composition_segments(r.input, comp.mode_str())
+                    if cand.len() >= 2 {
+                        s.suggested_segments_preview = .Some((r.id, move cand))
+                    }
+                }
+            }
+        },
+        .DismissSuggestedRuleSegments => {
+            s.suggested_segments_preview = .None
+        },
+        .ApplySuggestedRuleSegments => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let rid = s.project.rules[ix].id.clone()
+                let cand_opt: Option<Vec<str>> = if s.suggested_segments_preview is .Some(pair) {
+                    if pair.0 == rid { .Some(pair.1.clone()) } else { .None }
+                } else {
+                    .None
+                }
+                s.suggested_segments_preview = .None
+                if cand_opt is .Some(cand) {
+                    if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(comp), extra_json } {
+                        let next_comp: bglyph.model.ImageComposition = match comp {
+                            .Slices { extra_json: cex, .. } => .Slices { segments: cand.clone(), weights: .None, extra_json: cex.clone() },
+                            .Overlay { seed, polarity, width_em, extra_json: cex, .. } => {
+                                if cand.len() >= 2 {
+                                    let ov_segs: Vec<str> = [cand[0].clone(), cand[1].clone()]
+                                    .Overlay { segments: move ov_segs, seed, polarity, width_em, extra_json: cex.clone() }
+                                } else {
+                                    comp.clone()
+                                }
+                            },
+                            .Reveal { center_em, width_em, ink_color, extra_json: cex, .. } => {
+                                let nadj = Vec.filled(cand.len(), zero_em())
+                                .Reveal {
+                                    segments: cand.clone(),
+                                    advance_adjust_em: move nadj,
+                                    center_em,
+                                    width_em,
+                                    ink_color: ink_color.clone(),
+                                    extra_json: cex.clone(),
+                                }
+                            },
+                        }
+                        let p = path.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(move next_comp),
+                            extra_json: ex,
+                        }
+                        s.preview_custom_segments = cand.clone()
+                        s.preview_custom_segments_input = std.text.join(cand, "｜")
+                        s.preview_isolated_idx = 0
+                        record_rule_output_draft(mut s.rule_output_drafts, rid, s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleSliceWeightText { seg_idx, text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if parse_gui_finite_f64(text) is .Some(num) {
+                    if num > 0.0 && num <= 100000.0 {
+                        let ix = s.selected_rule_idx
+                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Slices { segments, weights, extra_json: cex }), extra_json } {
+                            if seg_idx < segments.len() {
+                                let ws: Vec<bglyph.model.FiniteF64> = if weights is .Some(cur_w) {
+                                    cur_w.clone()
+                                } else {
+                                    Vec.filled(segments.len(), bglyph.model.FiniteF64.from_f64(33.0))
+                                }
+                                let next_v = round_em_6(num)
+                                if seg_idx < ws.len() && ws[seg_idx] != next_v {
+                                    ws[seg_idx] = next_v
+                                    let p = path.clone()
+                                    let segs = segments.clone()
+                                    let cex_c = cex.clone()
+                                    let ex = extra_json.clone()
+                                    push_undo_snapshot(mut s)
+                                    s.project.rules[ix].output = .Image {
+                                        path: p,
+                                        threshold,
+                                        composition: .Some(.Slices { segments: segs, weights: .Some(move ws), extra_json: move cex_c }),
+                                        extra_json: ex,
+                                    }
+                                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                    mark_project_edited_fast(mut s, false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .AdjustRuleSliceWeight { seg_idx, delta } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Slices { segments, weights, extra_json: cex }), extra_json } {
+                    if seg_idx < segments.len() {
+                        let ws: Vec<bglyph.model.FiniteF64> = if weights is .Some(cur_w) {
+                            cur_w.clone()
+                        } else {
+                            Vec.filled(segments.len(), bglyph.model.FiniteF64.from_f64(30.0))
+                        }
+                        if seg_idx < ws.len() {
+                            let next_num = std.f64.clamp(ws[seg_idx].val() + delta, 1.0, 10000.0)
+                            ws[seg_idx] = round_em_6(next_num)
+                            let p = path.clone()
+                            let segs = segments.clone()
+                            let cex_c = cex.clone()
+                            let ex = extra_json.clone()
+                            push_undo_snapshot(mut s)
+                            s.project.rules[ix].output = .Image {
+                                path: p,
+                                threshold,
+                                composition: .Some(.Slices { segments: segs, weights: .Some(move ws), extra_json: move cex_c }),
+                                extra_json: ex,
+                            }
+                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                            mark_project_edited_fast(mut s, false)
+                        }
+                    }
+                }
+            }
+        },
+        .ResetRuleSliceEqualWeights => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Slices { segments, weights, extra_json: cex }), extra_json } {
+                    if weights.is_some() {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Slices { segments: segs, weights: .None, extra_json: move cex_c }),
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleOverlaySeedText { text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if (try std.num.parse_u64(text.trim())).ok() is .Some(parsed) {
+                    if parsed <= 4294967295u64 {
+                        let next_seed = parsed.to_u32()
+                        let ix = s.selected_rule_idx
+                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
+                            if seed != next_seed {
+                                let p = path.clone()
+                                let segs = segments.clone()
+                                let cex_c = cex.clone()
+                                let ex = extra_json.clone()
+                                push_undo_snapshot(mut s)
+                                s.project.rules[ix].output = .Image {
+                                    path: p,
+                                    threshold,
+                                    composition: .Some(.Overlay { segments: segs, seed: next_seed, polarity, width_em, extra_json: move cex_c }),
+                                    extra_json: ex,
+                                }
+                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                mark_project_edited_fast(mut s, false)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .StepRuleOverlaySeed => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
+                    let next_seed = ((seed.to_u64() * 1664525u64 + 1013904223u64) & 0xFFFF_FFFFu64).to_u32()
+                    let p = path.clone()
+                    let segs = segments.clone()
+                    let cex_c = cex.clone()
+                    let ex = extra_json.clone()
+                    push_undo_snapshot(mut s)
+                    s.project.rules[ix].output = .Image {
+                        path: p,
+                        threshold,
+                        composition: .Some(.Overlay { segments: segs, seed: next_seed, polarity, width_em, extra_json: move cex_c }),
+                        extra_json: ex,
+                    }
+                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                    mark_project_edited_fast(mut s, false)
+                }
+            }
+        },
+        .SetRuleOverlayPolarity { pol_idx } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let next_pol: bglyph.model.OverlayPolarity = if pol_idx == 0 { .LightOnDark } else { .DarkOnLight }
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
+                    if polarity != next_pol {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Overlay { segments: segs, seed, polarity: next_pol, width_em, extra_json: move cex_c }),
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleOverlayWidthSlider { val } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let next_w = round_em_6(std.f64.clamp(val.to_f64(), 0.25, 8.0))
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
+                    if width_em != .Some(next_w) {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Overlay { segments: segs, seed, polarity, width_em: .Some(next_w), extra_json: move cex_c }),
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleOverlayWidthText { text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if parse_gui_finite_f64(text) is .Some(num) {
+                    if num >= 0.1 && num <= 16.0 {
+                        let ix = s.selected_rule_idx
+                        let next_w = bglyph.model.FiniteF64.from_f64(num)
+                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Overlay { segments, seed, polarity, width_em, extra_json: cex }), extra_json } {
+                            if width_em != .Some(next_w) {
+                                let p = path.clone()
+                                let segs = segments.clone()
+                                let cex_c = cex.clone()
+                                let ex = extra_json.clone()
+                                push_undo_snapshot(mut s)
+                                s.project.rules[ix].output = .Image {
+                                    path: p,
+                                    threshold,
+                                    composition: .Some(.Overlay { segments: segs, seed, polarity, width_em: .Some(next_w), extra_json: move cex_c }),
+                                    extra_json: ex,
+                                }
+                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                mark_project_edited_fast(mut s, false)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .AutoPlaceRevealOnStroke => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let cur_out = s.project.rules[ix].output.clone()
+                if cur_out is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, width_em: old_w, ink_color, extra_json: cex }), extra_json } {
+                    if call_auto_reveal_stroke_placement(s, segments, advance_adjust_em) is .Some(res) {
+                        let ncx = round_em_6(res.0[0])
+                        let ncy = round_em_6(res.0[1])
+                        let nw = if res.1 > 0.005 { round_em_6(res.1) } else { old_w }
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path,
+                            threshold,
+                            composition: .Some(.Reveal {
+                                segments,
+                                advance_adjust_em,
+                                center_em: [ncx, ncy],
+                                width_em: nw,
+                                ink_color,
+                                extra_json: cex,
+                            }),
+                            extra_json,
+                        }
+                        s.preview_zoom_enabled = true
+                        s.preview_zoom_cx_em = ncx.val()
+                        s.preview_zoom_cy_em = ncy.val()
+                        s.preview_zoom_width_em = std.f64.clamp(nw.val() * 2.5, 0.05, 1.8)
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleRevealCenterSlider { axis, val } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                    let nv = round_em_6(val.to_f64())
+                    let next_c: [bglyph.model.FiniteF64; 2] = if axis == 0 {
+                        [nv, center_em[1]]
+                    } else {
+                        [center_em[0], nv]
+                    }
+                    if next_c != center_em {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let adj = advance_adjust_em.clone()
+                        let ic = ink_color.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Reveal {
+                                segments: segs,
+                                advance_adjust_em: adj,
+                                center_em: next_c,
+                                width_em,
+                                ink_color: ic,
+                                extra_json: move cex_c,
+                            }),
+                            extra_json: ex,
+                        }
+                        s.preview_zoom_cx_em = next_c[0].val()
+                        s.preview_zoom_cy_em = next_c[1].val()
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleRevealCenterText { axis, text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if parse_gui_finite_f64(text) is .Some(num) {
+                    if num >= -32.0 && num <= 32.0 {
+                        let ix = s.selected_rule_idx
+                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                            let nv = bglyph.model.FiniteF64.from_f64(num)
+                            let next_c: [bglyph.model.FiniteF64; 2] = if axis == 0 {
+                                [nv, center_em[1]]
+                            } else {
+                                [center_em[0], nv]
+                            }
+                            if next_c != center_em {
+                                let p = path.clone()
+                                let segs = segments.clone()
+                                let adj = advance_adjust_em.clone()
+                                let ic = ink_color.clone()
+                                let cex_c = cex.clone()
+                                let ex = extra_json.clone()
+                                push_undo_snapshot(mut s)
+                                s.project.rules[ix].output = .Image {
+                                    path: p,
+                                    threshold,
+                                    composition: .Some(.Reveal {
+                                        segments: segs,
+                                        advance_adjust_em: adj,
+                                        center_em: next_c,
+                                        width_em,
+                                        ink_color: ic,
+                                        extra_json: move cex_c,
+                                    }),
+                                    extra_json: ex,
+                                }
+                                s.preview_zoom_cx_em = next_c[0].val()
+                                s.preview_zoom_cy_em = next_c[1].val()
+                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                mark_project_edited_fast(mut s, false)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .DragRevealZoomLoupe { is_start, ratio_x, ratio_y } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                    let u = std.num.clamp<f32>(ratio_x, 0.0, 1.0).to_f64()
+                    let vr = std.num.clamp<f32>(ratio_y, 0.0, 1.0).to_f64()
+                    let zw = std.f64.clamp(s.preview_zoom_width_em, 0.02, 4.0)
+                    let ncx = round_em_6(std.f64.clamp(s.preview_zoom_cx_em + (u - 0.5) * zw, -32.0, 32.0))
+                    let ncy = round_em_6(std.f64.clamp(s.preview_zoom_cy_em + (0.5 - vr) * zw, -4.0, 4.0))
+                    let next_c = [ncx, ncy]
+                    if next_c != center_em {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let adj = advance_adjust_em.clone()
+                        let ic = ink_color.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        if is_start {
+                            push_undo_snapshot(mut s)
+                        }
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Reveal {
+                                segments: segs,
+                                advance_adjust_em: adj,
+                                center_em: next_c,
+                                width_em,
+                                ink_color: ic,
+                                extra_json: move cex_c,
+                            }),
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleRevealWidthSlider { val } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                let nw = round_em_6(std.f64.clamp(val.to_f64(), 0.005, 8.0))
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                    if nw != width_em {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let adj = advance_adjust_em.clone()
+                        let ic = ink_color.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Reveal {
+                                segments: segs,
+                                advance_adjust_em: adj,
+                                center_em,
+                                width_em: nw,
+                                ink_color: ic,
+                                extra_json: move cex_c,
+                            }),
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+        .SetRuleRevealWidthText { text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if parse_gui_finite_f64(text) is .Some(num) {
+                    if num >= 0.005 && num <= 16.0 {
+                        let ix = s.selected_rule_idx
+                        let nw = bglyph.model.FiniteF64.from_f64(num)
+                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                            if nw != width_em {
+                                let p = path.clone()
+                                let segs = segments.clone()
+                                let adj = advance_adjust_em.clone()
+                                let ic = ink_color.clone()
+                                let cex_c = cex.clone()
+                                let ex = extra_json.clone()
+                                push_undo_snapshot(mut s)
+                                s.project.rules[ix].output = .Image {
+                                    path: p,
+                                    threshold,
+                                    composition: .Some(.Reveal {
+                                        segments: segs,
+                                        advance_adjust_em: adj,
+                                        center_em,
+                                        width_em: nw,
+                                        ink_color: ic,
+                                        extra_json: move cex_c,
+                                    }),
+                                    extra_json: ex,
+                                }
+                                record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                mark_project_edited_fast(mut s, false)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .SetRuleRevealInkColor { text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if bglyph.model.parse_opaque_hex_rgb(text.trim()) is .Some(pair) {
+                    let norm_hex = pair.0
+                    let ix = s.selected_rule_idx
+                    if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                        if ink_color != norm_hex {
+                            let p = path.clone()
+                            let segs = segments.clone()
+                            let adj = advance_adjust_em.clone()
+                            let cex_c = cex.clone()
+                            let ex = extra_json.clone()
+                            push_undo_snapshot(mut s)
+                            s.project.rules[ix].output = .Image {
+                                path: p,
+                                threshold,
+                                composition: .Some(.Reveal {
+                                    segments: segs,
+                                    advance_adjust_em: adj,
+                                    center_em,
+                                    width_em,
+                                    ink_color: norm_hex,
+                                    extra_json: move cex_c,
+                                }),
+                                extra_json: ex,
+                            }
+                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                            mark_project_edited_fast(mut s, false)
+                        }
+                    }
+                }
+            }
+        },
+        .SetRuleRevealAdvanceSlider { seg_idx, val } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                    if seg_idx + 1 < segments.len() && seg_idx < advance_adjust_em.len() {
+                        let nv = round_em_6(std.f64.clamp(val.to_f64(), -1.5, 1.5))
+                        if advance_adjust_em[seg_idx] != nv {
+                            let p = path.clone()
+                            let segs = segments.clone()
+                            let adj = advance_adjust_em.clone()
+                            adj[seg_idx] = nv
+                            adj[segs.len() - 1] = zero_em()
+                            let ic = ink_color.clone()
+                            let cex_c = cex.clone()
+                            let ex = extra_json.clone()
+                            push_undo_snapshot(mut s)
+                            s.project.rules[ix].output = .Image {
+                                path: p,
+                                threshold,
+                                composition: .Some(.Reveal {
+                                    segments: segs,
+                                    advance_adjust_em: move adj,
+                                    center_em,
+                                    width_em,
+                                    ink_color: ic,
+                                    extra_json: move cex_c,
+                                }),
+                                extra_json: ex,
+                            }
+                            record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                            mark_project_edited_fast(mut s, false)
+                        }
+                    }
+                }
+            }
+        },
+        .SetRuleRevealAdvanceText { seg_idx, text } => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                if parse_gui_finite_f64(text) is .Some(num) {
+                    if num >= -4.0 && num <= 4.0 {
+                        let ix = s.selected_rule_idx
+                        if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                            if seg_idx + 1 < segments.len() && seg_idx < advance_adjust_em.len() {
+                                let nv = bglyph.model.FiniteF64.from_f64(num)
+                                if advance_adjust_em[seg_idx] != nv {
+                                    let p = path.clone()
+                                    let segs = segments.clone()
+                                    let adj = advance_adjust_em.clone()
+                                    adj[seg_idx] = nv
+                                    adj[segs.len() - 1] = zero_em()
+                                    let ic = ink_color.clone()
+                                    let cex_c = cex.clone()
+                                    let ex = extra_json.clone()
+                                    push_undo_snapshot(mut s)
+                                    s.project.rules[ix].output = .Image {
+                                        path: p,
+                                        threshold,
+                                        composition: .Some(.Reveal {
+                                            segments: segs,
+                                            advance_adjust_em: move adj,
+                                            center_em,
+                                            width_em,
+                                            ink_color: ic,
+                                            extra_json: move cex_c,
+                                        }),
+                                        extra_json: ex,
+                                    }
+                                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                                    mark_project_edited_fast(mut s, false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .ZeroRuleRevealAdvanceAdjust => {
+            if s.selected_rule_idx < s.project.rules.len() {
+                let ix = s.selected_rule_idx
+                if s.project.rules[ix].output is .Image { path, threshold, composition: .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, ink_color, extra_json: cex }), extra_json } {
+                    let any_nz = false
+                    for a in advance_adjust_em {
+                        if std.f64.abs(a.val()) > 0.0 { any_nz = true }
+                    }
+                    if any_nz {
+                        let p = path.clone()
+                        let segs = segments.clone()
+                        let zero_adj = Vec.filled(segs.len(), zero_em())
+                        let ic = ink_color.clone()
+                        let cex_c = cex.clone()
+                        let ex = extra_json.clone()
+                        push_undo_snapshot(mut s)
+                        s.project.rules[ix].output = .Image {
+                            path: p,
+                            threshold,
+                            composition: .Some(.Reveal {
+                                segments: segs,
+                                advance_adjust_em: move zero_adj,
+                                center_em,
+                                width_em,
+                                ink_color: ic,
+                                extra_json: move cex_c,
+                            }),
+                            extra_json: ex,
+                        }
+                        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+                        mark_project_edited_fast(mut s, false)
+                    }
+                }
+            }
+        },
+
         // Preview-only changes reuse `cached_ttf_bytes` WITHOUT bumping `rules_generation`!
         .SetPreviewMode { mode_idx } => {
             if s.preview_mode != mode_idx {
@@ -4776,7 +6250,11 @@ pub fn gui_update(
         },
         .SetPreviewWord { text } => {
             if s.preview_word != text {
-                s.preview_word = text
+                s.preview_word = text.clone()
+                if s.preview_run_mode == 3 {
+                    s.preview_custom_segments = [text.clone()]
+                    s.preview_custom_segments_input = text
+                }
                 bump_preview_only(mut s)
             }
         },
@@ -4803,12 +6281,116 @@ pub fn gui_update(
         },
         .TogglePreviewDarkBg => {
             s.preview_dark_bg = !s.preview_dark_bg
+            s.preview_bg_override = .None
             bump_preview_only(mut s)
         },
         .SetPreviewSize { val } => {
             let px = std.num.clamp<i64>(val.round().to_i64(), 18, 256).to_u32()
             if s.preview_size_px != px {
                 s.preview_size_px = px
+                bump_preview_only(mut s)
+            }
+        },
+        .SetPreviewRunMode { mode_idx } => {
+            let target = if mode_idx >= 3 { 3u64 } else { mode_idx }
+            if s.preview_run_mode != target {
+                s.preview_mode = 0
+                s.preview_run_mode = target
+                if target == 1 && s.selected_rule_idx < s.project.rules.len() {
+                    let trig = s.project.rules[s.selected_rule_idx].input.clone()
+                    if !trig.is_empty() {
+                        s.preview_word = trig
+                    }
+                    if rule_composition_segments(s.project.rules[s.selected_rule_idx]) is .Some(rs) {
+                        s.preview_custom_segments = rs.clone()
+                        s.preview_custom_segments_input = std.text.join(rs, "｜")
+                    }
+                }
+                bump_preview_only(mut s)
+            }
+        },
+        .SelectPreviewIsolatedSegment { seg_idx } => {
+            s.preview_mode = 0
+            s.preview_run_mode = 2
+            s.preview_isolated_idx = seg_idx
+            bump_preview_only(mut s)
+        },
+        .ApplyPreviewComparisonPreset { run_mode, segments } => {
+            if !segments.is_empty() {
+                s.preview_mode = 0
+                s.preview_run_mode = run_mode
+                s.preview_word = std.text.join(segments.clone(), "")
+                s.preview_custom_segments = segments.clone()
+                s.preview_custom_segments_input = std.text.join(segments, "｜")
+                bump_preview_only(mut s)
+            }
+        },
+        .SetPreviewCustomSegmentsInput { text } => {
+            s.preview_custom_segments_input = text.clone()
+            let parsed_segs = split_pipe_delimited_segments(text)
+            if !parsed_segs.is_empty() {
+                s.preview_mode = 0
+                s.preview_run_mode = 3
+                s.preview_word = std.text.join(parsed_segs.clone(), "")
+                s.preview_custom_segments = move parsed_segs
+                bump_preview_only(mut s)
+            }
+        },
+        .SetPreviewBgPreset { rgb_opt } => {
+            if s.preview_bg_override != rgb_opt {
+                s.preview_bg_override = rgb_opt
+                if rgb_opt is .Some(rgb) {
+                    s.preview_bg_hex_input = format_gui_hex_rgb(rgb)
+                }
+                bump_preview_only(mut s)
+            }
+        },
+        .SetPreviewBgCustomHex { text } => {
+            s.preview_bg_hex_input = text.clone()
+            if bglyph.model.parse_opaque_hex_rgb(text.trim()) is .Some(pair) {
+                if s.preview_bg_override != .Some(pair.1) {
+                    s.preview_bg_override = .Some(pair.1)
+                    bump_preview_only(mut s)
+                }
+            }
+        },
+        .TogglePreviewZoomLoupe => {
+            s.preview_zoom_enabled = !s.preview_zoom_enabled
+            if !s.preview_zoom_enabled {
+                s.pending_clear_zoom_image = true
+            }
+            bump_preview_only(mut s)
+        },
+        .CenterPreviewZoomOnRule => {
+            s.preview_zoom_enabled = true
+            if s.selected_rule_idx < s.project.rules.len() {
+                if s.project.rules[s.selected_rule_idx].output is .Image { composition: .Some(.Reveal { center_em, width_em, .. }), .. } {
+                    s.preview_zoom_cx_em = center_em[0].val()
+                    s.preview_zoom_cy_em = center_em[1].val()
+                    s.preview_zoom_width_em = std.f64.clamp(width_em.val() * 2.5, 0.05, 1.8)
+                }
+            }
+            bump_preview_only(mut s)
+        },
+        .PanPreviewZoom { dx_em, dy_em } => {
+            s.preview_zoom_enabled = true
+            s.preview_zoom_cx_em = std.f64.clamp(s.preview_zoom_cx_em + dx_em, -32.0, 32.0)
+            s.preview_zoom_cy_em = std.f64.clamp(s.preview_zoom_cy_em + dy_em, -4.0, 4.0)
+            bump_preview_only(mut s)
+        },
+        .SetPreviewZoomWidthSlider { val } => {
+            let nw = std.f64.clamp(val.to_f64(), 0.03, 3.0)
+            if std.f64.abs(s.preview_zoom_width_em - nw) > 0.0005 {
+                s.preview_zoom_width_em = nw
+                s.preview_zoom_enabled = true
+                bump_preview_only(mut s)
+            }
+        },
+        .SetPreviewZoomEmPx { em_px } => {
+            let clamped = std.num.clamp<u32>(em_px, 256, 2560)
+            if s.preview_zoom_em_px != clamped || !s.preview_zoom_enabled {
+                s.preview_zoom_em_px = clamped
+                s.preview_zoom_enabled = true
                 bump_preview_only(mut s)
             }
         },
@@ -6761,13 +8343,21 @@ priv fn summarize_rule_output_short(out: view bglyph.model.RuleOutput, lang: bgl
     let raw = match out {
         .Text { value, .. } => value.clone(),
         .Url { value, .. } => value.clone(),
-        .Image { path, .. } => {
+        .Image { path, composition, .. } => {
             let fnm = file_basename_any_sep(path.clone())
-            if lang == .Ja { "図版: $fnm" } else { "Image: $fnm" }
+            if composition is .Some(comp) {
+                match comp {
+                    .Slices { segments, .. } => if lang == .Ja { "①分割(${segments.len()}): $fnm" } else { "①Slices(${segments.len()}): $fnm" },
+                    .Overlay { .. } => if lang == .Ja { "②重ね模様: $fnm" } else { "②Overlay: $fnm" },
+                    .Reveal { ink_color, .. } => if lang == .Ja { "③文字内($ink_color): $fnm" } else { "③Reveal($ink_color): $fnm" },
+                }
+            } else {
+                if lang == .Ja { "図版: $fnm" } else { "Image: $fnm" }
+            }
         },
         .Qr { value, .. } => value.clone(),
     }
-    "→ ${truncate_chars(raw, 22)}"
+    "→ ${truncate_chars(raw, 26)}"
 }
 
 priv fn short_license_label(summary: str, lang: bglyph.i18n.Lang) -> str {
@@ -6792,8 +8382,17 @@ priv fn short_license_label(summary: str, lang: bglyph.i18n.Lang) -> str {
 }
 
 priv fn friendly_diag_title(code: str, lang: bglyph.i18n.Lang) -> str {
-    if code == "KANJI_KANA_BLINK_RUN_HINT" || code == "MIXED_SCRIPT_RUN_WARNING" {
-        return if lang == .Ja { "💡 Web 表示のヒント" } else { "💡 Web Browser Shaping Tip" }
+    if code == "KANJI_KANA_BLINK_RUN_HINT" || code == "MIXED_SCRIPT_RUN_WARNING" || code == "SEGMENT_INTERNAL_RUN_SPLIT_WARNING" {
+        return if lang == .Ja { "💡 動作環境の互換性ヒント" } else { "💡 Environment Compatibility Tip" }
+    }
+    if code == "SINGLE_CHAR_SEGMENT_COLLATERAL" || code == "OVERLAY_SIDE_OVERHANG_NOTICE" || code == "REVEAL_INK_COLOR_BG_DEPENDENCE" || code == "REVEAL_SMALL_STENCIL_NOTICE" {
+        return if lang == .Ja { "💡 合成方式の特性と副作用の案内" } else { "💡 Composition Behavior & Side-Effect Note" }
+    }
+    if code == "SEGMENT_CONFLICT" || code == "DUPLICATE_SEGMENT_ROLE_IN_RULE" {
+        return if lang == .Ja { "✕ 実効区間の置換競合" } else { "✕ Effective Segment Conflict" }
+    }
+    if code == "INCOMPATIBLE_BASE_COLOR_TABLE" {
+        return if lang == .Ja { "✕ 既存カラー表との非互換" } else { "✕ Incompatible Base Color Table" }
     }
     if code == "NORMALIZATION_VARIANT_HINT" {
         return if lang == .Ja { "💡 表記ゆれのヒント" } else { "💡 Case / Variant Note" }
@@ -6802,6 +8401,163 @@ priv fn friendly_diag_title(code: str, lang: bglyph.i18n.Lang) -> str {
         return if lang == .Ja { "⚠ 語句の重なり" } else { "⚠ Overlapping Trigger" }
     }
     if lang == .Ja { "⚠ 確認してください ($code)" } else { "⚠ Check Required ($code)" }
+}
+
+/// Renders a crisp colored pill (`✓` emerald when `ok`, warm amber when `!ok`) for per-rule environment badges.
+priv fn draw_compat_pill(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    ok: bool,
+    th: GuiBrandTheme,
+) {
+    let box_st = if ok {
+        v.style(ui.Style {
+            bg: .Some(if th.light { ui.Color.from_rgb(0xECFDF5, 1.0) } else { ui.Color.from_rgb(0x112820, 1.0) }),
+            border: .Some(if th.light { ui.Color.from_rgb(0xA7F3D0, 1.0) } else { ui.Color.from_rgb(0x1F513F, 1.0) }),
+            border_w: 1.0,
+            radius: 6.0,
+            pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(if th.light { ui.Color.from_rgb(0xFFFBEB, 1.0) } else { ui.Color.from_rgb(0x2B2111, 1.0) }),
+            border: .Some(if th.light { ui.Color.from_rgb(0xFCD34D, 1.0) } else { ui.Color.from_rgb(0x6B4E16, 1.0) }),
+            border_w: 1.0,
+            radius: 6.0,
+            pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+        })
+    }
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+        color: .Some(if ok { th.ok } else { th.warn }),
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Renders the per-rule cross-platform / browser / `bglyph-shaper.js` compatibility strip right under the trigger input.
+priv fn draw_rule_compat_strip(
+    r: view bglyph.model.Rule,
+    lang: bglyph.i18n.Lang,
+    mut v: ui.View<Msg>,
+    th: GuiBrandTheme,
+    muted_st: ui.StyleId,
+) {
+    if r.output is .Image { composition: .Some(comp), .. } {
+        let segs: Vec<str> = match comp {
+            .Slices { segments, .. } => segments.clone(),
+            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+            .Reveal { segments, .. } => segments.clone(),
+        }
+        let risky_seg: Option<str> = .None
+        for seg in segs {
+            let sc = bglyph.compiler.classify_trigger_run_compat(seg.clone())
+            if sc != .UniversalSingleRun {
+                risky_seg = .Some(seg.clone())
+                break
+            }
+        }
+        let box_st = v.style(ui.Style {
+            bg: .Some(if th.light { ui.Color.from_rgb(0xF8FAFC, 1.0) } else { ui.Color.from_rgb(0x181D26, 1.0) }),
+            border: .Some(th.border),
+            border_w: 1.0,
+            radius: 9.0,
+            pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true },
+        })
+        v.col("rule_compat_box", ui.Box { gap: 5.0, style: box_st }) { mut v =>
+            v.row("rule_compat_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let m_lbl = if lang == .Ja {
+                    "✓ 複数区間合成 (${segs.len()} 区間)"
+                } else {
+                    "✓ Multi-Segment (${segs.len()} runs)"
+                }
+                draw_compat_pill(mut v, "cp_multi", m_lbl, risky_seg.is_none(), th)
+                if risky_seg is .Some(rs) {
+                    let w_lbl = if lang == .Ja { "⚠ 区間「$rs」内に混在あり" } else { "⚠ Mixed script in '$rs'" }
+                    draw_compat_pill(mut v, "cp_seg_warn", w_lbl, false, th)
+                }
+            }
+            let note = if risky_seg is .Some(rs) {
+                if lang == .Ja {
+                    "単一区間「$rs」の内部に異なる用字系・空白が混在しています。この区間自体が分割されると反応しないため、境界に区切りを追加してください。"
+                } else {
+                    "Segment '$rs' mixes scripts or spaces internally; add a split boundary if target environments split runs inside '$rs'."
+                }
+            } else {
+                if lang == .Ja {
+                    "各区間ごとの局所置換と配置で1枚の絵を合成します（独立 run 間の全文一致判定は保証しません。単独影響・近似語・背景色を下の比較欄で確認してください）。"
+                } else {
+                    "Composes one image via per-segment local substitution & placement (cross-run full-string matching is not guaranteed; inspect isolated & near-miss behavior below)."
+                }
+            }
+            v.text("rule_compat_note", note, muted_st)
+        }
+        return
+    }
+
+    let trigger = r.input.clone()
+    let compat = bglyph.compiler.classify_trigger_run_compat(trigger)
+    if compat == .Invalid {
+        return
+    }
+    let mac_ok = compat == .UniversalSingleRun || compat == .MacSafariOrWebShaperOnly
+    let cwl_ok = compat == .UniversalSingleRun
+    let js_ok = true
+
+    let mac_lbl = if lang == .Ja {
+        if mac_ok { "✓ macOS / Safari 単体: OK" } else { "✕ macOS / Safari 単体: 不発" }
+    } else {
+        if mac_ok { "✓ macOS / Safari: OK" } else { "✕ macOS / Safari: Split" }
+    }
+    let cwl_lbl = if lang == .Ja {
+        if cwl_ok { "✓ Chrome / Win / Linux 単体: OK" } else { "✕ Chrome / Win / Linux 単体: 不発" }
+    } else {
+        if cwl_ok { "✓ Chrome / Win / Linux: OK" } else { "✕ Chrome / Win / Linux: Split" }
+    }
+    let js_lbl = if lang == .Ja {
+        "✓ Web (bglyph-shaper.js): OK"
+    } else {
+        "✓ Web (bglyph-shaper.js): OK"
+    }
+
+    if compat == .UniversalSingleRun {
+        v.row("rule_compat_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            draw_compat_pill(mut v, "cp_mac", mac_lbl, mac_ok, th)
+            draw_compat_pill(mut v, "cp_cwl", cwl_lbl, cwl_ok, th)
+            draw_compat_pill(mut v, "cp_js", js_lbl, js_ok, th)
+        }
+    } else {
+        let box_st = v.style(ui.Style {
+            bg: .Some(if th.light { ui.Color.from_rgb(0xFFFDF5, 1.0) } else { ui.Color.from_rgb(0x211A14, 1.0) }),
+            border: .Some(if th.light { ui.Color.from_rgb(0xFDE68A, 1.0) } else { ui.Color.from_rgb(0x5A4318, 1.0) }),
+            border_w: 1.0,
+            radius: 9.0,
+            pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true },
+        })
+        let note = if compat == .MacSafariOrWebShaperOnly {
+            if lang == .Ja {
+                "漢字＋かな混在：macOS では単体発火しますが、Chrome や Windows（メモ帳等）・Linux エディタ単体では分割され不発になります（単体配布は漢字のみ／かなのみ推奨・Web は bglyph-shaper.js 併用で全環境発火）。"
+            } else {
+                "Kanji + Kana mix: Fires standalone on macOS/Safari, fails standalone in Chrome & Windows/Linux text editors, and fires across all browsers/OSes on Web with bglyph-shaper.js."
+            }
+        } else {
+            if lang == .Ja {
+                "異種文字・空白混在：OS のテキストエディタや CSS 単体では区間分割され発火しません。Web ページで bglyph-shaper.js を併用する場合のみ全ブラウザ・全 OS で発火します。"
+            } else {
+                "Mixed scripts/spaces: Fails standalone in OS text editors & pure CSS due to run splitting; fires across all browsers/OSes on Web only when paired with bglyph-shaper.js."
+            }
+        }
+        v.col("rule_compat_box", ui.Box { gap: 6.0, style: box_st }) { mut v =>
+            v.row("rule_compat_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                draw_compat_pill(mut v, "cp_mac", mac_lbl, mac_ok, th)
+                draw_compat_pill(mut v, "cp_cwl", cwl_lbl, cwl_ok, th)
+                draw_compat_pill(mut v, "cp_js", js_lbl, js_ok, th)
+            }
+            v.text("rule_compat_note", note, muted_st)
+        }
+    }
 }
 
 priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
@@ -7515,20 +9271,37 @@ priv fn draw_rules_column(
                 let raw_trig = if rule.input.is_empty() {
                     if lang == .Ja { "(語句未入力)" } else { "(empty)" }
                 } else {
-                    truncate_chars(rule.input.clone(), 16)
+                    truncate_chars(rule.input.clone(), 12)
                 }
                 let prefix = if rule.enabled { "" } else if lang == .Ja { "(休止) " } else { "(off) " }
+                let (c_tag, c_ok): (str, bool) = if rule.output is .Image { composition: .Some(comp), .. } {
+                    let m_lbl = match comp {
+                        .Slices { .. } => if lang == .Ja { "① 分割合成" } else { "① Slices" },
+                        .Overlay { .. } => if lang == .Ja { "② 重ね模様" } else { "② Overlay" },
+                        .Reveal { .. } => if lang == .Ja { "③ 文字内絵" } else { "③ Reveal" },
+                    }
+                    (m_lbl, true)
+                } else {
+                    let compat = bglyph.compiler.classify_trigger_run_compat(rule.input)
+                    match compat {
+                        .UniversalSingleRun => (if lang == .Ja { "✓ 全環境" } else { "✓ All OS" }, true),
+                        .MacSafariOrWebShaperOnly => (if lang == .Ja { "macOS / JS" } else { "macOS / JS" }, false),
+                        .WebShaperOnly => (if lang == .Ja { "Web+JS専用" } else { "Web+JS" }, false),
+                        .Invalid => (if lang == .Ja { "要確認" } else { "Check" }, false),
+                    }
+                }
 
                 v.col_ix(rule_idx, ui.Box { gap: 5.0, style: st }) { mut v =>
                     v.on_click(.SelectRule { index: rule_idx })
-                    v.row("r_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("r_top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                         v.text("r_in", "$prefix$raw_trig", trig_bold_st)
-                        v.row("r_badges", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        v.row("r_badges", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                             if badge_sev is .Some(sev) {
                                 if sev == .Error {
                                     kit_badge(mut v, "r_sev", "!", .Danger, th)
                                 }
                             }
+                            draw_compat_pill(mut v, "r_cmp", c_tag, c_ok, th)
                             v.text("r_kind", localized_rule_kind_label(rule.output, lang), kind_pill_st)
                         }
                     }
@@ -7538,6 +9311,762 @@ priv fn draw_rules_column(
         }
         if total_filtered > VISIBLE_RULE_ROWS {
             v.on_input(handle_rule_list_input)
+        }
+    }
+}
+
+priv fn build_near_miss_presets_for_rule(
+    r: view bglyph.model.Rule,
+    lang: bglyph.i18n.Lang,
+) -> Vec<(str, Vec<str>)> {
+    let presets: Vec<(str, Vec<str>)> = []
+    if r.output is .Image { composition: .Some(comp), .. } {
+        let segs: Vec<str> = match comp {
+            .Slices { segments, .. } => segments.clone(),
+            .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+            .Reveal { segments, .. } => segments.clone(),
+        }
+        presets.push((
+            if lang == .Ja { "完成: ${std.text.join(segs.clone(), "｜")}" } else { "Full: ${std.text.join(segs.clone(), "|")}" },
+            segs.clone(),
+        ))
+        if r.input == "最後の通報" {
+            presets.push(("最後｜を｜通報", ["最後", "を", "通報"]))
+            presets.push(("最初｜の｜通報", ["最初", "の", "通報"]))
+            presets.push(("最後｜の｜通信", ["最後", "の", "通信"]))
+            presets.push(("最後 ｜の｜通報 (空白)", ["最後 ", "の", "通報"]))
+            presets.push(("私｜の｜名前", ["私", "の", "名前"]))
+            presets.push(("最後｜の｜通｜報 (末分割)", ["最後", "の", "通", "報"]))
+        } else if r.input == "旧市庁舎B2" {
+            presets.push(("旧市庁舎｜B3", ["旧市庁舎", "B3"]))
+            presets.push(("旧市庁舎 ｜B2 (空白)", ["旧市庁舎 ", "B2"]))
+            presets.push(("B2｜旧市庁舎 (逆順)", ["B2", "旧市庁舎"]))
+        } else if r.input == "■REC" {
+            presets.push(("□｜REC", ["□", "REC"]))
+            presets.push(("●｜REC", ["●", "REC"]))
+            presets.push(("REC (単独)", ["REC"]))
+        } else if segs.len() >= 2 {
+            // Generic near-miss & boundary probes for any user-authored trigger!
+            let rev_segs: Vec<str> = []
+            for ri in 0..segs.len() {
+                rev_segs.push(segs[segs.len() - 1 - ri].clone())
+            }
+            presets.push((
+                if lang == .Ja { "逆順: ${std.text.join(rev_segs.clone(), "｜")}" } else { "Rev: ${std.text.join(rev_segs.clone(), "|")}" },
+                move rev_segs,
+            ))
+            let sp_segs = segs.clone()
+            sp_segs[0] = "${sp_segs[0]} "
+            presets.push((
+                if lang == .Ja { "空白入: ${std.text.join(sp_segs.clone(), "｜")}" } else { "Space: ${std.text.join(sp_segs.clone(), "|")}" },
+                move sp_segs,
+            ))
+            let alt_first = segs.clone()
+            alt_first[0] = "別の"
+            presets.push((
+                if lang == .Ja { "先頭差替: ${std.text.join(alt_first.clone(), "｜")}" } else { "Alt1: ${std.text.join(alt_first.clone(), "|")}" },
+                move alt_first,
+            ))
+            let last_s = segs[segs.len() - 1].clone()
+            let last_cl = bglyph.compiler.split_atomic_clusters(last_s)
+            if last_cl.len() >= 2 {
+                let split_last: Vec<str> = []
+                for i in 0..(segs.len() - 1) { split_last.push(segs[i].clone()) }
+                for c in last_cl { split_last.push(c.clone()) }
+                presets.push((
+                    if lang == .Ja { "末尾分割: ${std.text.join(split_last.clone(), "｜")}" } else { "SplitEnd: ${std.text.join(split_last.clone(), "|")}" },
+                    move split_last,
+                ))
+            }
+            for seg in segs {
+                if bglyph.compiler.split_atomic_clusters(seg.clone()).len() == 1 {
+                    let s_c = seg.clone()
+                    presets.push(("私｜$s_c｜名前", ["私", s_c, "名前"]))
+                    break
+                }
+            }
+        }
+    }
+    presets
+}
+
+priv fn draw_image_composition_editor(
+    s: view GuiState,
+    r: view bglyph.model.Rule,
+    comp_opt: view Option<bglyph.model.ImageComposition>,
+    mut v: ui.View<Msg>,
+    th: GuiBrandTheme,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    let sub_card_st = v.style(ui.Style {
+        bg: .Some(th.surface_alt),
+        border: .Some(th.border),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0, specified: true },
+    })
+    let sec_bold_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_BOLD),
+        color: .Some(th.text),
+    })
+    let char_box_st = v.style(ui.Style {
+        bg: .Some(th.surface),
+        border: .Some(th.border_strong),
+        border_w: 1.0,
+        radius: 6.0,
+        font: ui.Font.aligned(13.5, ui.FACE_BOLD, .Center),
+        color: .Some(th.text),
+        pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true },
+    })
+    let split_active_st = v.style(ui.Style {
+        bg: .Some(th.crimson),
+        border: .Some(th.crimson),
+        border_w: 1.0,
+        radius: 6.0,
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center),
+        color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)),
+        pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0, specified: true },
+    })
+    let split_idle_st = v.style(ui.Style {
+        bg: .Some(th.surface),
+        hover_bg: .Some(th.crimson_soft),
+        border: .Some(th.border),
+        border_w: 1.0,
+        radius: 6.0,
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center),
+        color: .Some(th.muted),
+        pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0, specified: true },
+    })
+    let warn_note_st = v.style(ui.Style {
+        bg: .Some(if th.light { ui.Color.from_rgb(0xFFFBEB, 1.0) } else { ui.Color.from_rgb(0x2B2111, 1.0) }),
+        border: .Some(if th.light { ui.Color.from_rgb(0xFCD34D, 1.0) } else { ui.Color.from_rgb(0x6B4E16, 1.0) }),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+    })
+
+    let mode_idx: u64 = match comp_opt {
+        .None => 0,
+        .Some(.Slices { .. }) => 1,
+        .Some(.Overlay { .. }) => 2,
+        .Some(.Reveal { .. }) => 3,
+    }
+
+    v.col("comp_editor_box", ui.Box { gap: 10.0, style: sub_card_st }) { mut v =>
+        v.text("comp_mode_lbl", bglyph.i18n.tr(lang, "gui.comp.mode_label"), sec_bold_st)
+        let seg_bar_w = std.num.clamp<f32>(s.viewport_w - 500.0, 340.0, 560.0)
+        instant_segments_keyed(
+            mut v,
+            "img_comp_mode_seg",
+            ["std", "slices", "overlay", "reveal"],
+            [
+                if lang == .Ja { "通常の合字" } else { "Standard" },
+                if lang == .Ja { "① 分割" } else { "① Slices" },
+                if lang == .Ja { "② 重ね模様" } else { "② Overlay" },
+                if lang == .Ja { "③ 文字に浮かべる" } else { "③ Reveal" },
+            ],
+            mode_idx,
+            seg_bar_w,
+            th,
+            { m => .SetRuleImageCompositionMode { mode_idx: m } },
+        )
+
+        if comp_opt is .Some(comp) {
+            let cur_segs: Vec<str> = match comp {
+                .Slices { segments, .. } => segments.clone(),
+                .Overlay { segments, .. } => [segments[0].clone(), segments[1].clone()],
+                .Reveal { segments, .. } => segments.clone(),
+            }
+            let clusters = bglyph.compiler.split_atomic_clusters(r.input.clone())
+            let cut_set: Set<u64> = Set.new()
+            let acc_b: u64 = 0
+            for si in 0..(if cur_segs.len() > 0 { cur_segs.len() - 1 } else { 0 }) {
+                acc_b += cur_segs[si].len()
+                let _ = cut_set.insert(acc_b)
+            }
+
+            v.row("comp_seg_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                v.text("comp_seg_hd", bglyph.i18n.tr(lang, "gui.comp.segments_hd"), sec_bold_st)
+                outline_button(mut v, "btn_sug_segs", bglyph.i18n.tr(lang, "gui.comp.suggest_btn"), th, 28.0, 10.0, .SuggestRuleSegments)
+            }
+
+            if s.suggested_segments_preview is .Some(sug_pair) {
+                if sug_pair.0 == r.id {
+                    v.row("comp_sug_banner", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: warn_note_st }) { mut v =>
+                        let cand_txt = std.text.join(sug_pair.1.clone(), " ｜ ")
+                        v.text("sug_t", if lang == .Ja { "候補: $cand_txt" } else { "Candidate: $cand_txt" }, sec_bold_st)
+                        v.row("sug_btns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            crimson_button(mut v, "btn_apply_sug", bglyph.i18n.tr(lang, "gui.comp.apply_suggest"), th, false, 28.0, 10.0, .ApplySuggestedRuleSegments)
+                            kit_btn(mut v, "btn_dis_sug", "✕", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .DismissSuggestedRuleSegments)
+                        }
+                    }
+                }
+            }
+
+            // Interactive character-cluster boundary bar (wrapped into rows of 7 clusters so it never overflows)
+            if clusters.len() >= 2 {
+                let row_chunk: u64 = 7
+                let total_cl = clusters.len()
+                let row_start: u64 = 0
+                let acc_cl_bytes: u64 = 0
+                while row_start < total_cl {
+                    let row_end = std.num.min<u64>(row_start + row_chunk, total_cl)
+                    let r_key = "cl_split_row_$row_start"
+                    let rs = row_start
+                    let re = row_end
+                    let start_bytes = acc_cl_bytes
+                    for ci in rs..re {
+                        acc_cl_bytes += clusters[ci].len()
+                    }
+                    v.row(r_key, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                        let run_b = start_bytes
+                        for ci in rs..re {
+                            let c_txt = clusters[ci].clone()
+                            run_b += c_txt.len()
+                            v.text("cl_$ci", c_txt, char_box_st)
+                            if ci + 1 < total_cl {
+                                let active = cut_set.contains(run_b)
+                                v.button_box(
+                                    "sp_$ci",
+                                    if active { "｜" } else { "+" },
+                                    .Hug,
+                                    .Fixed { pt: 26.0 },
+                                    if active { split_active_st } else { split_idle_st },
+                                    .ToggleRuleSegmentBoundary { boundary_idx: ci },
+                                )
+                            }
+                        }
+                    }
+                    row_start = row_end
+                }
+            }
+
+            let seg_summary_parts: Vec<str> = Vec.with_capacity(cur_segs.len())
+            for si in 0..cur_segs.len() {
+                seg_summary_parts.push("[${si + 1}] ${cur_segs[si]}")
+            }
+            v.text("comp_seg_sum", std.text.join(seg_summary_parts, "  ｜  "), muted_st)
+
+            let num_spec_base = themed_field_spec(mut v, th, 32.0, 12.5, 0u8, false)
+            let compact_num_spec = ui.FieldSpec {
+                w: .Fixed { pt: 92.0 },
+                h: num_spec_base.h,
+                font: num_spec_base.font,
+                style: num_spec_base.style,
+            }
+
+            match comp {
+                .Slices { segments, weights } => {
+                    kit_divider(mut v, "sl_div", th)
+                    v.row("sl_w_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("sl_w_hd", bglyph.i18n.tr(lang, "gui.comp.weights_hd"), sec_bold_st)
+                        if weights.is_some() {
+                            kit_btn(mut v, "btn_sl_eq", bglyph.i18n.tr(lang, "gui.comp.equal_weights"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .ResetRuleSliceEqualWeights)
+                        }
+                    }
+                    let sum_w: f64 = if weights is .Some(ws) {
+                        let s_acc = 0.0
+                        for wv in ws { s_acc += wv.val() }
+                        if s_acc > 0.0 { s_acc } else { segments.len().to_f64() }
+                    } else {
+                        segments.len().to_f64()
+                    }
+                    for si in 0..segments.len() {
+                        let w_val: bglyph.model.FiniteF64 = if weights is .Some(ws) {
+                            if si < ws.len() { ws[si] } else { bglyph.model.FiniteF64.from_f64(1.0) }
+                        } else {
+                            bglyph.model.FiniteF64.from_f64(1.0)
+                        }
+                        let pct = std.f64.round(w_val.val() * 100.0 / sum_w).to_i64()
+                        let w_txt = format_clean_em(w_val)
+                        let seg_lbl = segments[si].clone()
+                        v.row("sl_w_row_$si", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("lbl", "[${si + 1}] 「$seg_lbl」 ($pct%)", muted_st)
+                            kit_btn(mut v, "wm_$si", "−", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .AdjustRuleSliceWeight { seg_idx: si, delta: -2.0 })
+                            v.field("wf_$si", "weight", w_txt, compact_num_spec, { move txt => .SetRuleSliceWeightText { seg_idx: si, text: move txt } })
+                            kit_btn(mut v, "wp_$si", "+", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .AdjustRuleSliceWeight { seg_idx: si, delta: 2.0 })
+                        }
+                    }
+
+                    // Collateral warning & 1-click prose test buttons whenever any segment is a 1-char unit (e.g. "の")
+                    let one_char_opt: Option<(u64, str)> = .None
+                    for si in 0..segments.len() {
+                        if bglyph.compiler.split_atomic_clusters(segments[si].clone()).len() == 1 {
+                            one_char_opt = .Some((si, segments[si].clone()))
+                            break
+                        }
+                    }
+                    if one_char_opt is .Some(oc) {
+                        let oc_idx = oc.0
+                        let oc_s = oc.1
+                        let all_segs = segments.clone()
+                        v.col("sl_collat_box", ui.Box { gap: 6.0, style: warn_note_st }) { mut v =>
+                            let msg = if lang == .Ja {
+                                "⚠ 注意：1文字区間「$oc_s」は単独でも画像の断片に置換されるため、一般文（例：「私の名前」）の「$oc_s」にも同じ断片が出ます。"
+                            } else {
+                                "⚠ Side-effect: 1-character segment '$oc_s' substitutes standalone too, so every '$oc_s' in prose (e.g. '私の名前') shows that image slice."
+                            }
+                            v.text("t", msg, muted_st)
+                            v.row("sl_collat_btns", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                outline_button(mut v, "sl_q_full", if lang == .Ja { "完成形を見る" } else { "View Joined" }, th, 28.0, 10.0, .ApplyPreviewComparisonPreset { run_mode: 1, segments: all_segs })
+                                outline_button(mut v, "sl_q_iso", if lang == .Ja { "単独「$oc_s」" } else { "Solo '$oc_s'" }, th, 28.0, 10.0, .SelectPreviewIsolatedSegment { seg_idx: oc_idx })
+                                outline_button(mut v, "sl_q_prose", if lang == .Ja { "「私の名前」で試す" } else { "Try '私の名前'" }, th, 28.0, 10.0, .ApplyPreviewComparisonPreset { run_mode: 3, segments: ["私", oc_s, "名前"] })
+                            }
+                        }
+                    }
+                },
+                .Overlay { segments, seed, polarity, width_em } => {
+                    kit_divider(mut v, "ov_div", th)
+                    v.row("ov_seed_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("l", bglyph.i18n.tr(lang, "gui.comp.overlay_seed"), muted_st)
+                        v.field("ov_seed_f", "seed", "$seed", compact_num_spec, { move txt => .SetRuleOverlaySeedText { text: move txt } })
+                        outline_button(mut v, "btn_ov_seed", if lang == .Ja { "別シード" } else { "Next Seed" }, th, 30.0, 10.0, .StepRuleOverlaySeed)
+                    }
+                    v.row("ov_pol_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("l", bglyph.i18n.tr(lang, "gui.comp.overlay_polarity"), muted_st)
+                        let pol_ix: u64 = match polarity {
+                            .LightOnDark => 0,
+                            .DarkOnLight => 1,
+                        }
+                        instant_segments(
+                            mut v,
+                            "ov_pol_seg",
+                            [
+                                if lang == .Ja { "暗地に明 (light-on-dark)" } else { "light-on-dark" },
+                                if lang == .Ja { "明地に暗 (dark-on-light)" } else { "dark-on-light" },
+                            ],
+                            pol_ix,
+                            290.0,
+                            th,
+                            { p => .SetRuleOverlayPolarity { pol_idx: p } },
+                        )
+                    }
+                    let w_em = width_em ?? bglyph.model.FiniteF64.from_f64(1.875)
+                    v.row("ov_w_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        kit_slider(
+                            mut v,
+                            "ov_w_sl",
+                            "${bglyph.i18n.tr(lang, "gui.comp.width_em")}: ${format_clean_em(w_em)}",
+                            w_em.val().to_f32(),
+                            ui.kit.SliderSpec { min: 0.4, max: 3.6, step: 0.025, width: 230.0 },
+                            th,
+                            { val => .SetRuleOverlayWidthSlider { val } },
+                        )
+                        v.field("ov_w_f", "em", format_clean_em(w_em), compact_num_spec, { move txt => .SetRuleOverlayWidthText { text: move txt } })
+                    }
+                    let s0 = segments[0].clone()
+                    let s1 = segments[1].clone()
+                    v.col("ov_note_box", ui.Box { gap: 6.0, style: warn_note_st }) { mut v =>
+                        let note = if lang == .Ja {
+                            "💡 各層単独では被覆率 50% の点模様のみが見え、2 区間が隣り合うと 50%/100% の濃淡差で図柄が現れます。模様の幅が送り幅を超える場合は前後の隣接文字と端が重なります。"
+                        } else {
+                            "💡 Each standalone segment is a uniform 50%-coverage dot share; adjacent runs superimpose at 50%/100% density. Wide patterns may overhang into neighboring characters."
+                        }
+                        v.text("t", note, muted_st)
+                        v.row("ov_q_btns", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            outline_button(mut v, "ov_q_ok", "$s0｜$s1", th, 28.0, 9.0, .ApplyPreviewComparisonPreset { run_mode: 1, segments: [s0.clone(), s1.clone()] })
+                            outline_button(mut v, "ov_q_0", if lang == .Ja { "単層1 ($s0)" } else { "Layer 1" }, th, 28.0, 9.0, .SelectPreviewIsolatedSegment { seg_idx: 0 })
+                            outline_button(mut v, "ov_q_1", if lang == .Ja { "単層2 ($s1)" } else { "Layer 2" }, th, 28.0, 9.0, .SelectPreviewIsolatedSegment { seg_idx: 1 })
+                            outline_button(mut v, "ov_q_rev", "$s1｜$s0", th, 28.0, 9.0, .ApplyPreviewComparisonPreset { run_mode: 3, segments: [s1.clone(), s0.clone()] })
+                            outline_button(mut v, "ov_q_sp", "$s0 ｜$s1", th, 28.0, 9.0, .ApplyPreviewComparisonPreset { run_mode: 3, segments: ["$s0 ", s1] })
+                            outline_button(mut v, "ov_q_b3", "$s0｜B3", th, 28.0, 9.0, .ApplyPreviewComparisonPreset { run_mode: 3, segments: [s0, "B3"] })
+                        }
+                    }
+                },
+                .Reveal { segments, advance_adjust_em, center_em, width_em, ink_color } => {
+                    kit_divider(mut v, "rv_div", th)
+                    v.row("rv_top_tools", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("rv_hd", if lang == .Ja { "③ 文字内の絵の配置・マスク色・字間詰め" } else { "③ Stencil Placement, Ink Color & Advance Adjust" }, sec_bold_st)
+                        v.row("rv_auto_btns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            outline_button(mut v, "btn_rv_auto", bglyph.i18n.tr(lang, "gui.comp.reveal_auto_stroke"), th, 28.0, 10.0, .AutoPlaceRevealOnStroke)
+                            outline_button(mut v, "btn_rv_focus", if lang == .Ja { "拡大窓を中心に" } else { "Center Loupe" }, th, 28.0, 10.0, .CenterPreviewZoomOnRule)
+                        }
+                    }
+                    v.text("rv_drag_hint", bglyph.i18n.tr(lang, "gui.comp.reveal_drag_hint"), muted_st)
+
+                    let max_x_sl = std.num.max<f32>(3.0, (segments.len().to_f32() * 1.5))
+                    v.row("rv_cx_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        kit_slider(
+                            mut v,
+                            "rv_cx_sl",
+                            "${bglyph.i18n.tr(lang, "gui.comp.reveal_center_x")}",
+                            std.num.clamp<f32>(center_em[0].val().to_f32(), -0.5, max_x_sl),
+                            ui.kit.SliderSpec { min: -0.5, max: max_x_sl, step: 0.005, width: 230.0 },
+                            th,
+                            { val => .SetRuleRevealCenterSlider { axis: 0, val } },
+                        )
+                        v.field("rv_cx_f", "x (em)", format_clean_em(center_em[0]), compact_num_spec, { move txt => .SetRuleRevealCenterText { axis: 0, text: move txt } })
+                    }
+                    v.row("rv_cy_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        kit_slider(
+                            mut v,
+                            "rv_cy_sl",
+                            "${bglyph.i18n.tr(lang, "gui.comp.reveal_center_y")}",
+                            std.num.clamp<f32>(center_em[1].val().to_f32(), -0.3, 1.1),
+                            ui.kit.SliderSpec { min: -0.3, max: 1.1, step: 0.005, width: 230.0 },
+                            th,
+                            { val => .SetRuleRevealCenterSlider { axis: 1, val } },
+                        )
+                        v.field("rv_cy_f", "y (em)", format_clean_em(center_em[1]), compact_num_spec, { move txt => .SetRuleRevealCenterText { axis: 1, text: move txt } })
+                    }
+                    v.row("rv_w_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        kit_slider(
+                            mut v,
+                            "rv_w_sl",
+                            "${bglyph.i18n.tr(lang, "gui.comp.reveal_width")}",
+                            std.num.clamp<f32>(width_em.val().to_f32(), 0.01, 1.2),
+                            ui.kit.SliderSpec { min: 0.01, max: 1.2, step: 0.005, width: 230.0 },
+                            th,
+                            { val => .SetRuleRevealWidthSlider { val } },
+                        )
+                        v.field("rv_w_f", "w (em)", format_clean_em(width_em), compact_num_spec, { move txt => .SetRuleRevealWidthText { text: move txt } })
+                    }
+
+                    v.row("rv_ink_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("l", bglyph.i18n.tr(lang, "gui.comp.reveal_ink"), muted_st)
+                        v.field("rv_ink_f", "#FFFFFF", ink_color, compact_num_spec, { move txt => .SetRuleRevealInkColor { text: move txt } })
+                        kit_btn(mut v, "rv_ink_w", "#FFFFFF", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .SetRuleRevealInkColor { text: "#FFFFFF" })
+                        kit_btn(mut v, "rv_ink_p", "#FAF7F2", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .SetRuleRevealInkColor { text: "#FAF7F2" })
+                        kit_btn(mut v, "rv_ink_d", "#181A1F", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .SetRuleRevealInkColor { text: "#181A1F" })
+                    }
+
+                    v.row("rv_adv_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("l", bglyph.i18n.tr(lang, "gui.comp.reveal_adv_hd"), sec_bold_st)
+                        kit_btn(mut v, "btn_rv_zero", bglyph.i18n.tr(lang, "gui.comp.reveal_zero_adv"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .ZeroRuleRevealAdvanceAdjust)
+                    }
+                    for si in 0..segments.len() {
+                        let seg_lbl = segments[si].clone()
+                        if si + 1 == segments.len() {
+                            v.text("rv_adv_last", "[${si + 1}] 「$seg_lbl」: 0 em (${if lang == .Ja { "最終区間・ゼロ送り背景色マスク展開" } else { "final segment: 0-advance COLR stencil + original glyphs" }})", muted_st)
+                        } else {
+                            let av = if si < advance_adjust_em.len() { advance_adjust_em[si] } else { zero_em() }
+                            v.row("rv_adv_row_$si", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                kit_slider(
+                                    mut v,
+                                    "rv_adv_sl_$si",
+                                    "[${si + 1}] 「$seg_lbl」",
+                                    std.num.clamp<f32>(av.val().to_f32(), -0.35, 0.35),
+                                    ui.kit.SliderSpec { min: -0.35, max: 0.35, step: 0.005, width: 210.0 },
+                                    th,
+                                    { val => .SetRuleRevealAdvanceSlider { seg_idx: si, val } },
+                                )
+                                v.field("rv_adv_f_$si", "em", format_clean_em(av), compact_num_spec, { move txt => .SetRuleRevealAdvanceText { seg_idx: si, text: move txt } })
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn draw_composition_preview_controls_and_loupe(
+    s: view GuiState,
+    r_opt: Option<view bglyph.model.Rule>,
+    max_img_w: f32,
+    mut v: ui.View<Msg>,
+    th: GuiBrandTheme,
+    muted_st: ui.StyleId,
+) {
+    let lang = s.lang
+    let has_comp_rule = if r_opt is .Some(r) {
+        bglyph.model.rule_output_has_composition(r.output)
+    } else {
+        false
+    }
+    let bold_sm_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        color: .Some(th.text),
+    })
+    let loupe_card_st = v.style(ui.Style {
+        bg: .Some(th.surface),
+        border: .Some(th.border_strong),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
+    })
+
+    // 1. Multi-Run Comparison Mode Selector + Verification Background Swatches (when composition rule is active or Options open)
+    if has_comp_rule || s.show_preview_options || s.preview_run_mode != 0 || s.preview_bg_override.is_some() {
+        let rm_w = std.num.clamp<f32>(max_img_w, 300.0, 520.0)
+        instant_segments_keyed(
+            mut v,
+            "pv_run_mode_seg",
+            ["nat", "split", "iso", "near"],
+            [
+                bglyph.i18n.tr(lang, "gui.preview.run_natural"),
+                bglyph.i18n.tr(lang, "gui.preview.run_split"),
+                bglyph.i18n.tr(lang, "gui.preview.run_isolated"),
+                bglyph.i18n.tr(lang, "gui.preview.run_nearmiss"),
+            ],
+            s.preview_run_mode,
+            rm_w,
+            th,
+            { m => .SetPreviewRunMode { mode_idx: m } },
+        )
+
+        if s.preview_run_mode == 0 && has_comp_rule {
+            v.text(
+                "pv_nat_disclaimer",
+                if lang == .Ja {
+                    "※ 自然な描画は全文を1文字列として組版エンジンへ渡します（内部での実際の run 分割位置は環境依存のため断定しません）。"
+                } else {
+                    "* Natural Run passes the full string in one call without asserting internal engine run-segmentation boundaries."
+                },
+                muted_st,
+            )
+        } else if s.preview_run_mode == 2 {
+            let segs: Vec<str> = if r_opt is .Some(r) {
+                rule_composition_segments(r) ?? s.preview_custom_segments.clone()
+            } else {
+                s.preview_custom_segments.clone()
+            }
+            if !segs.is_empty() {
+                v.row("pv_iso_pills", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    for si in 0..segs.len() {
+                        let is_cur = si == s.preview_isolated_idx
+                        let lbl = "[${si + 1}] ${segs[si]}"
+                        if is_cur {
+                            crimson_button(mut v, "iso_b_$si", lbl, th, false, 28.0, 10.0, .SelectPreviewIsolatedSegment { seg_idx: si })
+                        } else {
+                            outline_button(mut v, "iso_b_$si", lbl, th, 28.0, 10.0, .SelectPreviewIsolatedSegment { seg_idx: si })
+                        }
+                    }
+                }
+            }
+        } else if s.preview_run_mode == 3 {
+            if r_opt is .Some(r) {
+                let presets = build_near_miss_presets_for_rule(r, lang)
+                if !presets.is_empty() {
+                    let p_chunk: u64 = 3
+                    let pi: u64 = 0
+                    while pi < presets.len() {
+                        let pend = std.num.min<u64>(pi + p_chunk, presets.len())
+                        let r_start = pi
+                        v.row("pv_nm_row_$r_start", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            for k in r_start..pend {
+                                let p_lbl = presets[k].0.clone()
+                                let p_segs = presets[k].1.clone()
+                                outline_button(mut v, "nm_$k", p_lbl, th, 28.0, 9.0, .ApplyPreviewComparisonPreset { run_mode: 3, segments: p_segs })
+                            }
+                        }
+                        pi = pend
+                    }
+                }
+            }
+            let seg_in_spec = themed_field_spec(mut v, th, 32.0, 12.5, 0u8, false)
+            v.field(
+                "pv_custom_segs_f",
+                if lang == .Ja { "任意の区間（｜または|で区切る・空白自動挿入なし）" } else { "Custom segments (separate with | — no spaces inserted)" },
+                s.preview_custom_segments_input,
+                seg_in_spec,
+                { move txt => .SetPreviewCustomSegmentsInput { text: move txt } },
+            )
+        }
+
+        // Verification Background Swatches (NEVER mutates font `inkColor`!)
+        let rule_mask_rgb: Option<(str, u32)> = if r_opt is .Some(r) {
+            if r.output is .Image { composition: .Some(.Reveal { ink_color, .. }), .. } {
+                bglyph.model.parse_opaque_hex_rgb(ink_color)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        v.row("pv_bg_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("bg_l", bglyph.i18n.tr(lang, "gui.preview.bg_label"), muted_st)
+            let cur_bg = s.preview_bg_override
+            kit_btn(
+                mut v,
+                "bg_sw_def",
+                if lang == .Ja { "UI既定" } else { "Theme" },
+                ui.kit.ButtonStyle { kind: if cur_bg.is_none() { .Primary } else { .Ghost }, size: .Sm, radius: 5.0 },
+                th,
+                .SetPreviewBgPreset { rgb_opt: .None },
+            )
+            kit_btn(
+                mut v,
+                "bg_sw_gui",
+                "#FAF7F2",
+                ui.kit.ButtonStyle { kind: if cur_bg == .Some(0xFAF7F2) { .Primary } else { .Ghost }, size: .Sm, radius: 5.0 },
+                th,
+                .SetPreviewBgPreset { rgb_opt: .Some(0xFAF7F2) },
+            )
+            kit_btn(
+                mut v,
+                "bg_sw_w",
+                if lang == .Ja { "純白#FFF" } else { "#FFFFFF" },
+                ui.kit.ButtonStyle { kind: if cur_bg == .Some(0xFFFFFF) { .Primary } else { .Ghost }, size: .Sm, radius: 5.0 },
+                th,
+                .SetPreviewBgPreset { rgb_opt: .Some(0xFFFFFF) },
+            )
+            if rule_mask_rgb is .Some(mp) {
+                if mp.1 != 0xFFFFFF && mp.1 != 0xFAF7F2 && mp.1 != 0x888888 && mp.1 != 0x181A1F {
+                    kit_btn(
+                        mut v,
+                        "bg_sw_mask",
+                        if lang == .Ja { "マスク色(${mp.0})" } else { "Mask(${mp.0})" },
+                        ui.kit.ButtonStyle { kind: if cur_bg == .Some(mp.1) { .Primary } else { .Ghost }, size: .Sm, radius: 5.0 },
+                        th,
+                        .SetPreviewBgPreset { rgb_opt: .Some(mp.1) },
+                    )
+                }
+            }
+            kit_btn(
+                mut v,
+                "bg_sw_gr",
+                if lang == .Ja { "灰#888" } else { "Gray" },
+                ui.kit.ButtonStyle { kind: if cur_bg == .Some(0x888888) { .Primary } else { .Ghost }, size: .Sm, radius: 5.0 },
+                th,
+                .SetPreviewBgPreset { rgb_opt: .Some(0x888888) },
+            )
+            kit_btn(
+                mut v,
+                "bg_sw_dk",
+                if lang == .Ja { "暗#181A1F" } else { "Dark" },
+                ui.kit.ButtonStyle { kind: if cur_bg == .Some(0x181A1F) { .Primary } else { .Ghost }, size: .Sm, radius: 5.0 },
+                th,
+                .SetPreviewBgPreset { rgb_opt: .Some(0x181A1F) },
+            )
+            let hex_base = themed_field_spec(mut v, th, 28.0, 11.5, 0u8, false)
+            let hex_spec = ui.FieldSpec {
+                w: .Fixed { pt: 84.0 },
+                h: hex_base.h,
+                font: hex_base.font,
+                style: hex_base.style,
+            }
+            v.field("bg_hex_f", "#RRGGBB", s.preview_bg_hex_input, hex_spec, { move txt => .SetPreviewBgCustomHex { text: move txt } })
+        }
+    }
+
+    // 2. Normal-Scale Rendered Image + Optional Side-by-Side High-DPI Vector Re-Render Zoom Loupe
+    let show_loupe = s.preview_zoom_enabled && s.preview_mode == 0 && !s.zoom_img_id.is_none() && s.zoom_img_w > 0 && s.zoom_img_h > 0
+    if !s.preview_img_id.is_none() && s.preview_img_w > 0 && s.preview_img_h > 0 {
+        let normal_cap_w = if show_loupe {
+            std.num.max<f32>(180.0, max_img_w - 250.0)
+        } else {
+            max_img_w
+        }
+        let disp_w = std.num.min<f32>(normal_cap_w, s.preview_img_w.to_f32() * 0.62)
+        let disp_h = disp_w * (s.preview_img_h.to_f32() / s.preview_img_w.to_f32())
+
+        if show_loupe {
+            v.row("pv_side_by_side", ui.Box { align: .Start, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
+                v.col("pv_norm_col", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("nl", if lang == .Ja { "通常倍率 (${s.preview_size_px}px)" } else { "Normal Scale (${s.preview_size_px}px)" }, muted_st)
+                    v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
+                    if !s.shaped_gid_summary.is_empty() && has_comp_rule {
+                        v.text("gid_s", truncate_chars(s.shaped_gid_summary.clone(), 54), muted_st)
+                    }
+                }
+                let is_reveal_rule = if r_opt is .Some(r) {
+                    r.output is .Image { composition: .Some(.Reveal { .. }), .. }
+                } else {
+                    false
+                }
+                v.col("pv_loupe_card", ui.Box { w: .Fixed { pt: 236.0 }, gap: 6.0, style: loupe_card_st }) { mut v =>
+                    v.row("lp_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0 }) { mut v =>
+                        v.text("t", if lang == .Ja { "拡大窓 (${s.preview_zoom_em_px}px/em)" } else { "Zoom (${s.preview_zoom_em_px}px/em)" }, bold_sm_st)
+                        kit_btn(mut v, "lp_off", "✕", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 4.0 }, th, .TogglePreviewZoomLoupe)
+                    }
+                    let loupe_box_px: f32 = 210.0
+                    v.col("zoom_loupe_hit", ui.Box { w: .Fixed { pt: loupe_box_px }, h: .Fixed { pt: loupe_box_px }, align: .Center, justify: .Center }) { mut v =>
+                        v.image("pv_zoom_img", ui.Size { w: loupe_box_px, h: loupe_box_px }, s.zoom_img_id)
+                        if is_reveal_rule {
+                            v.on_drag { ev =>
+                                match ev.kind {
+                                    .Start => .Some(.DragRevealZoomLoupe { is_start: true, ratio_x: ev.ratio_x(), ratio_y: ev.ratio_y() }),
+                                    .Move => .Some(.DragRevealZoomLoupe { is_start: false, ratio_x: ev.ratio_x(), ratio_y: ev.ratio_y() }),
+                                    _ => .None,
+                                }
+                            }
+                        }
+                    }
+                    let step_pan = std.f64.max(0.01, s.preview_zoom_width_em * 0.25)
+                    v.row("lp_nav", ui.Box { align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+                        kit_btn(mut v, "lp_l", "←", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 4.0 }, th, .PanPreviewZoom { dx_em: -step_pan, dy_em: 0.0 })
+                        kit_btn(mut v, "lp_r", "→", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 4.0 }, th, .PanPreviewZoom { dx_em: step_pan, dy_em: 0.0 })
+                        kit_btn(mut v, "lp_u", "↑", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 4.0 }, th, .PanPreviewZoom { dx_em: 0.0, dy_em: step_pan })
+                        kit_btn(mut v, "lp_d", "↓", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 4.0 }, th, .PanPreviewZoom { dx_em: 0.0, dy_em: -step_pan })
+                        kit_btn(mut v, "lp_c", "◎", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 4.0 }, th, .CenterPreviewZoomOnRule)
+                    }
+                    kit_slider(
+                        mut v,
+                        "lp_w_sl",
+                        "視野 ${format_clean_em(round_em_6(s.preview_zoom_width_em))}em",
+                        std.num.clamp<f32>(s.preview_zoom_width_em.to_f32(), 0.04, 1.8),
+                        ui.kit.SliderSpec { min: 0.04, max: 1.8, step: 0.01, width: 204.0 },
+                        th,
+                        { val => .SetPreviewZoomWidthSlider { val } },
+                    )
+                    v.row("lp_dpi", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                        kit_btn(
+                            mut v,
+                            "lp_2048",
+                            "2048px/em",
+                            ui.kit.ButtonStyle { kind: if s.preview_zoom_em_px <= 2048 { .Primary } else { .Ghost }, size: .Sm, radius: 4.0 },
+                            th,
+                            .SetPreviewZoomEmPx { em_px: 2048 },
+                        )
+                        kit_btn(
+                            mut v,
+                            "lp_2560",
+                            "2560px/em",
+                            ui.kit.ButtonStyle { kind: if s.preview_zoom_em_px > 2048 { .Primary } else { .Ghost }, size: .Sm, radius: 4.0 },
+                            th,
+                            .SetPreviewZoomEmPx { em_px: 2560 },
+                        )
+                    }
+                }
+            }
+        } else {
+            let flow_trig_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_BOLD),
+                color: .Some(th.text),
+            })
+            let flow_arr_st = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_BOLD),
+                color: .Some(th.crimson),
+            })
+            if s.preview_mode == 0 && s.preview_run_mode == 0 && disp_w < max_img_w * 0.72 {
+                if r_opt is .Some(r) {
+                    if !r.input.is_empty() {
+                        v.row("ipv_flow_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                            v.text("ipv_lhs", "「${truncate_chars(r.input.clone(), 16)}」", flow_trig_st)
+                            v.text("ipv_arr", "→", flow_arr_st)
+                            v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
+                        }
+                    } else {
+                        v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
+                    }
+                } else {
+                    v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
+                }
+            } else {
+                v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
+            }
+            if has_comp_rule && !s.preview_zoom_enabled && s.preview_mode == 0 {
+                v.row("lp_open_row", ui.Box { justify: .End }) { mut v =>
+                    outline_button(
+                        mut v,
+                        "btn_open_loupe",
+                        if lang == .Ja { "🔍 高解像度拡大窓を表示 (2048〜2560px/em)" } else { "🔍 Open High-DPI Zoom Loupe (2048..2560px/em)" },
+                        th,
+                        28.0,
+                        10.0,
+                        .TogglePreviewZoomLoupe,
+                    )
+                }
+            }
+        }
+
+        if s.preview_compare_base && !s.base_preview_img_id.is_none() && s.base_preview_img_w > 0 && s.base_preview_img_h > 0 {
+            v.text("base_cmp_lbl", bglyph.i18n.tr(lang, "gui.preview.compare"), muted_st)
+            let b_w = std.num.min<f32>(max_img_w, s.base_preview_img_w.to_f32() * 0.65)
+            let b_h = b_w * (s.base_preview_img_h.to_f32() / s.base_preview_img_w.to_f32())
+            v.image("pv_base_img", ui.Size { w: b_w, h: b_h }, s.base_preview_img_id)
         }
     }
 }
@@ -7583,6 +10112,7 @@ priv fn draw_editor_column(
                 }
                 let trig_spec = themed_field_spec(mut v, th, 42.0, 15.0, ui.FACE_BOLD, true)
                 v.field("rule_in_f", bglyph.i18n.tr(lang, "gui.editor.trigger"), r.input, trig_spec, { move txt => .SetRuleInput { text: move txt } })
+                draw_rule_compat_strip(r, lang, mut v, th, muted_st)
 
                 // 2. Output Kind & Value ("何に変える？")
                 v.text("kind_lbl", bglyph.i18n.tr(lang, "gui.step2.effect_label"), lbl_bold_st)
@@ -7617,7 +10147,7 @@ priv fn draw_editor_column(
                     .Url { value, .. } => {
                         v.field("rule_url_f", "https://...", value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
                     },
-                    .Image { path, threshold, .. } => {
+                    .Image { path, threshold, composition, .. } => {
                         v.row("img_pick_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             v.field("rule_img_f", "assets/...", path, val_spec, { move txt => .SetRuleImagePath { text: move txt } })
                             outline_button(mut v, "btn_pick_img", bglyph.i18n.tr(lang, "gui.editor.pick_asset"), th, 40.0, 14.0, .PickRuleImageDialog)
@@ -7631,6 +10161,7 @@ priv fn draw_editor_column(
                             th,
                             { val => .SetRuleThreshold { val } },
                         )
+                        draw_image_composition_editor(s, r, composition, mut v, th, muted_st)
                     },
                     .Qr { value, ecc, .. } => {
                         v.field("rule_qr_f", "https://...", value, val_spec, { move txt => .SetRuleTextValue { text: move txt } })
@@ -7675,34 +10206,9 @@ priv fn draw_editor_column(
 
                         if !s.compile_error_msg.is_empty() && !s.preview_computing {
                             kit_callout(mut v, "pv_err", .Danger, if lang == .Ja { "組版エラー" } else { "Build Error" }, s.compile_error_msg, th)
-                        } else if !s.preview_img_id.is_none() && s.preview_img_w > 0 && s.preview_img_h > 0 {
+                        } else {
                             let max_img_w = std.num.max<f32>(320.0, s.viewport_w - 520.0)
-                            let disp_w = std.num.min<f32>(max_img_w, s.preview_img_w.to_f32() * 0.62)
-                            let disp_h = disp_w * (s.preview_img_h.to_f32() / s.preview_img_w.to_f32())
-                            let flow_trig_st = v.style(ui.Style {
-                                font: ui.Font.sized(15.0, ui.FACE_BOLD),
-                                color: .Some(th.text),
-                            })
-                            let flow_arr_st = v.style(ui.Style {
-                                font: ui.Font.sized(15.0, ui.FACE_BOLD),
-                                color: .Some(th.crimson),
-                            })
-                            if s.preview_mode == 0 && !r.input.is_empty() && disp_w < max_img_w * 0.72 {
-                                v.row("ipv_flow_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                                    v.text("ipv_lhs", "「${truncate_chars(r.input.clone(), 16)}」", flow_trig_st)
-                                    v.text("ipv_arr", "→", flow_arr_st)
-                                    v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
-                                }
-                            } else {
-                                v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
-                            }
-
-                            if s.preview_compare_base && !s.base_preview_img_id.is_none() && s.base_preview_img_w > 0 && s.base_preview_img_h > 0 {
-                                v.text("base_cmp_lbl", bglyph.i18n.tr(lang, "gui.preview.compare"), muted_st)
-                                let b_w = std.num.min<f32>(max_img_w, s.base_preview_img_w.to_f32() * 0.65)
-                                let b_h = b_w * (s.base_preview_img_h.to_f32() / s.base_preview_img_w.to_f32())
-                                v.image("pv_base_img", ui.Size { w: b_w, h: b_h }, s.base_preview_img_id)
-                            }
+                            draw_composition_preview_controls_and_loupe(s, .Some(r), max_img_w, mut v, th, muted_st)
                         }
 
                         // Power-user preview & rule controls hidden cleanly until "詳細設定 ▾" is clicked!
@@ -7764,24 +10270,19 @@ priv fn draw_editor_column(
                     }
                 }
 
-                // 4. Concise Per-Rule Diagnostic (ONLY errors or important shaping hints, max 1 clean box!)
+                // 4. Concise Per-Rule Diagnostic (skip run-compat hints already shown above in `draw_rule_compat_strip`!)
                 for di in 0..s.diagnostics.len() {
                     if s.diagnostics.get_view(di) is .Some(diag) {
-                        if !r.id.is_empty() && diag.rule_id == r.id && diag.code != "NORMALIZATION_VARIANT_HINT" {
+                        if !r.id.is_empty()
+                            && diag.rule_id == r.id
+                            && diag.code != "NORMALIZATION_VARIANT_HINT"
+                            && diag.code != "KANJI_KANA_BLINK_RUN_HINT"
+                            && diag.code != "MIXED_SCRIPT_RUN_WARNING" {
                             if diag.severity == .Error {
                                 kit_callout(mut v, "r_inline_err_$di", .Danger, friendly_diag_title(diag.code.clone(), lang), diag.message, th)
                             } else {
-                                let msg_short = if diag.code == "KANJI_KANA_BLINK_RUN_HINT" {
-                                    if lang == .Ja {
-                                        "💡 漢字とかなが混在しています。Web サイトで使う場合は同梱の bglyph-shaper.js を読み込むと Chrome でも発火します。"
-                                    } else {
-                                        "💡 Mixes Kanji & Kana. Include bundled bglyph-shaper.js on web pages so Chromium shapes it as a single run."
-                                    }
-                                } else {
-                                    "💡 ${diag.message}"
-                                }
                                 v.col("r_inline_hint_$di", ui.Box { style: hint_box_st }) { mut v =>
-                                    v.text("t", msg_short, muted_st)
+                                    v.text("t", "💡 ${diag.message}", muted_st)
                                 }
                             }
                             break
@@ -7848,18 +10349,13 @@ priv fn draw_specimen_preview_stage(
     if !s.compile_error_msg.is_empty() && !s.preview_computing {
         kit_callout(mut v, "pv_err", .Danger, "Font Build Error", s.compile_error_msg, th)
     } else {
+        let sel_r_opt: Option<view bglyph.model.Rule> = if s.selected_rule_idx < s.project.rules.len() {
+            s.project.rules.get_view(s.selected_rule_idx)
+        } else {
+            .None
+        }
         v.scroll("pv_canvas_scroll", ui.Box { h: .Fill, gap: 8.0, style: stage_frame_st }) { mut v =>
-            if !s.preview_img_id.is_none() && s.preview_img_w > 0 && s.preview_img_h > 0 {
-                let disp_w = std.num.min<f32>(436.0, s.preview_img_w.to_f32() * 0.65)
-                let disp_h = disp_w * (s.preview_img_h.to_f32() / s.preview_img_w.to_f32())
-                v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
-            }
-            if s.preview_compare_base && !s.base_preview_img_id.is_none() && s.base_preview_img_w > 0 && s.base_preview_img_h > 0 {
-                v.text("base_cmp_lbl", bglyph.i18n.tr(lang, "gui.preview.compare"), muted_st)
-                let b_w = std.num.min<f32>(436.0, s.base_preview_img_w.to_f32() * 0.65)
-                let b_h = b_w * (s.base_preview_img_h.to_f32() / s.base_preview_img_w.to_f32())
-                v.image("pv_base_img", ui.Size { w: b_w, h: b_h }, s.base_preview_img_id)
-            }
+            draw_composition_preview_controls_and_loupe(s, sel_r_opt, 436.0, mut v, th, muted_st)
         }
     }
 }
@@ -8195,15 +10691,56 @@ priv fn draw_step4_verify_and_export(
                 }
                 v.text("c3", l3, ok_st)
 
-                // Concise, friendly warnings/errors (skip noisy case/width info notes!)
-                let kanji_kana_cnt: u64 = 0
+                // Line 4: Per-rule OS editor / browser / bglyph-shaper.js compatibility summary
+                let non_universal_cnt: u64 = 0
+                for ri in 0..s.project.rules.len() {
+                    let .Some(rv) = s.project.rules.get_view(ri) else { continue }
+                    if !rv.enabled { continue }
+                    let cmp = bglyph.compiler.classify_trigger_run_compat(rv.input)
+                    if cmp == .MacSafariOrWebShaperOnly || cmp == .WebShaperOnly {
+                        non_universal_cnt += 1
+                        let rid_c = rv.id.clone()
+                        let t_short = truncate_chars(rv.input.clone(), 16)
+                        let cmp_line = if cmp == .MacSafariOrWebShaperOnly {
+                            if lang == .Ja {
+                                "💡 「$t_short」: macOS/Safari 単体 OK ／ Chrome・Win・Linux 単体は不発 ／ Web (bglyph-shaper.js) OK"
+                            } else {
+                                "💡 '$t_short': macOS/Safari OK / Chrome, Win & Linux standalone split / Web (bglyph-shaper.js) OK"
+                            }
+                        } else {
+                            if lang == .Ja {
+                                "⚠ 「$t_short」: Chrome・Win・Linux・macOS 単体は不発 ／ Web (bglyph-shaper.js) 使用時のみ OK"
+                            } else {
+                                "⚠ '$t_short': Fails standalone in OS editors & CSS / Web (bglyph-shaper.js) only"
+                            }
+                        }
+                        v.row("s4_cmp_row_$ri", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                            v.text("m", cmp_line, warn_st)
+                            outline_button(
+                                mut v,
+                                "s4_cmp_jump_$ri",
+                                bglyph.i18n.tr(lang, "gui.step4.jump_edit"),
+                                th,
+                                28.0,
+                                10.0,
+                                .JumpToDiagnosticRule { rule_id: rid_c },
+                            )
+                        }
+                    }
+                }
+                if enabled_rules > 0 && non_universal_cnt == 0 && err_cnt == 0 {
+                    let all_ok_txt = if lang == .Ja {
+                        "✓ 動作環境チェック：全 $enabled_rules ルールが単一用字系（macOS・Windows・Linux 単体／全ブラウザ／Web+JS すべて発火OK）"
+                    } else {
+                        "✓ Environment check: All $enabled_rules active rule(s) are single-script (OK standalone on macOS, Windows, Linux & all browsers)"
+                    }
+                    v.text("c4_all_env_ok", all_ok_txt, ok_st)
+                }
+
+                // Other errors / warnings (excluding run-compat hints already listed per rule above)
                 for di in 0..s.diagnostics.len() {
                     let .Some(diag) = s.diagnostics.get_view(di) else { continue }
-                    if diag.code == "KANJI_KANA_BLINK_RUN_HINT" || diag.code == "MIXED_SCRIPT_RUN_WARNING" {
-                        kanji_kana_cnt += 1
-                        continue
-                    }
-                    if diag.severity == .Info {
+                    if diag.code == "KANJI_KANA_BLINK_RUN_HINT" || diag.code == "MIXED_SCRIPT_RUN_WARNING" || diag.severity == .Info {
                         continue
                     }
                     let target_rid = diag.rule_id.clone()
@@ -8220,14 +10757,6 @@ priv fn draw_step4_verify_and_export(
                             .JumpToDiagnosticRule { rule_id: target_rid },
                         )
                     }
-                }
-                if kanji_kana_cnt > 0 {
-                    let kk_txt = if lang == .Ja {
-                        "💡 $kanji_kana_cnt 件の漢字＋かな／日英混在ルールがあります（Web 掲載時は同梱の bglyph-shaper.js を使うと Chrome でも発火します）"
-                    } else {
-                        "💡 $kanji_kana_cnt mixed-script/Kanji+Kana trigger(s): bundle bglyph-shaper.js on web pages for unified Chromium shaping."
-                    }
-                    v.text("c_kk", kk_txt, warn_st)
                 }
 
                 kit_divider(mut v, "s4_div", th)
@@ -9297,6 +11826,41 @@ priv fn upload_pending_textures_on_ui_thread(
         uploaded = true
     }
 
+    if s.pending_clear_zoom_image {
+        s.pending_clear_zoom_image = false
+        if !s.zoom_img_id.is_none() {
+            let old_zid = s.zoom_img_id
+            let _ = runner.with_window(.Main) { mut win =>
+                win.release_image(old_zid)
+            }
+            s.zoom_img_id = ui.ImageId.none()
+            s.zoom_img_w = 0
+            s.zoom_img_h = 0
+            uploaded = true
+        }
+    }
+
+    let next_zoom = move s.pending_zoom_bitmap
+    s.pending_zoom_bitmap = .None
+    if move next_zoom is .Some(zbmp) {
+        s.zoom_img_w = zbmp.width
+        s.zoom_img_h = zbmp.height
+        let zpixels = zbmp.rgba
+        let zw64 = zbmp.width.to_u64()
+        let zh64 = zbmp.height.to_u64()
+        let cur_zid = s.zoom_img_id
+        let new_zid = cur_zid
+        let _ = runner.with_window(.Main) { mut win =>
+            new_zid = if cur_zid.is_none() {
+                win.upload_image(zpixels, zw64, zh64)
+            } else {
+                win.replace_image(cur_zid, zpixels, zw64, zh64)
+            }
+        }
+        s.zoom_img_id = new_zid
+        uploaded = true
+    }
+
     uploaded
 }
 
@@ -9432,7 +11996,7 @@ priv fn run_desktop_gui_with_tasks(
 
             if shot_tour_active && win_h != 0 && brand_tex_uploaded && !state.preview_computing && (!state.preview_img_id.is_none() || !state.compile_error_msg.is_empty()) {
                 shot_settle_frames += 1
-                if shot_settle_frames < 2 {
+                if shot_settle_frames < 3 {
                     runner.invalidate(.Main)
                     let _ = ui.WindowHost.post_event(win_h, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
                 } else {

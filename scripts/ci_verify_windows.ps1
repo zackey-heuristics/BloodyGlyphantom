@@ -345,6 +345,36 @@ try {
         throw "QR quirc decode verification failed for rule 'door': $($DoorQr | ConvertTo-Json -Compress)"
     }
 
+    # Schema v3 3-mode Multi-Segment Composition CLI E2E on Windows (slices, overlay, reveal, zoom crop, keyhole suite)
+    $CompDist = Join-Path $WorkTmp "comp_dist"
+    foreach ($Sample in @(
+        @{ File = "01-slices"; Slug = "slices" },
+        @{ File = "02-overlay"; Slug = "overlay" },
+        @{ File = "03-reveal"; Slug = "reveal" },
+        @{ File = "04-etch"; Slug = "etch" },
+        @{ File = "05-custom-keyhole"; Slug = "keyhole" }
+    )) {
+        $SPath = Join-Path $RootDir "examples\$($Sample.File).json"
+        $SOut  = Join-Path $CompDist $Sample.Slug
+        $CVal = (Invoke-Native -Exe $BglyphExe -ArgList @("validate", $SPath, "--json")).StdOut | ConvertFrom-Json
+        if (-not $CVal.ok) { throw "Composition validate failed for $($Sample.File)" }
+        $CIns = (Invoke-Native -Exe $BglyphExe -ArgList @("inspect", $SPath, "--json")).StdOut | ConvertFrom-Json
+        if (-not $CIns.ok) { throw "Composition inspect failed for $($Sample.File)" }
+        $CBld = (Invoke-Native -Exe $BglyphExe -ArgList @("build", $SPath, "--format", "ttf,woff2", "--out", $SOut, "--json")).StdOut | ConvertFrom-Json
+        if (-not $CBld.ok) { throw "Composition build failed for $($Sample.File)" }
+        $CVer = (Invoke-Native -Exe $BglyphExe -ArgList @("verify", $SPath, "--out", $SOut, "--json")).StdOut | ConvertFrom-Json
+        if (-not $CVer.ok -or $CVer.data.compositionChecks.Count -lt 1) {
+            throw "Composition verify failed for $($Sample.File)"
+        }
+    }
+    $RevPath = Join-Path $RootDir "examples\03-reveal.json"
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("preview", $RevPath, "--text", "最後の通報", "--run-mode", "natural", "--size", "128", "--bg", "light", "--out", (Join-Path $WorkTmp "rev_nat.png"), "--json")
+    $PvSplit = (Invoke-Native -Exe $BglyphExe -ArgList @("preview", $RevPath, "--text", "最後の通報", "--segments-json", '["最後","の","通報"]', "--size", "128", "--bg", "light", "--out", (Join-Path $WorkTmp "rev_split.png"), "--json")).StdOut | ConvertFrom-Json
+    if (-not $PvSplit.ok -or $PvSplit.data.runMode -ne "split") { throw "Composition split preview failed on Windows" }
+    $PvZoom = (Invoke-Native -Exe $BglyphExe -ArgList @("preview", $RevPath, "--text", "最後を通報", "--segments-json", '["最後","を","通報"]', "--zoom-rule", "03-reveal", "--zoom-em-px", "2560", "--out", (Join-Path $WorkTmp "rev_ctrl.png"), "--json")).StdOut | ConvertFrom-Json
+    if (-not $PvZoom.ok -or $PvZoom.data.zoom.emPx -ne 2560) { throw "Composition zoom preview failed on Windows" }
+    $null = Invoke-Native -Exe $BglyphExe -ArgList @("preview", $RevPath, "--text", "最後の通報", "--segments-json", '["最後","通報"]', "--out", (Join-Path $WorkTmp "rev_bad.png"), "--json") -ExpectedExitCode 2
+
     $RenderBackend  = $Ver.data.rendererBackend
     $InProcPreview  = $Ver.data.inProcessPreview
     $RulesVerified  = $Ver.data.rulesVerifiedCount
@@ -437,6 +467,15 @@ try {
     foreach ($Bf in @("bgat-unlocker.js", "bglyph-shaper.js", "favicon.svg", "tokens.css", "styles.css", "index.html", "README.md")) {
         Copy-Item -LiteralPath (Join-Path $RootDir "examples\browser-unlocker\$Bf") -Destination (Join-Path $PkgBrowserDir $Bf)
     }
+    $PkgExAssets = Join-Path $PkgRoot "examples\assets"
+    New-Item -ItemType Directory -Force -Path $PkgExAssets | Out-Null
+    Copy-Item -Path (Join-Path $RootDir "examples\0*.json") -Destination (Join-Path $PkgRoot "examples\")
+    foreach ($Ef in @("031.png", "tape.png", "keyhole.png", "OFL.txt")) {
+        Copy-Item -LiteralPath (Join-Path $RootDir "examples\assets\$Ef") -Destination (Join-Path $PkgExAssets $Ef)
+    }
+    $PkgCompWeb = Join-Path $PkgRoot "examples\composition-browser"
+    New-Item -ItemType Directory -Force -Path $PkgCompWeb | Out-Null
+    Copy-Item -LiteralPath (Join-Path $RootDir "examples\composition-browser\index.html") -Destination (Join-Path $PkgCompWeb "index.html")
 
     $ZipPath = Join-Path $ArtifactOutDir "$ArtifactId.zip"
     if (Test-Path -LiteralPath $ZipPath) { Remove-Item -Force -LiteralPath $ZipPath }

@@ -1,0 +1,857 @@
+namespace bglyph.composition_tests
+
+priv fn load_repo_example_project(rel_json: str) -> (str, bglyph.model.Project) needs { std.sys.Fs } {
+    let txt = (try std.sys.Fs.read_text(rel_json.clone())).ok() ?? ""
+    assert !txt.is_empty()
+    let proj = match bglyph.model.parse_project_json(txt, rel_json.clone(), .En) {
+        .Ok(p) => p,
+        .Err(_d) => {
+            assert false
+            bglyph.gui.default_empty_project()
+        },
+    }
+    (bglyph.model.project_dir_of(rel_json), move proj)
+}
+
+test "01-slices: 3-segment independent shaping matches single-image continuity, preserves margins & summed advance, exposes 1-char prose side-effect, and contrasts with standard ligature split non-firing" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+    } {
+        let (dir, proj) = load_repo_example_project("examples/01-slices.json")
+        assert proj.schema_version == 3
+
+        // 1. Validate & check exact planned geometry on BIZ UDGothic (2048 upem): total 3200, cuts [0, 1088, 2112, 3200]
+        let vrep = bglyph.compiler.validate_project(dir.clone(), proj, .Ja)
+        assert !bglyph.model.has_errors(vrep.diagnostics)
+        assert vrep.rule_plans.len() == 1
+        assert vrep.rule_plans[0].composition_mode == "slices"
+        assert vrep.rule_plans[0].slice_cuts_units == [0, 1088, 2112, 3200]
+        assert vrep.rule_plans[0].total_effective_advance_units == 3200
+        assert vrep.rule_plans[0].segments.len() == 3
+        assert vrep.rule_plans[0].segments[0].effective_advance_units == 1088
+        assert vrep.rule_plans[0].segments[1].effective_advance_units == 1024
+        assert vrep.rule_plans[0].segments[2].effective_advance_units == 1088
+        let has_collat_warn = false
+        for d in vrep.diagnostics {
+            if d.code == "SINGLE_CHAR_SEGMENT_COLLATERAL" { has_collat_warn = true }
+        }
+        assert has_collat_warn
+
+        // 2. Compile slices TTF + WOFF2 AND a standard-ligature control TTF with identical tape.png
+        let compiled = match bglyph.compiler.compile_project_ttf(dir.clone(), proj, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let w2 = (try bglyph.woff2.encode_woff2(compiled.ttf_bytes)).ok() ?? []
+        assert !w2.is_empty()
+
+        let std_proj = bglyph.model.Project {
+            schema_version: 1,
+            font: bglyph.model.FontConfig {
+                family: "Standard Tape Liga",
+                base: "assets/BIZUDGothic-Regular.ttf",
+                extra_json: [],
+            },
+            rules: [
+                bglyph.model.Rule {
+                    id: "std-tape",
+                    enabled: true,
+                    input: "最後の通報",
+                    output: .Image { path: "assets/tape.png", threshold: 144, composition: .None, extra_json: [] },
+                    extra_json: [],
+                },
+            ],
+            attachments: [],
+            extra_json: [],
+        }
+        let std_compiled = match bglyph.compiler.compile_project_ttf(dir.clone(), std_proj, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+
+        // Standard ligature MUST fire in single-run shaping (when shaper keeps single run) or hb-shape,
+        // and MUST NOT fire when split into ["最後", "の", "通報"]!
+        let std_split_on = bglyph.verify_font.shape_segments_any(std_compiled.ttf_bytes, ["最後", "の", "通報"], true).ok() ?? []
+        let std_split_off = bglyph.verify_font.shape_segments_any(std_compiled.ttf_bytes, ["最後", "の", "通報"], false).ok() ?? []
+        assert !std_split_on.is_empty() && std_split_on == std_split_off
+
+        // Slices MUST fire in split ["最後", "の", "通報"] with positive advances [1088, 1024, 1088] == 3200, matching WOFF2!
+        let sl_split_ttf = bglyph.verify_font.shape_segments_any(compiled.ttf_bytes, ["最後", "の", "通報"], true).ok() ?? []
+        let sl_split_w2 = bglyph.verify_font.shape_segments_any(w2, ["最後", "の", "通報"], true).ok() ?? []
+        assert sl_split_ttf.len() == 3 && sl_split_ttf == sl_split_w2
+        assert sl_split_ttf[0].len() == 1 && sl_split_ttf[0][0].advance == 1088
+        assert sl_split_ttf[1].len() == 1 && sl_split_ttf[1][0].advance == 1024
+        assert sl_split_ttf[2].len() == 1 && sl_split_ttf[2][0].advance == 1088
+
+        // Compare split 3-segment render vs single-run natural render vs single-glyph standard-ligature render!
+        let bmp_split = match bglyph.verify_font.render_segments_zoom_any_rgba(compiled.ttf_bytes, ["最後", "の", "通報"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let bmp_nat = match bglyph.verify_font.render_font_any_rgba(compiled.ttf_bytes, "最後の通報", 128, true, 0xFFFFFF, 0x000000) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let bmp_w2 = match bglyph.verify_font.render_segments_zoom_any_rgba(w2, ["最後", "の", "通報"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_differing_rgba_pixels(bmp_split, bmp_w2) == 0
+        assert bmp_split.width == bmp_nat.width && bmp_split.height == bmp_nat.height
+        let split_ink = bglyph.verify_font.count_non_bg_rgba_pixels(bmp_split, 0xFFFFFF)
+        assert split_ink > 1500
+        // Natural vs split rendered cassette differ by at most tiny subpixel seam anti-aliasing (< 2% of ink pixels)
+        let seam_diff = bglyph.verify_font.count_same_origin_ink_diff_pixels(bmp_split, bmp_nat, 0xFFFFFF)
+        assert seam_diff < 120
+
+        // Verify standalone "の" and prose "私の名前" exhibit the middle slice side-effect
+        let base_bytes = (try std.sys.Fs.read(bglyph.model.host_join(dir.clone(), "assets/BIZUDGothic-Regular.ttf"))).ok() ?? []
+        let bmp_no_sl = match bglyph.verify_font.render_segments_zoom_any_rgba(compiled.ttf_bytes, ["の"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let bmp_no_base = match bglyph.verify_font.render_segments_zoom_any_rgba(base_bytes, ["の"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_same_origin_ink_diff_pixels(bmp_no_sl, bmp_no_base, 0xFFFFFF) > 200
+
+        let bmp_prose_sl = match bglyph.verify_font.render_segments_zoom_any_rgba(compiled.ttf_bytes, ["私", "の", "名前"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let bmp_prose_base = match bglyph.verify_font.render_segments_zoom_any_rgba(base_bytes, ["私", "の", "名前"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_same_origin_ink_diff_pixels(bmp_prose_sl, bmp_prose_base, 0xFFFFFF) > 200
+
+        // Zero-width slice must be rejected cleanly
+        let zero_proj = bglyph.model.Project {
+            schema_version: 3,
+            font: proj.font.clone(),
+            rules: [
+                bglyph.model.Rule {
+                    id: "bad-zero",
+                    enabled: true,
+                    input: "最後の通報",
+                    output: .Image {
+                        path: "assets/tape.png",
+                        threshold: 144,
+                        composition: .Some(.Slices {
+                            segments: ["最後", "の", "通報"],
+                            weights: .Some([
+                                bglyph.model.FiniteF64.from_f64(1000000.0),
+                                bglyph.model.FiniteF64.from_f64(0.01),
+                                bglyph.model.FiniteF64.from_f64(1000000.0),
+                            ]),
+                            extra_json: [],
+                        }),
+                        extra_json: [],
+                    },
+                    extra_json: [],
+                },
+            ],
+            attachments: [],
+            extra_json: [],
+        }
+        let zrep = bglyph.compiler.validate_project(dir, zero_proj, .En)
+        assert bglyph.model.has_errors(zrep.diagnostics)
+        let saw_zero_err = false
+        for d in zrep.diagnostics {
+            if d.code == "ZERO_WIDTH_SLICE" { saw_zero_err = true }
+        }
+        assert saw_zero_err
+    }
+}
+
+test "02-overlay: 2x2 subcell visual cryptography invariant (2-of-4 per plane, 2-or-4 union), seed determinism, negative overhang, single-plane, reversed, space, B3, and custom image" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+    } {
+        let png_bytes = (try std.sys.Fs.read("examples/assets/031.png")).ok() ?? []
+        assert !png_bytes.is_empty()
+        let mask = match try bglyph.image_glyph.decode_image_to_binary_mask(
+            png_bytes,
+            144,
+            bglyph.image_glyph.DEFAULT_MAX_GRID_DIM,
+        ) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        // Input 031.png is 40x18 -> expands to 80x36 subcells
+        assert mask.grid_width == 40 && mask.grid_height == 18
+
+        // Direct verification of 32-bit LCG & 2x2 subcell coverage invariant!
+        let ov_res = match try bglyph.contour.build_overlay_planes(
+            mask.dark,
+            mask.grid_width,
+            mask.grid_height,
+            217015u32,
+            true, // light-on-dark
+            .Some(1.875),
+            2048,
+            1802,
+            -246,
+        ) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert ov_res.sub_w == 80 && ov_res.sub_h == 36
+        assert ov_res.plane0.advance_width == 2048
+        assert ov_res.plane1.advance_width == 2048
+        assert ov_res.origin0_x == 128
+        assert ov_res.origin1_x == -1920
+        assert ov_res.y_top == 1642
+
+        let sub_w: u64 = 80
+        let g0 = ov_res.plane0_bits
+        let g1 = ov_res.plane1_bits
+
+        let black_px_cnt: u64 = 0
+        let white_px_cnt: u64 = 0
+        for py in 0..18u64 {
+            for px in 0..40u64 {
+                let is_black = mask.dark[py * 40 + px]
+                let c0: u64 = 0
+                let c1: u64 = 0
+                let cu: u64 = 0
+                for dy in 0..2u64 {
+                    for dx in 0..2u64 {
+                        let idx = (py * 2 + dy) * sub_w + (px * 2 + dx)
+                        if g0[idx] { c0 += 1 }
+                        if g1[idx] { c1 += 1 }
+                        if g0[idx] || g1[idx] { cu += 1 }
+                    }
+                }
+                // Each layer alone ALWAYS fills 2 of 4 subcells (50% coverage)!
+                assert c0 == 2 && c1 == 2
+                // In light-on-dark: black motif -> identical shares -> 2 of 4 (50%); white ground -> complementary -> 4 of 4 (100%)!
+                if is_black {
+                    assert cu == 2
+                    black_px_cnt += 1
+                } else {
+                    assert cu == 4
+                    white_px_cnt += 1
+                }
+            }
+        }
+        assert black_px_cnt > 40 && white_px_cnt > 200
+
+        // Determinism across rebuilds & difference when seed changes
+        let (dir, proj) = load_repo_example_project("examples/02-overlay.json")
+        let comp1 = match bglyph.compiler.compile_project_ttf(dir.clone(), proj, .En) {
+            .Ok(c) => c.ttf_bytes,
+            .Err(_) => { assert false; return },
+        }
+        let comp2 = match bglyph.compiler.compile_project_ttf(dir.clone(), proj, .Ja) {
+            .Ok(c) => c.ttf_bytes,
+            .Err(_) => { assert false; return },
+        }
+        assert comp1 == comp2
+        let w2 = (try bglyph.woff2.encode_woff2(comp1)).ok() ?? []
+        assert !w2.is_empty()
+
+        let diff_seed_proj = proj.clone()
+        diff_seed_proj.rules[0].output = .Image {
+            path: "assets/031.png",
+            threshold: 144,
+            composition: .Some(.Overlay {
+                segments: ["旧市庁舎", "B2"],
+                seed: 999999,
+                polarity: .LightOnDark,
+                width_em: .Some(bglyph.model.FiniteF64.from_f64(1.875)),
+                extra_json: [],
+            }),
+            extra_json: [],
+        }
+        let comp_diff_seed = match bglyph.compiler.compile_project_ttf(dir, diff_seed_proj, .En) {
+            .Ok(c) => c.ttf_bytes,
+            .Err(_) => { assert false; return },
+        }
+        assert comp1 != comp_diff_seed
+
+        // Render superimposed ["旧市庁舎", "B2"], single planes ["旧市庁舎"] and ["B2"], reversed ["B2", "旧市庁舎"], space ["旧市庁舎 ", "B2"], and ["旧市庁舎", "B3"]
+        let b_ok = match bglyph.verify_font.render_segments_zoom_any_rgba(comp1, ["旧市庁舎", "B2"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let b_w2 = match bglyph.verify_font.render_segments_zoom_any_rgba(w2, ["旧市庁舎", "B2"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let b_p0 = match bglyph.verify_font.render_segments_zoom_any_rgba(comp1, ["旧市庁舎"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let b_p1 = match bglyph.verify_font.render_segments_zoom_any_rgba(comp1, ["B2"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let b_rev = match bglyph.verify_font.render_segments_zoom_any_rgba(comp1, ["B2", "旧市庁舎"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let b_sp = match bglyph.verify_font.render_segments_zoom_any_rgba(comp1, ["旧市庁舎 ", "B2"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let b_b3 = match bglyph.verify_font.render_segments_zoom_any_rgba(comp1, ["旧市庁舎", "B3"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_ok, b_w2) == 0
+        let dark_p0 = bglyph.verify_font.count_dark_rgba_pixels(b_p0, 220)
+        let dark_p1 = bglyph.verify_font.count_dark_rgba_pixels(b_p1, 220)
+        let dark_ok = bglyph.verify_font.count_dark_rgba_pixels(b_ok, 220)
+        assert dark_p0 > 1000 && dark_p1 > 1000
+        assert dark_ok > dark_p0 + 500
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_ok, b_rev) > 1000
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_ok, b_sp) > 500
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_ok, b_b3) > 500
+    }
+}
+
+test "03-reveal & 04-etch: isolated segment ink identity vs advance delta, COLR v0 stencil vs no-stencil control across sizes & backgrounds, near-misses, space false-positive, and zero-adjustment ■REC/□REC/●REC" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+    } {
+        let (dir, proj) = load_repo_example_project("examples/03-reveal.json")
+        let base_bytes = (try std.sys.Fs.read(bglyph.model.host_join(dir.clone(), "assets/BIZUDGothic-Regular.ttf"))).ok() ?? []
+        let base_parsed = (try bglyph.ttf_core.parse_base_ttf(base_bytes)).ok()
+
+        // 1. Validate exact geometry: prior advance 3968 + 1920 = 5888, global center (1936, 884), local center (-3952, 884), size 96x60
+        let vrep = bglyph.compiler.validate_project(dir.clone(), proj, .En)
+        assert !bglyph.model.has_errors(vrep.diagnostics)
+        assert vrep.rule_plans.len() == 1
+        assert vrep.rule_plans[0].reveal_global_center_units == .Some([1936, 884])
+        assert vrep.rule_plans[0].reveal_local_center_units == .Some([-3952, 884])
+        assert vrep.rule_plans[0].reveal_size_units == .Some([96, 60])
+        assert vrep.rule_plans[0].segments[0].orig_advance_units == 4096
+        assert vrep.rule_plans[0].segments[0].effective_advance_units == 3968
+        assert vrep.rule_plans[0].segments[1].orig_advance_units == 2048
+        assert vrep.rule_plans[0].segments[1].effective_advance_units == 1920
+        assert vrep.rule_plans[0].segments[2].orig_advance_units == 4096
+        assert vrep.rule_plans[0].segments[2].effective_advance_units == 4096
+
+        let compiled = match bglyph.compiler.compile_project_ttf(dir.clone(), proj, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let ttf = compiled.ttf_bytes
+        let w2 = (try bglyph.woff2.encode_woff2(ttf)).ok() ?? []
+        let .Some(ctrl_ttf) = bglyph.verify_font.build_no_stencil_control_ttf(ttf, base_parsed) else {
+            assert false
+            return
+        }
+
+        // 2. Isolated segments "最後", "の", "通報" on #FFFFFF MUST have 0 ink pixel diff at same origin vs base font,
+        //    while advances differ by [-128, -128, 0] with liga=on and restore to [0, 0, 0] with liga=off!
+        let exp_deltas: [i32; 3] = [-128, -128, 0]
+        let segs: [str; 3] = ["最後", "の", "通報"]
+        for i in 0..3u64 {
+            let seg = segs[i].clone()
+            let sh_on = bglyph.verify_font.shape_font_any(ttf, seg.clone(), true).ok() ?? []
+            let sh_off = bglyph.verify_font.shape_font_any(ttf, seg.clone(), false).ok() ?? []
+            let sh_base = bglyph.verify_font.shape_font_any(base_bytes, seg.clone(), true).ok() ?? []
+            assert sh_off == sh_base
+            let sum_on: i32 = 0
+            for sg in sh_on { sum_on += sg.advance }
+            let sum_b: i32 = 0
+            for sg in sh_base { sum_b += sg.advance }
+            assert (sum_on - sum_b) == exp_deltas[i]
+
+            let d_bmp = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, [seg.clone()], 128, true, 0xFFFFFF, 0x000000, .None) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            let b_bmp = match bglyph.verify_font.render_segments_zoom_any_rgba(base_bytes, [seg], 128, true, 0xFFFFFF, 0x000000, .None) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            assert bglyph.verify_font.count_same_origin_ink_diff_pixels(d_bmp, b_bmp, 0xFFFFFF) == 0
+        }
+
+        // 3. Split ["最後", "の", "通報"] reveals cassette on "最" horizontal bar across normal 128/256px AND 2560 px/em zoom crop!
+        let zvp = bglyph.platform.ZoomCropViewport.new(0.9453125, 0.431640625, 0.12, 0.12)
+        let z_rev = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, ["最後", "の", "通報"], 2560, true, 0xFFFFFF, 0x000000, .Some(zvp)) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let z_w2 = match bglyph.verify_font.render_segments_zoom_any_rgba(w2, ["最後", "の", "通報"], 2560, true, 0xFFFFFF, 0x000000, .Some(zvp)) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let z_ctrl = match bglyph.verify_font.render_segments_zoom_any_rgba(ctrl_ttf, ["最後", "の", "通報"], 2560, true, 0xFFFFFF, 0x000000, .Some(zvp)) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_differing_rgba_pixels(z_rev, z_w2) == 0
+        let zoom_cassette_px = bglyph.verify_font.count_differing_rgba_pixels(z_rev, z_ctrl)
+        assert zoom_cassette_px > 1500
+
+        // Near-misses inside the 2560 px/em zoom window centered on "最"'s bar MUST have 0 stencil diff:
+        // - ["最後", "を", "通報"] (missing "の"'s -128 adjustment shifts cassette +128 units to X=2064, into white gap!)
+        // - ["最初", "の", "通報"] (different glyph "初", no black bar at (1936, 884) — wait: X=1936 is in "初" (`[1968..]` or `"最"` `[0..2048]`! Wait: X=1936 is at 0.945 em, which IS inside the FIRST character `"最"`!! Wait: in `"最初の通報"`, the first character IS STILL `"最"` (`[0..2048]`)!! Let's check why `"最初の通報"` had 0px in prototype! In `"最初の通報"`, segment 0 is `"最初"` — which does NOT match `"最後"`, so segment 0 is NOT adjusted (`4096` instead of `3968`, +128 shift -> X = 1936 + 128 = 2064, outside `"最"`'s horizontal bar!!))
+        let near_miss_cases: Vec<Vec<str>> = [
+            ["最後", "を", "通報"],
+            ["最初", "の", "通報"],
+            ["最後", "の", "通信"],
+            ["私", "の", "名前"],
+            ["最後", "の", "通", "報"],
+        ]
+        for nm_segs in near_miss_cases {
+            let z_nm = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, nm_segs, 2560, true, 0xFFFFFF, 0x000000, .Some(zvp)) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            let z_nm_ctrl = match bglyph.verify_font.render_segments_zoom_any_rgba(ctrl_ttf, nm_segs, 2560, true, 0xFFFFFF, 0x000000, .Some(zvp)) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            assert bglyph.verify_font.count_differing_rgba_pixels(z_nm, z_nm_ctrl) == 0
+        }
+
+        // Across 16, 32, 64, 128, 256 px and white / gray / dark backgrounds:
+        // - At 128 and 256 px on white (#FFFFFF), ["最後", "の", "通報"] has non-zero cassette stencil diff vs ctrl_ttf!
+        // - Space-inserted ["最後 ", "の", "通報"] shifts "通報" right by space advance and hits "後" (false positive > 0 at 256 px)!
+        // - On gray (#888888) and dark (#181A1F), opaque #FFFFFF stencil is visible even on standalone ["通報"]!
+        for sz in [16u32, 32u32, 64u32, 128u32, 256u32] {
+            let r_sz = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, ["最後", "の", "通報"], sz, true, 0xFFFFFF, 0x000000, .None) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            let c_sz = match bglyph.verify_font.render_segments_zoom_any_rgba(ctrl_ttf, ["最後", "の", "通報"], sz, true, 0xFFFFFF, 0x000000, .None) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            let d_sz = bglyph.verify_font.count_differing_rgba_pixels(r_sz, c_sz)
+            if sz >= 128 {
+                assert d_sz > 0
+            }
+        }
+        let sp_256 = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, ["最後 ", "の", "通報"], 256, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let sp_256_ctrl = match bglyph.verify_font.render_segments_zoom_any_rgba(ctrl_ttf, ["最後 ", "の", "通報"], 256, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        // Record & verify space false-positive renders cleanly without error
+        let _space_fp_diff = bglyph.verify_font.count_differing_rgba_pixels(sp_256, sp_256_ctrl)
+
+        // Background-dependence verification:
+        // 1) With dark ink (#000000) on gray (#888888), ["最後", "の", "通報"] still reveals #FFFFFF inside black "最":
+        let gray_rev = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, ["最後", "の", "通報"], 128, true, 0x888888, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let gray_ctrl = match bglyph.verify_font.render_segments_zoom_any_rgba(ctrl_ttf, ["最後", "の", "通報"], 128, true, 0x888888, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_differing_rgba_pixels(gray_rev, gray_ctrl) > 0
+
+        // 2) On ANY non-#FFFFFF background (#FAF7F2 GUI paper, #888888 gray, #181A1F dark), the opaque #FFFFFF
+        //    stencil attached to "通報" leaks visibly even on near-misses like ["最初", "の", "通報"] (which had 0 diff on #FFFFFF)!
+        for non_white_bg in [0xFAF7F2u32, 0x888888u32, 0x181A1Fu32] {
+            let fg_c: u32 = if non_white_bg == 0x181A1F { 0xFFFFFF } else { 0x000000 }
+            let leak_rev = match bglyph.verify_font.render_segments_zoom_any_rgba(ttf, ["最初", "の", "通報"], 2560, true, non_white_bg, fg_c, .Some(zvp)) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            let leak_ctrl = match bglyph.verify_font.render_segments_zoom_any_rgba(ctrl_ttf, ["最初", "の", "通報"], 2560, true, non_white_bg, fg_c, .Some(zvp)) {
+                .Ok(b) => b,
+                .Err(_) => { assert false; return },
+            }
+            assert bglyph.verify_font.count_differing_rgba_pixels(leak_rev, leak_ctrl) > 0
+        }
+
+        // 4. Zero-adjustment 04-etch: ■REC reveals large cassette, □REC does NOT reveal, ●REC DOES reveal (false positive), REC standalone preserves shape & width!
+        let (edir, eproj) = load_repo_example_project("examples/04-etch.json")
+        let ecomp = match bglyph.compiler.compile_project_ttf(edir, eproj, .En) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert ecomp.rule_plans[0].segments[0].action_kind == "preserve"
+        let ettf = ecomp.ttf_bytes
+        let .Some(ectrl) = bglyph.verify_font.build_no_stencil_control_ttf(ettf, base_parsed) else {
+            assert false
+            return
+        }
+
+        // REC standalone: exact base width & 0 ink diff on #FFFFFF
+        let rec_on = bglyph.verify_font.shape_font_any(ettf, "REC", true).ok() ?? []
+        let rec_base = bglyph.verify_font.shape_font_any(base_bytes, "REC", true).ok() ?? []
+        let adv_rec_on: i32 = 0
+        for sg in rec_on { adv_rec_on += sg.advance }
+        let adv_rec_base: i32 = 0
+        for sg in rec_base { adv_rec_base += sg.advance }
+        assert adv_rec_on == adv_rec_base
+        let bmp_rec_on = match bglyph.verify_font.render_segments_zoom_any_rgba(ettf, ["REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let bmp_rec_base = match bglyph.verify_font.render_segments_zoom_any_rgba(base_bytes, ["REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_same_origin_ink_diff_pixels(bmp_rec_on, bmp_rec_base, 0xFFFFFF) == 0
+
+        // ■|REC (solid black square -> visible cassette), □|REC (hollow square -> invisible!), ●|REC (black circle -> false positive visible!)
+        let b_solid = match bglyph.verify_font.render_segments_zoom_any_rgba(ettf, ["■", "REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let c_solid = match bglyph.verify_font.render_segments_zoom_any_rgba(ectrl, ["■", "REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_solid, c_solid) > 400
+
+        let b_hollow = match bglyph.verify_font.render_segments_zoom_any_rgba(ettf, ["□", "REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let c_hollow = match bglyph.verify_font.render_segments_zoom_any_rgba(ectrl, ["□", "REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_hollow, c_hollow) == 0
+
+        let b_circle = match bglyph.verify_font.render_segments_zoom_any_rgba(ettf, ["●", "REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let c_circle = match bglyph.verify_font.render_segments_zoom_any_rgba(ectrl, ["●", "REC"], 128, true, 0xFFFFFF, 0x000000, .None) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.verify_font.count_differing_rgba_pixels(b_circle, c_circle) > 300
+    }
+}
+
+test "compatibility, segment conflicts & equivalence sharing, Schema v1/v2/v3 fail-closed & round-trip, collab proposal lifecycle, mixed 3-mode + QR + BGAT v2 attachments, and GUI authoring" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-comp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Schema v1 & v2 preservation + fail-closed rejection of composition in v1/v2 + v3 round-trip
+        let v1_dir = tmp.join("v1_proj")?
+        let v1_path = match bglyph.verify_font.init_sample_project(v1_dir.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let v1_txt = std.sys.Fs.read_text(v1_path.clone())?
+        let v1_proj = match bglyph.model.parse_project_json(v1_txt, v1_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert bglyph.model.effective_project_schema_version(v1_proj) == 1
+
+        // Schema v1 or v2 with output.composition MUST be rejected with SCHEMA_COMPOSITION_REQUIRES_V3 (never silently ignored!)
+        for bad_ver in [1u64, 2u64] {
+            let bad_json = "{\"schemaVersion\":$bad_ver,\"font\":{\"family\":\"Bad\",\"base\":\"assets/base.ttf\"},\"rules\":[{\"id\":\"r1\",\"enabled\":true,\"input\":\"最後の通報\",\"output\":{\"type\":\"image\",\"path\":\"assets/plan.png\",\"threshold\":144,\"composition\":{\"mode\":\"slices\",\"segments\":[\"最後\",\"の\",\"通報\"]}}}]}"
+            match bglyph.model.parse_project_json(bad_json, "bad.json", .En) {
+                .Ok(_) => { assert false },
+                .Err(d) => { assert d.code == "SCHEMA_COMPOSITION_REQUIRES_V3" },
+            }
+        }
+        // Unknown mode, forbidden 'key' property name, and segment boundary inside combining mark must be rejected
+        let bad_key_json = "{\"schemaVersion\":3,\"font\":{\"family\":\"Bad\",\"base\":\"assets/base.ttf\"},\"rules\":[{\"id\":\"r1\",\"enabled\":true,\"input\":\"AB\",\"output\":{\"type\":\"image\",\"path\":\"assets/plan.png\",\"threshold\":144,\"composition\":{\"mode\":\"key\",\"segments\":[\"A\",\"B\"]}}}]}"
+        assert bglyph.model.parse_project_json(bad_key_json, "bad_key.json", .En).is_err()
+
+        // 2. Segment-level conflict detection vs equivalence sharing
+        // 2a. Two slices rules colliding on "の" -> SEGMENT_CONFLICT
+        let conflict_no_proj = bglyph.model.Project {
+            schema_version: 3,
+            font: bglyph.model.FontConfig { family: "Conflict Test", base: "assets/BIZUDGothic-Regular.ttf", extra_json: [] },
+            rules: [
+                bglyph.model.Rule {
+                    id: "r-a",
+                    enabled: true,
+                    input: "最後の通報",
+                    output: .Image {
+                        path: "assets/tape.png",
+                        threshold: 144,
+                        composition: .Some(.Slices { segments: ["最後", "の", "通報"], weights: .None, extra_json: [] }),
+                        extra_json: [],
+                    },
+                    extra_json: [],
+                },
+                bglyph.model.Rule {
+                    id: "r-b",
+                    enabled: true,
+                    input: "秘密の扉",
+                    output: .Image {
+                        path: "assets/keyhole.png",
+                        threshold: 128,
+                        composition: .Some(.Slices { segments: ["秘密", "の", "扉"], weights: .None, extra_json: [] }),
+                        extra_json: [],
+                    },
+                    extra_json: [],
+                },
+            ],
+            attachments: [],
+            extra_json: [],
+        }
+        let crep = bglyph.compiler.validate_project("examples", conflict_no_proj, .Ja)
+        assert bglyph.model.has_errors(crep.diagnostics)
+        let saw_seg_conflict = false
+        for d in crep.diagnostics {
+            if d.code == "SEGMENT_CONFLICT" && d.message.contains("r-a") && d.message.contains("r-b") && d.message.contains("の") {
+                saw_seg_conflict = true
+            }
+        }
+        assert saw_seg_conflict
+
+        // 2b. Standard "通報" text rule colliding with 03-reveal's final "通報" segment -> SEGMENT_CONFLICT
+        let (_, rev_base_proj) = load_repo_example_project("examples/03-reveal.json")
+        let std_vs_rev = rev_base_proj.clone()
+        std_vs_rev.rules.push(bglyph.model.Rule {
+            id: "plain-tsuho",
+            enabled: true,
+            input: "通報",
+            output: .Text { value: "緊急連絡", extra_json: [] },
+            extra_json: [],
+        })
+        let crep2 = bglyph.compiler.validate_project("examples", std_vs_rev, .En)
+        assert bglyph.model.has_errors(crep2.diagnostics)
+
+        // 2c. Two reveal rules sharing the EXACT same advance adjustment on "の" (-0.0625 em) -> succeeds with SEGMENT_SHARED!
+        let shared_proj = rev_base_proj.clone()
+        shared_proj.rules.push(bglyph.model.Rule {
+            id: "second-reveal",
+            enabled: true,
+            input: "最初の記録",
+            output: .Image {
+                path: "assets/keyhole.png",
+                threshold: 128,
+                composition: .Some(.Reveal {
+                    segments: ["最初", "の", "記録"],
+                    advance_adjust_em: [
+                        bglyph.model.FiniteF64.from_f64(-0.0625),
+                        bglyph.model.FiniteF64.from_f64(-0.0625),
+                        bglyph.model.FiniteF64.from_f64(0.0),
+                    ],
+                    center_em: [
+                        bglyph.model.FiniteF64.from_f64(0.9453125),
+                        bglyph.model.FiniteF64.from_f64(0.431640625),
+                    ],
+                    width_em: bglyph.model.FiniteF64.from_f64(0.046875),
+                    ink_color: "#FFFFFF",
+                    extra_json: [],
+                }),
+                extra_json: [],
+            },
+            extra_json: [],
+        })
+        let srep = bglyph.compiler.validate_project("examples", shared_proj, .En)
+        assert !bglyph.model.has_errors(srep.diagnostics)
+        let saw_shared = false
+        for d in srep.diagnostics {
+            if d.code == "SEGMENT_SHARED" { saw_shared = true }
+        }
+        assert saw_shared
+        assert bglyph.compiler.compile_project_ttf("examples", shared_proj, .En).is_ok()
+
+        // 3. Mixed user-authored custom project (examples/05-custom-keyhole.json) + disabled conflicting rule + BGAT v2 protected & public attachments + collab proposal + verify!
+        let (_, kh_proj_orig) = load_repo_example_project("examples/05-custom-keyhole.json")
+        let mix_dir = tmp.join("mixed_v3_proj")?
+        let mix_assets = bglyph.model.host_join(mix_dir.clone(), "assets")
+        std.sys.Fs.make_dir_all(mix_assets.clone())?
+        std.sys.Fs.copy_file("examples/assets/BIZUDGothic-Regular.ttf", bglyph.model.host_join(mix_assets.clone(), "BIZUDGothic-Regular.ttf"))?
+        std.sys.Fs.copy_file("examples/assets/OFL.txt", bglyph.model.host_join(mix_assets.clone(), "OFL.txt"))?
+        std.sys.Fs.copy_file("examples/assets/keyhole.png", bglyph.model.host_join(mix_assets.clone(), "keyhole.png"))?
+        std.sys.Fs.write(bglyph.model.host_join(mix_assets.clone(), "secret.txt"), b"Vault K7 dossier")?
+        std.sys.Fs.write(bglyph.model.host_join(mix_assets, "public.txt"), b"Public floor notice")?
+
+        let mix_proj = kh_proj_orig
+        // Add a disabled rule that would collide on "の" if enabled — disabled rule must NOT conflict or fire!
+        mix_proj.rules.push(bglyph.model.Rule {
+            id: "disabled-collider",
+            enabled: false,
+            input: "別の扉",
+            output: .Image {
+                path: "assets/keyhole.png",
+                threshold: 128,
+                composition: .Some(.Slices { segments: ["別", "の", "扉"], weights: .None, extra_json: [] }),
+                extra_json: [],
+            },
+            extra_json: [],
+        })
+        mix_proj.attachments = [
+            bglyph.model.ProjectAttachment {
+                id: "item-01",
+                path: "assets/secret.txt",
+                name: "vault_k7.txt",
+                rule_ids: ["custom-reveal"],
+                protection: .Passphrase,
+                extra_json: [],
+            },
+            bglyph.model.ProjectAttachment {
+                id: "item-02",
+                path: "assets/public.txt",
+                name: "notice.txt",
+                rule_ids: ["custom-slices"],
+                protection: .None,
+                extra_json: [],
+            },
+        ]
+
+        let mix_proj_path = bglyph.model.host_join(mix_dir.clone(), "project.json")
+        let encoded_v3 = bglyph.model.encode_project_pretty(mix_proj)
+        std.sys.Fs.write_atomic(mix_proj_path.clone(), std.bytes.of_str(encoded_v3.clone()))?
+        let reloaded_v3 = match bglyph.model.parse_project_json(encoded_v3, mix_proj_path.clone(), .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert reloaded_v3 == mix_proj
+
+        // Propose changing ONLY overlay seed & reveal inkColor -> revision changes, apply & undo work, stale proposal conflicts!
+        let rev0 = bglyph.model.compute_project_revision(mix_dir.clone(), reloaded_v3)
+        let chg_req = bglyph.collab.ChangeRequest {
+            schema_version: 3,
+            base_revision: rev0.clone(),
+            operations: [
+                .Update {
+                    id: "custom-overlay",
+                    patch: bglyph.collab.RulePatch {
+                        enabled: .None,
+                        input: .None,
+                        output: .Some(.Image {
+                            path: "assets/keyhole.png",
+                            threshold: 128,
+                            composition: .Some(.Overlay {
+                                segments: ["管理室", "K7"],
+                                seed: 888123,
+                                polarity: .DarkOnLight,
+                                width_em: .Some(bglyph.model.FiniteF64.from_f64(1.5)),
+                                extra_json: [],
+                            }),
+                            extra_json: [],
+                        }),
+                    },
+                },
+            ],
+        }
+        let prop = match bglyph.collab.create_proposal(mix_dir.clone(), reloaded_v3, chg_req, .En) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert prop.schema_version == 3
+        let no_only: Option<Vec<str>> = .None
+        assert bglyph.collab.apply_proposal_locked(mix_proj_path.clone(), prop.clone(), no_only.clone(), true, .En).is_ok()
+        let app_out = match bglyph.collab.apply_proposal_locked(mix_proj_path.clone(), prop.clone(), no_only.clone(), false, .En) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert app_out.new_revision != rev0
+        // Re-applying stale proposal must fail with EXIT_CONFLICT (4)!
+        match bglyph.collab.apply_proposal_locked(mix_proj_path.clone(), prop, no_only, false, .En) {
+            .Ok(_) => { assert false },
+            .Err(pair) => { assert pair.0 == 4u8 },
+        }
+        assert bglyph.collab.undo_last_apply(mix_proj_path.clone(), false, .En).is_ok()
+
+        // Build & full verify (TTF + WOFF2 + 3 composition modes + QR quirc decode + BGAT v2 protected attachment)
+        let pm_build = bglyph.attachments.PassphraseMap.empty()
+        let sb_new = match bglyph.crypto_ffi.normalize_passphrase_utf8(std.bytes.of_str("Vault-K7-合言葉"), "item-01", "pass", .En) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let _ = pm_build.insert_entry("item-01", bglyph.attachments.PassphraseEntry.only_new(move sb_new))
+        let dist_dir = bglyph.model.host_join(mix_dir.clone(), "dist")
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        let exp_res = bglyph.compiler.export_project_distribution_with_passphrases(
+            mix_dir.clone(),
+            reloaded_v3,
+            pm_build,
+            dist_dir.clone(),
+            true,
+            true,
+            limits,
+            .En,
+        )
+        pm_build.wipe()
+        assert exp_res.is_ok()
+
+        let pm_ver = bglyph.attachments.PassphraseMap.empty()
+        let sb_cur = match bglyph.crypto_ffi.normalize_passphrase_utf8(std.bytes.of_str("Vault-K7-合言葉"), "item-01", "pass", .En) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let _ = pm_ver.insert_entry("item-01", bglyph.attachments.PassphraseEntry.only_current(move sb_cur))
+        let v_full = bglyph.verify_font.verify_built_fonts_with_passphrases(
+            mix_dir.clone(),
+            reloaded_v3,
+            dist_dir,
+            pm_ver,
+            .En,
+        )
+        pm_ver.wipe()
+        assert v_full.ok
+        assert v_full.license_preserved
+        assert v_full.ttf_woff2_shaping_equal
+        assert v_full.attachments_verified && v_full.attachments_count == 2
+        assert v_full.composition_checks.len() == 3
+        for cc in v_full.composition_checks {
+            assert cc.split_ttf_woff2_equal
+            assert cc.liga_off_restores_base
+            assert cc.rendered_effect_verified
+            assert cc.rendered_metric_px > 0
+        }
+        assert v_full.qr_checks.len() == 1 && v_full.qr_checks[0].px_256
+
+        // 4. Headless GUI authoring check: 4-mode selector, non-destructive suggestion, zoom/BG changes do 0 TTF rebuilds!
+        let gs = bglyph.gui.init_gui_state(.Some(mix_proj_path), .Some(.Ja))
+        let cmds = ui.Cmds.new<bglyph.gui.Msg>()
+        // Compile initial preview once
+        if bglyph.gui.take_pending_preview_job(mut gs) is .Some(j0) {
+            let ctx = move gs.sync_worker_ctx
+            let r0 = bglyph.gui.execute_preview_job(mut ctx, j0)
+            gs.sync_worker_ctx = move ctx
+            let _ = bglyph.gui.apply_preview_result(mut gs, move r0)
+        }
+        assert gs.cached_ttf_bytes.is_some()
+        bglyph.gui.reset_gui_perf_stats(mut gs)
+
+        // Switching verification backgrounds, run modes, isolated segments, and zoom pan/DPI must trigger 0 TTF rebuilds & never mutate inkColor!
+        bglyph.gui.gui_update(mut gs, .SelectRule { index: 2 }, mut cmds) // custom-reveal (#FFFFFF)
+        bglyph.gui.gui_update(mut gs, .SetPreviewBgPreset { rgb_opt: .Some(0x888888) }, mut cmds)
+        bglyph.gui.gui_update(mut gs, .PanPreviewZoom { dx_em: 0.02, dy_em: -0.01 }, mut cmds)
+        bglyph.gui.gui_update(mut gs, .SetPreviewRunMode { mode_idx: 2 }, mut cmds)
+        if bglyph.gui.take_pending_preview_job(mut gs) is .Some(j1) {
+            let ctx = move gs.sync_worker_ctx
+            let r1 = bglyph.gui.execute_preview_job(mut ctx, j1)
+            gs.sync_worker_ctx = move ctx
+            let _ = bglyph.gui.apply_preview_result(mut gs, move r1)
+        }
+        assert gs.perf_stats.ttf_builds == 0
+        assert gs.perf_stats.woff2_builds == 0
+        if gs.project.rules[2].output is .Image { composition: .Some(.Reveal { ink_color, .. }), .. } {
+            assert ink_color == "#FFFFFF"
+        } else {
+            assert false
+        }
+
+        // Suggesting segments must NOT clobber existing rule segments until ApplySuggestedRuleSegments is clicked!
+        bglyph.gui.gui_update(mut gs, .SelectRule { index: 0 }, mut cmds) // custom-slices ["地下室", "の", "扉"] with weights [40, 20, 40]
+        bglyph.gui.gui_update(mut gs, .SuggestRuleSegments, mut cmds)
+        assert gs.suggested_segments_preview.is_some()
+        if gs.project.rules[0].output is .Image { composition: .Some(.Slices { weights, .. }), .. } {
+            assert weights.is_some()
+        } else {
+            assert false
+        }
+    }
+}

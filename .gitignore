@@ -17,3 +17,4 @@ Thumbs.db
 *.tmp
 *.bak
 .bglyph/
+/examples/composition-browser/fonts/

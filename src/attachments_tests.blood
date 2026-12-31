@@ -165,7 +165,7 @@ test "NIST SHA-256 test vectors, bidirectional CLI<->GUI handoff in TTF & WOFF2 
             id: "call-sign",
             enabled: true,
             input: "最後の通報",
-            output: .Image { path: "assets/tape.png", threshold: 144, extra_json: [] },
+            output: .Image { path: "assets/tape.png", threshold: 144, composition: .None, extra_json: [] },
             extra_json: [],
         })
         std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(base_proj)))?
@@ -1114,7 +1114,7 @@ test "BGAT v2 mixed 3-item trigger independence, font-only recipient GUI<->CLI r
             id: "call-sign",
             enabled: true,
             input: "最後の通報",
-            output: .Image { path: "assets/tape.png", threshold: 144, extra_json: [] },
+            output: .Image { path: "assets/tape.png", threshold: 144, composition: .None, extra_json: [] },
             extra_json: [],
         })
         std.sys.Fs.write_atomic(proj_path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(p0)))?

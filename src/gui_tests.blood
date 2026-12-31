@@ -517,7 +517,7 @@ test "instant_segments switches output kind on primary Mouse-Down without double
             },
         )
         // Must ALREADY be .Image on Mouse-Down!
-        assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 144, extra_json: [] }
+        assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 144, composition: .None, extra_json: [] }
         assert s.undo_stack.len() == undo_before_img + 1
         assert s.rules_generation == gen_before_img + 1
 
@@ -547,7 +547,7 @@ test "instant_segments switches output kind on primary Mouse-Down without double
         assert s.project.rules[0].output == .Qr { value: "https://archive.example/room-b2", ecc: .H, extra_json: [] }
 
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 2 }, mut cmds)
-        assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 196, extra_json: [] }
+        assert s.project.rules[0].output == .Image { path: "assets/plan.png", threshold: 196, composition: .None, extra_json: [] }
 
         gui_update(mut s, .SetRuleOutputKind { kind_idx: 0 }, mut cmds)
         assert s.project.rules[0].output == .Text { value: "秘密の地下保管庫を確認せよ。", extra_json: [] }
@@ -747,5 +747,59 @@ test "Pattern 06 4-step guided flow, Dark/Light theme switching without font reb
 
         assert s.perf_stats.ttf_builds == 0
         assert s.perf_stats.woff2_builds == 0
+    }
+}
+
+test "classifies per-rule OS text editor, browser, and bglyph-shaper.js run compatibility tiers and renders badges in Step 2 and Step 4" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        // 1. Direct classifier verification across single-script, Kanji+Kana, CJK+Latin (including fullwidth Latin), spaces, and invalid triggers
+        assert bglyph.compiler.classify_trigger_run_compat("") == .Invalid
+        assert bglyph.compiler.classify_trigger_run_compat("改行\n禁止") == .Invalid
+
+        assert bglyph.compiler.classify_trigger_run_compat("旧市庁舎") == .UniversalSingleRun
+        assert bglyph.compiler.classify_trigger_run_compat("第七倉庫") == .UniversalSingleRun
+        assert bglyph.compiler.classify_trigger_run_compat("あなたはだれですか") == .UniversalSingleRun
+        assert bglyph.compiler.classify_trigger_run_compat("アーカイブ") == .UniversalSingleRun
+        assert bglyph.compiler.classify_trigger_run_compat("管理番号零三一") == .UniversalSingleRun
+        assert bglyph.compiler.classify_trigger_run_compat("warehouse") == .UniversalSingleRun
+        assert bglyph.compiler.classify_trigger_run_compat("room-404") == .UniversalSingleRun
+
+        assert bglyph.compiler.classify_trigger_run_compat("あなたは誰ですか") == .MacSafariOrWebShaperOnly
+        assert bglyph.compiler.classify_trigger_run_compat("最後の通報") == .MacSafariOrWebShaperOnly
+        assert bglyph.compiler.classify_trigger_run_compat("ふりがなカタカナ") == .MacSafariOrWebShaperOnly
+
+        assert bglyph.compiler.classify_trigger_run_compat("管理番号A-031") == .WebShaperOnly
+        assert bglyph.compiler.classify_trigger_run_compat("管理番号Ａー０３１") == .WebShaperOnly
+        assert bglyph.compiler.classify_trigger_run_compat("旧市庁舎 B2") == .WebShaperOnly
+
+        // 2. Render Step 2 and Step 4 with Universal, MacSafariOrWebShaperOnly, and WebShaperOnly rules active in both JA and EN
+        let s = init_gui_state(.None, .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+
+        gui_update(mut s, .AddRule, mut cmds)
+        gui_update(mut s, .SetRuleInput { text: "あなたは誰ですか" }, mut cmds)
+        let scene = ui.Scene.open<Msg>(256, 1280.0, 820.0)
+        let fake_shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        assert scene.rect_of(ui.key("root").child("wide_body").child("center_scroll").child("rule_compat_box")).is_some()
+
+        gui_update(mut s, .AddRule, mut cmds)
+        gui_update(mut s, .SetRuleInput { text: "管理番号A-031" }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+        assert scene.rect_of(ui.key("root").child("wide_body").child("center_scroll").child("rule_compat_box")).is_some()
+
+        gui_update(mut s, .SetGuidedStep { step: 3 }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+
+        gui_update(mut s, .SetLang { idx: 0 }, mut cmds)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
     }
 }

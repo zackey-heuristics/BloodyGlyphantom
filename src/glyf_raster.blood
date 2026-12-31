@@ -386,93 +386,142 @@ priv fn append_glyph_segments(
     }
 }
 
-/// Pure-Blood TrueType `glyf` scanline rasterizer (2x2 supersampled non-zero winding fill)
-/// for platforms without Core Text or FreeType (such as Windows CI paired with `hb-shape.exe`).
-pub fn rasterize_shaped_lines_rgba(
-    ttf: [u8],
-    shaped_lines: [Vec<bglyph.platform.ShapedGlyph>],
-    font_px: u32,
-    bg_rgb: u32,
-    fg_rgb: u32,
-) -> Option<bglyph.platform.RenderedBitmap> {
-    let .Some(head_tbl) = find_sfnt_table(ttf, b"head") else { return .None }
-    let .Some(hhea_tbl) = find_sfnt_table(ttf, b"hhea") else { return .None }
-    let .Some(maxp_tbl) = find_sfnt_table(ttf, b"maxp") else { return .None }
-    let .Some(loca_tbl) = find_sfnt_table(ttf, b"loca") else { return .None }
-    let .Some(glyf_tbl) = find_sfnt_table(ttf, b"glyf") else { return .None }
+@derive(Copy)
+priv struct ColrLayerPaint {
+    layer_gid: u16
+    rgb: u32
+    alpha: u8
+}
 
-    if head_tbl.1 < 54 || hhea_tbl.1 < 36 || maxp_tbl.1 < 6 { return .None }
-    let upem_u = u16_be(ttf, head_tbl.0 + 18)
-    let upem = if upem_u == 0 { 1000.0 } else { upem_u.to_f64() }
-    let loc_fmt = i16_be(ttf, head_tbl.0 + 50)
-    let asc_raw = i16_be(ttf, hhea_tbl.0 + 4).to_f64()
-    let desc_raw = std.f64.abs(i16_be(ttf, hhea_tbl.0 + 6).to_f64())
-    let num_glyphs = u16_be(ttf, maxp_tbl.0 + 4)
+priv struct ParsedColrCpalV0 {
+    base_gids: Vec<u16>
+    first_layer: Vec<u16>
+    num_layers: Vec<u16>
+    layers: Vec<ColrLayerPaint>
+}
 
-    let scale = font_px.to_f64() / upem
-    let asc_px = std.f64.max(asc_raw * scale, font_px.to_f64() * 0.8)
-    let desc_px = std.f64.max(desc_raw * scale, font_px.to_f64() * 0.2)
-    let line_gap_px = std.f64.ceil(font_px.to_f64() * 0.2)
-    let pad = std.num.max<u32>(16, font_px / 4).to_f64()
+priv fn parse_colr_cpal_v0_tables(ttf: [u8], fg_rgb: u32) -> Option<ParsedColrCpalV0> {
+    let .Some(colr_tbl) = find_sfnt_table(ttf, b"COLR") else { return .None }
+    let .Some(cpal_tbl) = find_sfnt_table(ttf, b"CPAL") else { return .None }
+    if colr_tbl.1 < 14 || cpal_tbl.1 < 14 { return .None }
 
-    let line_cnt = if shaped_lines.is_empty() { 1u64 } else { shaped_lines.len() }
-    let max_adv_px: f64 = font_px.to_f64()
-    for line in shaped_lines {
-        let sum_adv: i64 = 0
-        for sg in line {
-            sum_adv += sg.advance.to_i64()
-        }
-        let w_px = sum_adv.to_f64() * scale
-        if w_px > max_adv_px { max_adv_px = w_px }
+    let c_off = colr_tbl.0
+    let p_off = cpal_tbl.0
+    if u16_be(ttf, c_off) != 0 || u16_be(ttf, p_off) != 0 { return .None }
+    let num_pal = u16_be(ttf, p_off + 4)
+    if num_pal == 0 { return .None }
+
+    let num_base = u16_be(ttf, c_off + 2).to_u64()
+    let base_rec_off = u32_be(ttf, c_off + 4).to_u64()
+    let layer_rec_off = u32_be(ttf, c_off + 8).to_u64()
+    let total_layers = u16_be(ttf, c_off + 12).to_u64()
+    if base_rec_off + num_base * 6 > colr_tbl.1 || layer_rec_off + total_layers * 4 > colr_tbl.1 {
+        return .None
     }
 
-    let segs: Vec<Seg2D> = []
-    let cur_top = pad
-    for li in 0..shaped_lines.len() {
-        let baseline_y = cur_top + std.f64.ceil(asc_px)
-        let pen_x = pad
-        for sg in shaped_lines[li] {
-            append_glyph_segments(
-                ttf,
-                loca_tbl.0,
-                loca_tbl.1,
-                loc_fmt,
-                glyf_tbl.0,
-                glyf_tbl.1,
-                num_glyphs,
-                sg.gid,
-                pen_x,
-                baseline_y,
-                scale,
-                scale,
-                0,
-                mut segs,
-            )
-            pen_x += sg.advance.to_f64() * scale
-        }
-        cur_top += std.f64.ceil(asc_px + desc_px) + line_gap_px
+    let num_crecs = u16_be(ttf, p_off + 6).to_u64()
+    let crec_off = u32_be(ttf, p_off + 8).to_u64()
+    let p0_idx = u16_be(ttf, p_off + 12).to_u64()
+    if crec_off + num_crecs * 4 > cpal_tbl.1 {
+        return .None
     }
 
-    // Expand canvas width/height if glyph bounding boxes (e.g. wide floor-plan image glyphs) exceed advance
-    let max_seg_x = max_adv_px + pad
-    let max_seg_y = pad * 2.0 + line_cnt.to_f64() * std.f64.ceil(asc_px + desc_px) + (line_cnt - 1).to_f64() * line_gap_px
+    let base_gids: Vec<u16> = Vec.with_capacity(num_base)
+    let first_layer: Vec<u16> = Vec.with_capacity(num_base)
+    let num_layers: Vec<u16> = Vec.with_capacity(num_base)
+    for i in 0..num_base {
+        let at = c_off + base_rec_off + i * 6
+        base_gids.push(u16_be(ttf, at))
+        first_layer.push(u16_be(ttf, at + 2))
+        num_layers.push(u16_be(ttf, at + 4))
+    }
+
+    let layers: Vec<ColrLayerPaint> = Vec.with_capacity(total_layers)
+    for i in 0..total_layers {
+        let at = c_off + layer_rec_off + i * 4
+        let lgid = u16_be(ttf, at)
+        let pidx = u16_be(ttf, at + 2)
+        if pidx == 0xFFFFu16 || p0_idx + pidx.to_u64() >= num_crecs {
+            layers.push(ColrLayerPaint { layer_gid: lgid, rgb: fg_rgb, alpha: 255u8 })
+        } else {
+            let cat = p_off + crec_off + (p0_idx + pidx.to_u64()) * 4
+            let b = ttf[cat].to_u32()
+            let g = ttf[cat + 1].to_u32()
+            let r = ttf[cat + 2].to_u32()
+            let a = ttf[cat + 3]
+            layers.push(ColrLayerPaint { layer_gid: lgid, rgb: (r << 16) | (g << 8) | b, alpha: a })
+        }
+    }
+
+    .Some(ParsedColrCpalV0 {
+        base_gids: move base_gids,
+        first_layer: move first_layer,
+        num_layers: move num_layers,
+        layers: move layers,
+    })
+}
+
+priv fn lookup_colr_base_idx(colr: view ParsedColrCpalV0, gid: u16) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = colr.base_gids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let bg = colr.base_gids[mid]
+        if bg == gid {
+            return .Some(mid)
+        } else if bg < gid {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv struct ColorBatch {
+    rgb: u32
+    alpha: u8
+    segs: Vec<Seg2D>
+}
+
+priv fn composite_batch_onto_rgba(
+    mut rgba: [u8],
+    img_w: u32,
+    img_h: u32,
+    segs: [Seg2D],
+    rgb: u32,
+    layer_alpha: u8,
+) {
+    if segs.is_empty() || layer_alpha == 0 || img_w == 0 || img_h == 0 {
+        return
+    }
+    // Tight vertical bounding box so color layers (such as small reveal stencils) only scan touched rows!
+    let min_y_f = img_h.to_f64()
+    let max_y_f = 0.0
     for seg in segs {
-        if seg.x0 + pad > max_seg_x { max_seg_x = seg.x0 + pad }
-        if seg.x1 + pad > max_seg_x { max_seg_x = seg.x1 + pad }
-        if seg.y0 + pad > max_seg_y { max_seg_y = seg.y0 + pad }
-        if seg.y1 + pad > max_seg_y { max_seg_y = seg.y1 + pad }
+        let y0 = std.f64.min(seg.y0, seg.y1)
+        let y1 = std.f64.max(seg.y0, seg.y1)
+        if y0 < min_y_f { min_y_f = y0 }
+        if y1 > max_y_f { max_y_f = y1 }
+    }
+    let y_start = std.num.clamp<i64>(std.f64.floor(min_y_f).to_i64(), 0, img_h.to_i64()).to_u32()
+    let y_end = std.num.clamp<i64>(std.f64.ceil(max_y_f).to_i64(), 0, img_h.to_i64()).to_u32()
+    if y_start >= y_end {
+        return
     }
 
-    let img_w = std.num.clamp<i64>(std.f64.ceil(max_seg_x).to_i64(), (font_px + 32).to_i64(), 4096).to_u32()
-    let img_h = std.num.clamp<i64>(std.f64.ceil(max_seg_y).to_i64(), (font_px + 32).to_i64(), 4096).to_u32()
-
-    let npix = img_w.to_u64() * img_h.to_u64()
-    let cov: Vec<u8> = Vec.filled(npix, 0u8)
+    let row_cov: Vec<u8> = Vec.filled(img_w.to_u64(), 0u8)
     let crossings: Vec<Crossing> = []
     let sub_ys: [f64; 2] = [0.25, 0.75]
+    let cr = (rgb >> 16) & 0xFF
+    let cg = (rgb >> 8) & 0xFF
+    let cb = rgb & 0xFF
+    let la_u32 = layer_alpha.to_u32()
 
-    for y in 0..img_h {
-        let row_off = y.to_u64() * img_w.to_u64()
+    for y in y_start..y_end {
+        for x in 0..img_w.to_u64() { row_cov[x] = 0u8 }
+        let touched_row = false
+
         for sy_off in sub_ys {
             let scan_y = y.to_f64() + sy_off
             crossings.clear()
@@ -503,6 +552,9 @@ pub fn rasterize_shaped_lines_rgba(
                     ci += 1
                 }
                 let span_end = crossings[ci - 1].x
+                if span_end <= 0.0 || span_start >= img_w.to_f64() {
+                    continue
+                }
                 let x_lo = std.num.max<i64>(0, std.f64.floor(span_start).to_i64()).to_u32()
                 let x_hi = std.num.min<i64>(img_w.to_i64() - 1, std.f64.ceil(span_end).to_i64()).to_u32()
                 if x_lo <= x_hi {
@@ -512,46 +564,276 @@ pub fn rasterize_shaped_lines_rgba(
                         let add: u8 = (if cx0 >= span_start && cx0 < span_end { 1u8 } else { 0u8 })
                             + (if cx1 >= span_start && cx1 < span_end { 1u8 } else { 0u8 })
                         if add > 0 {
-                            cov[row_off + px.to_u64()] += add
+                            row_cov[px.to_u64()] += add
+                            touched_row = true
                         }
                     }
                 }
             }
         }
+
+        if touched_row {
+            let row_base = y.to_u64() * img_w.to_u64() * 4
+            for px in 0..img_w.to_u64() {
+                let c = row_cov[px].to_u32()
+                if c > 0 {
+                    let eff_a = (c * la_u32 + 2) / 4 // 0..=255
+                    if eff_a > 0 {
+                        let at = row_base + px * 4
+                        let inv = 255u32 - eff_a
+                        rgba[at] = ((rgba[at].to_u32() * inv + cr * eff_a + 127) / 255).to_u8()
+                        rgba[at + 1] = ((rgba[at + 1].to_u32() * inv + cg * eff_a + 127) / 255).to_u8()
+                        rgba[at + 2] = ((rgba[at + 2].to_u32() * inv + cb * eff_a + 127) / 255).to_u8()
+                        rgba[at + 3] = 255u8
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn push_or_merge_batch(mut batches: Vec<ColorBatch>, rgb: u32, alpha: u8, move glyph_segs: Vec<Seg2D>) {
+    if glyph_segs.is_empty() || alpha == 0 {
+        return
+    }
+    if !batches.is_empty() {
+        let last = batches.len() - 1
+        if batches[last].rgb == rgb && batches[last].alpha == alpha {
+            for s in move glyph_segs {
+                batches[last].segs.push(s)
+            }
+            return
+        }
+    }
+    batches.push(ColorBatch {
+        rgb,
+        alpha,
+        segs: move glyph_segs,
+    })
+}
+
+/// Pure-Blood TrueType `glyf` + `COLR` v0 / `CPAL` v0 scanline rasterizer (2x2 supersampled non-zero winding fill)
+/// for platforms without Core Text or FreeType (such as Windows CI paired with `hb-shape.exe`).
+pub fn rasterize_shaped_lines_rgba(
+    ttf: [u8],
+    shaped_lines: [Vec<bglyph.platform.ShapedGlyph>],
+    font_px: u32,
+    bg_rgb: u32,
+    fg_rgb: u32,
+) -> Option<bglyph.platform.RenderedBitmap> {
+    let .Some(head_tbl) = find_sfnt_table(ttf, b"head") else { return .None }
+    let .Some(hhea_tbl) = find_sfnt_table(ttf, b"hhea") else { return .None }
+    let .Some(maxp_tbl) = find_sfnt_table(ttf, b"maxp") else { return .None }
+    let .Some(loca_tbl) = find_sfnt_table(ttf, b"loca") else { return .None }
+    let .Some(glyf_tbl) = find_sfnt_table(ttf, b"glyf") else { return .None }
+
+    if head_tbl.1 < 54 || hhea_tbl.1 < 36 || maxp_tbl.1 < 6 { return .None }
+    let upem_u = u16_be(ttf, head_tbl.0 + 18)
+    let upem = if upem_u == 0 { 1000.0 } else { upem_u.to_f64() }
+    let loc_fmt = i16_be(ttf, head_tbl.0 + 50)
+    let asc_raw = i16_be(ttf, hhea_tbl.0 + 4).to_f64()
+    let desc_raw = std.f64.abs(i16_be(ttf, hhea_tbl.0 + 6).to_f64())
+    let num_glyphs = u16_be(ttf, maxp_tbl.0 + 4)
+    let colr_opt = parse_colr_cpal_v0_tables(ttf, fg_rgb)
+
+    let scale = font_px.to_f64() / upem
+    let asc_px = std.f64.max(asc_raw * scale, font_px.to_f64() * 0.8)
+    let desc_px = std.f64.max(desc_raw * scale, font_px.to_f64() * 0.2)
+    let line_gap_px = std.f64.ceil(font_px.to_f64() * 0.2)
+    let pad = std.num.max<u32>(16, font_px / 4).to_f64()
+
+    let line_cnt = if shaped_lines.is_empty() { 1u64 } else { shaped_lines.len() }
+    let max_adv_px: f64 = font_px.to_f64()
+    for line in shaped_lines {
+        let sum_adv: i64 = 0
+        for sg in line {
+            sum_adv += sg.advance.to_i64()
+        }
+        let w_px = sum_adv.to_f64() * scale
+        if w_px > max_adv_px { max_adv_px = w_px }
     }
 
-    let bg_r = ((bg_rgb >> 16) & 0xFF)
-    let bg_g = ((bg_rgb >> 8) & 0xFF)
-    let bg_b = (bg_rgb & 0xFF)
-    let fg_r = ((fg_rgb >> 16) & 0xFF)
-    let fg_g = ((fg_rgb >> 8) & 0xFF)
-    let fg_b = (fg_rgb & 0xFF)
+    // First collect unshifted segments (pen0 = 0) to detect any negative normal-glyf overhang (e.g. isolated overlay plane 1)
+    let batches: Vec<ColorBatch> = []
+    let min_norm_x: f64 = 0.0
+    let max_norm_x: f64 = max_adv_px
+    let max_seg_y: f64 = pad * 2.0 + line_cnt.to_f64() * std.f64.ceil(asc_px + desc_px) + (line_cnt - 1).to_f64() * line_gap_px
 
-    let rgba = std.bytes.Bytes.with_capacity(npix * 4)
-    for i in 0..npix {
-        let c = cov[i].to_u32() // 0..=4
-        if c == 0 {
-            rgba.push_byte(bg_r.to_u8())
-            rgba.push_byte(bg_g.to_u8())
-            rgba.push_byte(bg_b.to_u8())
-            rgba.push_byte(255)
-        } else if c >= 4 {
-            rgba.push_byte(fg_r.to_u8())
-            rgba.push_byte(fg_g.to_u8())
-            rgba.push_byte(fg_b.to_u8())
-            rgba.push_byte(255)
-        } else {
-            let inv = 4 - c
-            rgba.push_byte(((bg_r * inv + fg_r * c + 2) / 4).to_u8())
-            rgba.push_byte(((bg_g * inv + fg_g * c + 2) / 4).to_u8())
-            rgba.push_byte(((bg_b * inv + fg_b * c + 2) / 4).to_u8())
-            rgba.push_byte(255)
+    let cur_top = pad
+    for li in 0..shaped_lines.len() {
+        let baseline_y = cur_top + std.f64.ceil(asc_px)
+        let pen_x = 0.0
+        for sg in shaped_lines[li] {
+            let did_colr = false
+            if colr_opt is .Some(colr) {
+                if lookup_colr_base_idx(colr, sg.gid) is .Some(bix) {
+                    did_colr = true
+                    let fl = colr.first_layer[bix].to_u64()
+                    let nl = colr.num_layers[bix].to_u64()
+                    for k in 0..nl {
+                        if fl + k < colr.layers.len() {
+                            let lp = colr.layers[fl + k]
+                            let lsegs: Vec<Seg2D> = []
+                            append_glyph_segments(
+                                ttf, loca_tbl.0, loca_tbl.1, loc_fmt, glyf_tbl.0, glyf_tbl.1,
+                                num_glyphs, lp.layer_gid, pen_x, baseline_y, scale, scale, 0, mut lsegs,
+                            )
+                            push_or_merge_batch(mut batches, lp.rgb, lp.alpha, move lsegs)
+                        }
+                    }
+                }
+            }
+            if !did_colr {
+                let gsegs: Vec<Seg2D> = []
+                append_glyph_segments(
+                    ttf, loca_tbl.0, loca_tbl.1, loc_fmt, glyf_tbl.0, glyf_tbl.1,
+                    num_glyphs, sg.gid, pen_x, baseline_y, scale, scale, 0, mut gsegs,
+                )
+                for seg in gsegs {
+                    if seg.x0 < min_norm_x { min_norm_x = seg.x0 }
+                    if seg.x1 < min_norm_x { min_norm_x = seg.x1 }
+                    if seg.x0 > max_norm_x { max_norm_x = seg.x0 }
+                    if seg.x1 > max_norm_x { max_norm_x = seg.x1 }
+                    if seg.y0 + pad > max_seg_y { max_seg_y = seg.y0 + pad }
+                    if seg.y1 + pad > max_seg_y { max_seg_y = seg.y1 + pad }
+                }
+                push_or_merge_batch(mut batches, fg_rgb, 255u8, move gsegs)
+            }
+            pen_x += sg.advance.to_f64() * scale
         }
+        cur_top += std.f64.ceil(asc_px + desc_px) + line_gap_px
+    }
+
+    let left_oh = if min_norm_x < 0.0 { std.f64.ceil(-min_norm_x) } else { 0.0 }
+    let x_shift = pad + left_oh
+    for bi in 0..batches.len() {
+        for si in 0..batches[bi].segs.len() {
+            batches[bi].segs[si].x0 += x_shift
+            batches[bi].segs[si].x1 += x_shift
+        }
+    }
+
+    let total_w_f = left_oh + max_norm_x + pad * 2.0
+    let img_w = std.num.clamp<i64>(std.f64.ceil(total_w_f).to_i64(), (font_px + 32).to_i64(), 4096).to_u32()
+    let img_h = std.num.clamp<i64>(std.f64.ceil(max_seg_y).to_i64(), (font_px + 32).to_i64(), 4096).to_u32()
+
+    let npix = img_w.to_u64() * img_h.to_u64()
+    let bg_r = ((bg_rgb >> 16) & 0xFF).to_u8()
+    let bg_g = ((bg_rgb >> 8) & 0xFF).to_u8()
+    let bg_b = (bg_rgb & 0xFF).to_u8()
+
+    let rgba: Vec<u8> = Vec.with_capacity(npix * 4)
+    for _ in 0..npix {
+        rgba.push(bg_r)
+        rgba.push(bg_g)
+        rgba.push(bg_b)
+        rgba.push(255u8)
+    }
+    let rgba_mut = rgba.slice_mut(0, npix * 4)
+    for b in batches {
+        composite_batch_onto_rgba(mut rgba_mut, img_w, img_h, b.segs, b.rgb, b.alpha)
     }
 
     .Some(bglyph.platform.RenderedBitmap {
         width: img_w,
         height: img_h,
-        rgba: std.bytes.Bytes.into_vec(move rgba),
+        rgba: move rgba,
+    })
+}
+
+/// Pure-Blood multi-segment cumulative-advance & bounded high-DPI zoom-window rasterizer
+/// (handling `COLR` v0 + `CPAL` v0 layers and off-window segment origins without clipping overhangs).
+pub fn rasterize_shaped_segments_zoom_rgba(
+    ttf: [u8],
+    shaped_segments: [Vec<bglyph.platform.ShapedGlyph>],
+    em_px: u32,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    zoom_opt: Option<bglyph.platform.ZoomCropViewport>,
+) -> Option<bglyph.platform.RenderedBitmap> {
+    if zoom_opt.is_none() {
+        let joined_line: Vec<bglyph.platform.ShapedGlyph> = []
+        for seg in shaped_segments {
+            for sg in seg {
+                joined_line.push(sg)
+            }
+        }
+        return rasterize_shaped_lines_rgba(ttf, [joined_line], em_px, bg_rgb, fg_rgb)
+    }
+    let .Some(zoom) = zoom_opt else { return .None }
+    let .Some(head_tbl) = find_sfnt_table(ttf, b"head") else { return .None }
+    let .Some(maxp_tbl) = find_sfnt_table(ttf, b"maxp") else { return .None }
+    let .Some(loca_tbl) = find_sfnt_table(ttf, b"loca") else { return .None }
+    let .Some(glyf_tbl) = find_sfnt_table(ttf, b"glyf") else { return .None }
+    if head_tbl.1 < 54 || maxp_tbl.1 < 6 { return .None }
+
+    let upem_u = u16_be(ttf, head_tbl.0 + 18)
+    let upem = if upem_u == 0 { 1000.0 } else { upem_u.to_f64() }
+    let loc_fmt = i16_be(ttf, head_tbl.0 + 50)
+    let num_glyphs = u16_be(ttf, maxp_tbl.0 + 4)
+    let colr_opt = parse_colr_cpal_v0_tables(ttf, fg_rgb)
+
+    let scale = em_px.to_f64() / upem
+    let img_w = std.num.clamp<i64>(std.f64.ceil(zoom.width_em.val() * em_px.to_f64()).to_i64(), 32, 1024).to_u32()
+    let img_h = std.num.clamp<i64>(std.f64.ceil(zoom.height_em.val() * em_px.to_f64()).to_i64(), 32, 1024).to_u32()
+
+    let pen0_x = img_w.to_f64() * 0.5 - zoom.center_x_em.val() * em_px.to_f64()
+    let baseline_y = img_h.to_f64() * 0.5 + zoom.center_y_em.val() * em_px.to_f64()
+
+    let batches: Vec<ColorBatch> = []
+    let pen_x = pen0_x
+    for seg in shaped_segments {
+        for sg in seg {
+            let did_colr = false
+            if colr_opt is .Some(colr) {
+                if lookup_colr_base_idx(colr, sg.gid) is .Some(bix) {
+                    did_colr = true
+                    let fl = colr.first_layer[bix].to_u64()
+                    let nl = colr.num_layers[bix].to_u64()
+                    for k in 0..nl {
+                        if fl + k < colr.layers.len() {
+                            let lp = colr.layers[fl + k]
+                            let lsegs: Vec<Seg2D> = []
+                            append_glyph_segments(
+                                ttf, loca_tbl.0, loca_tbl.1, loc_fmt, glyf_tbl.0, glyf_tbl.1,
+                                num_glyphs, lp.layer_gid, pen_x, baseline_y, scale, scale, 0, mut lsegs,
+                            )
+                            push_or_merge_batch(mut batches, lp.rgb, lp.alpha, move lsegs)
+                        }
+                    }
+                }
+            }
+            if !did_colr {
+                let gsegs: Vec<Seg2D> = []
+                append_glyph_segments(
+                    ttf, loca_tbl.0, loca_tbl.1, loc_fmt, glyf_tbl.0, glyf_tbl.1,
+                    num_glyphs, sg.gid, pen_x, baseline_y, scale, scale, 0, mut gsegs,
+                )
+                push_or_merge_batch(mut batches, fg_rgb, 255u8, move gsegs)
+            }
+            pen_x += sg.advance.to_f64() * scale
+        }
+    }
+
+    let npix = img_w.to_u64() * img_h.to_u64()
+    let bg_r = ((bg_rgb >> 16) & 0xFF).to_u8()
+    let bg_g = ((bg_rgb >> 8) & 0xFF).to_u8()
+    let bg_b = (bg_rgb & 0xFF).to_u8()
+    let rgba: Vec<u8> = Vec.with_capacity(npix * 4)
+    for _ in 0..npix {
+        rgba.push(bg_r)
+        rgba.push(bg_g)
+        rgba.push(bg_b)
+        rgba.push(255u8)
+    }
+    let rgba_mut = rgba.slice_mut(0, npix * 4)
+    for b in batches {
+        composite_batch_onto_rgba(mut rgba_mut, img_w, img_h, b.segs, b.rgb, b.alpha)
+    }
+
+    .Some(bglyph.platform.RenderedBitmap {
+        width: img_w,
+        height: img_h,
+        rgba: move rgba,
     })
 }

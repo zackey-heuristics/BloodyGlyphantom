@@ -286,8 +286,28 @@ json.dump(doc, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 PY_SHAPER_PROJ
 "$BGLYPH_BIN" build "$SHAPER_PROJ/project.json" --format ttf,woff2 --out "$SHAPER_PROJ/dist" --json > "$WORK_TMP/shaper_build.json"
 
+# Schema v3 3-mode Multi-Segment Composition CLI E2E (slices, overlay, reveal, zoom crop, custom keyhole suite)
+COMP_DIST="$WORK_TMP/comp_dist"
+for SAMPLE_PAIR in "01-slices:slices" "02-overlay:overlay" "03-reveal:reveal" "04-etch:etch" "05-custom-keyhole:keyhole"; do
+    S_FILE="${SAMPLE_PAIR%%:*}"
+    S_SLUG="${SAMPLE_PAIR##*:}"
+    "$BGLYPH_BIN" validate "$ROOT_DIR/examples/$S_FILE.json" --json > "$WORK_TMP/comp_val_$S_SLUG.json"
+    "$BGLYPH_BIN" inspect "$ROOT_DIR/examples/$S_FILE.json" --json > "$WORK_TMP/comp_ins_$S_SLUG.json"
+    "$BGLYPH_BIN" build "$ROOT_DIR/examples/$S_FILE.json" --format ttf,woff2 --out "$COMP_DIST/$S_SLUG" --json > "$WORK_TMP/comp_bld_$S_SLUG.json"
+    "$BGLYPH_BIN" verify "$ROOT_DIR/examples/$S_FILE.json" --out "$COMP_DIST/$S_SLUG" --json > "$WORK_TMP/comp_ver_$S_SLUG.json"
+done
+"$BGLYPH_BIN" preview "$ROOT_DIR/examples/03-reveal.json" --text "最後の通報" --run-mode natural --size 128 --bg light --out "$WORK_TMP/comp_rev_natural.png" --json > "$WORK_TMP/comp_pv_nat.json"
+"$BGLYPH_BIN" preview "$ROOT_DIR/examples/03-reveal.json" --text "最後の通報" --segments-json '["最後","の","通報"]' --size 128 --bg light --out "$WORK_TMP/comp_rev_split.png" --json > "$WORK_TMP/comp_pv_split.json"
+"$BGLYPH_BIN" preview "$ROOT_DIR/examples/03-reveal.json" --text "最後を通報" --segments-json '["最後","を","通報"]' --zoom-rule 03-reveal --zoom-em-px 2560 --out "$WORK_TMP/comp_rev_control.png" --json > "$WORK_TMP/comp_pv_ctrl.json"
+MISMATCH_RC=0
+"$BGLYPH_BIN" preview "$ROOT_DIR/examples/03-reveal.json" --text "最後の通報" --segments-json '["最後","通報"]' --out "$WORK_TMP/comp_bad.png" --json > "$WORK_TMP/comp_pv_bad.json" 2>/dev/null || MISMATCH_RC=$?
+if [ "$MISMATCH_RC" -ne 2 ]; then
+    echo "ERROR: Expected exit code 2 on mismatched --segments-json, got $MISMATCH_RC" >&2
+    exit 1
+fi
+
 if command -v node >/dev/null 2>&1; then
-    node - "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$WORK_TMP" "$PROJ_DIR" "$SHAPER_PROJ/dist" << 'NODE_EOF'
+    node - "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$WORK_TMP" "$PROJ_DIR" "$SHAPER_PROJ/dist" "$COMP_DIST" << 'NODE_EOF'
 const fs = require("fs");
 const crypto = require("crypto");
 const BgatUnlocker = require(process.argv[2]);
@@ -295,6 +315,7 @@ const BglyphShaper = require(process.argv[3]);
 const work = process.argv[4];
 const proj = process.argv[5];
 const shaperDist = process.argv[6];
+const compDist = process.argv[7];
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 (async () => {
   const wavSha = sha(fs.readFileSync(proj + "/assets/attachments/call.wav"));
@@ -342,6 +363,14 @@ const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
   const fullSvg = shaperW2.renderToSVGString(sampleLine);
   if (!fullSvg.startsWith("<svg ") || !fullSvg.includes("<path d=\"M")) {
     throw new Error("renderToSVGString produced invalid SVG");
+  }
+
+  // Verify bglyph-shaper.js COLR v0 / CPAL v0 color layer rendering on 03-reveal WOFF2
+  const revFont = await BglyphShaper.loadFont(new Uint8Array(fs.readFileSync(`${compDist}/reveal/CompositionReveal.woff2`)));
+  if (!revFont.hasColrV0) throw new Error("Expected hasColrV0=true on CompositionReveal.woff2");
+  const revSvg = revFont.renderToSVGString("最後の通報");
+  if (!revSvg.includes('fill="#FFFFFF"')) {
+    throw new Error("Expected COLR v0 #FFFFFF layer path in CompositionReveal.woff2 SVG");
   }
 })();
 NODE_EOF
@@ -450,6 +479,21 @@ v2_b = load_ok("v2_build.json")
 assert v2_b["data"]["bgatVersion"] == 2
 v2_v = load_ok("v2_verify.json")
 assert v2_v["data"]["attachmentsVerified"] is True
+
+for slug in ("slices", "overlay", "reveal", "etch", "keyhole"):
+    load_ok(f"comp_val_{slug}.json")
+    load_ok(f"comp_ins_{slug}.json")
+    load_ok(f"comp_bld_{slug}.json")
+    cv = load_ok(f"comp_ver_{slug}.json")
+    assert len(cv["data"]["compositionChecks"]) >= 1
+    assert all(c["renderedEffectVerified"] is True for c in cv["data"]["compositionChecks"])
+load_ok("comp_pv_nat.json")
+pv_sp = load_ok("comp_pv_split.json")
+assert pv_sp["data"]["runMode"] == "split" and len(pv_sp["data"]["segmentShaping"]) == 3
+pv_zc = load_ok("comp_pv_ctrl.json")
+assert pv_zc["data"]["zoom"]["emPx"] == 2560
+pv_bad = load_ok("comp_pv_bad.json", expected_code=2)
+assert any(d["code"] == "SEGMENT_TEXT_MISMATCH" for d in pv_bad["diagnostics"])
 
 backend = vd["rendererBackend"]
 in_proc = vd["inProcessPreview"]
@@ -578,7 +622,10 @@ cp "$ROOT_DIR"/BloodyGlyphantom-Logo-Kit/*.svg "$PKG_ROOT/BloodyGlyphantom-Logo-
 mkdir -p "$PKG_ROOT/docs"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.md" "$PKG_ROOT/docs/"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.ja.md" "$PKG_ROOT/docs/"
-mkdir -p "$PKG_ROOT/examples/browser-unlocker"
+mkdir -p "$PKG_ROOT/examples/browser-unlocker" "$PKG_ROOT/examples/assets" "$PKG_ROOT/examples/composition-browser"
+cp "$ROOT_DIR"/examples/0*.json "$PKG_ROOT/examples/"
+cp "$ROOT_DIR/examples/assets/031.png" "$ROOT_DIR/examples/assets/tape.png" "$ROOT_DIR/examples/assets/keyhole.png" "$ROOT_DIR/examples/assets/OFL.txt" "$PKG_ROOT/examples/assets/"
+cp "$ROOT_DIR/examples/composition-browser/index.html" "$PKG_ROOT/examples/composition-browser/"
 cp "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/favicon.svg" "$PKG_ROOT/examples/browser-unlocker/"
