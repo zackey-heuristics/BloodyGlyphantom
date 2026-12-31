@@ -726,6 +726,7 @@ test "compatibility, segment conflicts & equivalence sharing, Schema v1/v2/v3 fa
                     patch: bglyph.collab.RulePatch {
                         enabled: .None,
                         input: .None,
+                        also_inputs: .None,
                         output: .Some(.Image {
                             path: "assets/keyhole.png",
                             threshold: 128,
@@ -846,7 +847,7 @@ test "compatibility, segment conflicts & equivalence sharing, Schema v1/v2/v3 fa
         // Suggesting segments must NOT clobber existing rule segments until ApplySuggestedRuleSegments is clicked!
         bglyph.gui.gui_update(mut gs, .SelectRule { index: 0 }, mut cmds) // custom-slices ["地下室", "の", "扉"] with weights [40, 20, 40]
         bglyph.gui.gui_update(mut gs, .SuggestRuleSegments, mut cmds)
-        assert gs.suggested_segments_preview.is_some()
+        assert bglyph.gui.current_split_suggestion(gs).is_some()
         if gs.project.rules[0].output is .Image { composition: .Some(.Slices { weights, .. }), .. } {
             assert weights.is_some()
         } else {

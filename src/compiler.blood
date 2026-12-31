@@ -25,6 +25,8 @@ pub struct PlannedLogicalRuleSummary {
     /// The same for every output: `standard`, `slices`, `overlay`, or `reveal`.
     pub drawing_mode: str
     pub input: str
+    /// Position of `input` among the words of its rule.
+    pub word_index: u64
     pub total_orig_advance_units: i32
     pub total_effective_advance_units: i32
     pub appended_glyph_ids: Vec<u16>
@@ -55,6 +57,7 @@ pub fn write_planned_rule_summary_json(mut w: std.json.Writer, s: view PlannedLo
         w.field_str("compositionMode", s.composition_mode)
         w.field_str("drawingMode", s.drawing_mode)
         w.field_str("input", s.input)
+        if s.word_index > 0 { w.field_u64("wordIndex", s.word_index) }
         w.field_i64("totalOrigAdvanceUnits", s.total_orig_advance_units.to_i64())
         w.field_i64("totalEffectiveAdvanceUnits", s.total_effective_advance_units.to_i64())
         w.key("appendedGlyphIds")
@@ -509,6 +512,339 @@ priv fn cluster_script_bucket(cluster: str) -> u8 {
         return 6
     }
     6
+}
+
+/// Whether the words can be split like this in one rule: a part that occurs in several words has to
+/// do the same in each, and the parts of one word must not swallow those of another.
+pub fn splits_fit(words: view Vec<Vec<str>>, mode: str) -> bool {
+    let role_of: Map<str, str> = Map.new()
+    for w in 0..words.len() {
+        let n = words[w].len()
+        for i in 0..n {
+            let role = match mode {
+                "slices" => "$i/$n",
+                "overlay" => "$i",
+                // The drawing hangs on the last part, at a place that depends on the text before it
+                _ => if i + 1 == n { "last $w" } else { "before" },
+            }
+            let part = words[w][i].clone()
+            if (try role_of.get(part.clone())).ok() is .Some(other) && other != role { return false }
+            role_of.insert(part, role)
+        }
+    }
+    find_swallowed_words(words).is_empty()
+}
+
+/// A word that is not drawn as it is split, because shaping takes the longest part that matches at
+/// each place, and that is `part` of the word `by`.
+@derive(Eq, Show)
+priv struct SwallowedWord {
+    word: u64
+    by: u64
+    part: str
+}
+
+priv fn find_swallowed_words(words: view Vec<Vec<str>>) -> Vec<SwallowedWord> {
+    let out: Vec<SwallowedWord> = []
+    let owner: Map<str, u64> = Map.new()
+    let longest: u64 = 0
+    for w in 0..words.len() {
+        for part in words[w] {
+            longest = std.num.max<u64>(longest, part.len())
+            if !owner.contains(part) { owner.insert(part.clone(), w) }
+        }
+    }
+    for w in 0..words.len() {
+        let whole = std.text.join(words[w].clone(), "")
+        let at: u64 = 0
+        let found = false
+        for part in words[w] {
+            let end = std.num.min<u64>(at + longest, whole.len())
+            while end > at + part.len() && !found {
+                if whole.is_char_boundary(end) {
+                    let longer: str = whole[at..end]
+                    if (try owner.get(longer)).ok() is .Some(by) {
+                        out.push(SwallowedWord { word: w, by, part: longer.clone() })
+                        found = true
+                    }
+                }
+                end -= 1
+            }
+            if found { break }
+            at += part.len()
+        }
+    }
+    out
+}
+
+/// How many of the other words cannot be in one rule with a word split into `parts`. Stops at `limit`.
+priv fn count_split_clashes(parts: view Vec<str>, mode: str, others: view Vec<Vec<str>>, limit: u64) -> u64 {
+    let n: u64 = 0
+    let pair: Vec<Vec<str>> = [parts.to_owned(), []]
+    for other in others {
+        if n >= limit { break }
+        pair[1] = other.clone()
+        if !splits_fit(pair, mode) { n += 1 }
+    }
+    n
+}
+
+/// Splits `input` for `mode` so that it goes together with the other words of its rule, which are
+/// already split. When no split goes with all of them, it is one that goes with as many as possible,
+/// so that a word that cannot be used does not spoil the others.
+pub fn suggest_segments_beside(input: str, mode: str, others: view Vec<Vec<str>>) -> Vec<str> {
+    let usual = suggest_composition_segments(input.clone(), mode)
+    if usual.len() < 2 || others.is_empty() { return usual }
+    let fewest = count_split_clashes(usual, mode, others, others.len())
+    if fewest == 0 { return usual }
+
+    let clusters = split_atomic_clusters(input)
+    let n = clusters.len()
+    if n > 24 { return usual }
+    let best = usual.clone()
+    let best_cost: u64 = 0
+    for c1 in 1..n {
+        // `c2 == n` stands for two parts
+        for c2 in (c1 + 1)..(n + 1) {
+            if mode == "overlay" && c2 < n { continue }
+            let sizes: Vec<u64> = if c2 == n { [c1, n - c1] } else { [c1, c2 - c1, n - c2] }
+            // Even parts first, of the usual number, and none so short that it turns up in other text
+            let cost: u64 = if sizes.len() == usual.len() { 0 } else { 2 }
+            for sz in sizes {
+                let off = if sz * sizes.len() > n { sz * sizes.len() - n } else { n - sz * sizes.len() }
+                cost += off + (if sz == 1 { 3u64 } else { 0u64 })
+            }
+            if fewest == 0 && best_cost <= cost { continue }
+            let parts: Vec<str> = [
+                std.text.join(clusters[0..c1].to_vec(), ""),
+                std.text.join(clusters[c1..c2].to_vec(), ""),
+            ]
+            if c2 < n { parts.push(std.text.join(clusters[c2..n].to_vec(), "")) }
+            let clashes = count_split_clashes(parts, mode, others, fewest + 1)
+            if clashes < fewest || (clashes == fewest && cost < best_cost) {
+                fewest = clashes
+                best_cost = cost
+                best = parts
+            }
+        }
+    }
+    best
+}
+
+/// The recommended splits for all words of a rule after a look at word `at`, which are split like `now`.
+/// Only that word changes if this is enough; otherwise all of them are split anew, if that makes them go
+/// together. Whether they do is for `splits_fit` to say.
+pub fn suggest_splits_together(now: view Vec<Vec<str>>, at: u64, mode: str) -> Vec<Vec<str>> {
+    let one: Vec<Vec<str>> = now.to_owned()
+    if at >= now.len() { return one }
+    let others: Vec<Vec<str>> = []
+    for k in 0..now.len() { if k != at { others.push(now[k].clone()) } }
+    one[at] = suggest_segments_beside(std.text.join(now[at].clone(), ""), mode, others)
+    if now.len() < 2 || splits_fit(one, mode) { return one }
+
+    // Short words can be split in few ways, so they choose before long ones
+    let order: Vec<(u64, u64)> = []
+    for k in 0..now.len() { order.push((split_atomic_clusters(std.text.join(now[k].clone(), "")).len(), k)) }
+    order.sort()
+    let all: Vec<Vec<str>> = now.to_owned()
+    let done: Vec<Vec<str>> = []
+    for (_, k) in order {
+        let parts = suggest_segments_beside(std.text.join(now[k].clone(), ""), mode, done)
+        done.push(parts.clone())
+        all[k] = parts
+    }
+    if splits_fit(all, mode) { all } else { one }
+}
+
+/// Reports words of one rule that cannot be typed because another word of it is split so that its
+/// part reacts first.
+priv fn check_words_apart(words: view Vec<bglyph.model.Rule>, field_base: str, lang: bglyph.i18n.Lang, mut diags: Vec<bglyph.model.Diagnostic>) {
+    if words.len() < 2 || !bglyph.model.rule_output_has_composition(words[0].output) { return }
+    let seen: Set<str> = Set.new()
+    let index: Vec<u64> = []
+    let parts: Vec<Vec<str>> = []
+    for k in 0..words.len() {
+        // A word listed twice is ignored the second time
+        if !seen.insert(words[k].input.clone()) { continue }
+        if words[k].output.composition_view() is .Some(c) {
+            index.push(k)
+            parts.push(c.segments_view().to_owned())
+        }
+    }
+    for s in find_swallowed_words(parts) {
+        let k = index[s.word]
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "SEGMENT_CONFLICT",
+            rule_id: words[k].id.clone(),
+            field: bglyph.model.word_field(field_base, k),
+            message: bglyph.i18n.fmt(lang, "diag.word_swallowed", [words[k].input.clone(), words[index[s.by]].input.clone(), s.part.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.word_segment_conflict.fix"),
+        })
+    }
+}
+
+/// How each word of the rule is split, or an empty list for a rule drawn as a whole.
+pub fn segments_of_words(r: view bglyph.model.Rule) -> Vec<Vec<str>> {
+    let .Some(comp) = r.output.composition_view() else { return [] }
+    let mode = comp.mode_str()
+    let out: Vec<Vec<str>> = [comp.segments_view().to_owned()]
+    let fixed: Vec<Vec<str>> = [comp.segments_view().to_owned()]
+    // Short words can be split in few ways, so they choose before long ones
+    let open: Vec<(u64, u64)> = []
+    for i in 0..r.also_inputs.len() {
+        if r.also_inputs[i].segments is .Some(s) {
+            out.push(s.clone())
+            fixed.push(s.clone())
+        } else {
+            out.push([])
+            open.push((split_atomic_clusters(r.also_inputs[i].input.clone()).len(), i))
+        }
+    }
+    open.sort()
+    for (_, i) in open {
+        let s = suggest_segments_beside(r.also_inputs[i].input.clone(), mode, fixed)
+        fixed.push(s.clone())
+        out[i + 1] = s
+    }
+    out
+}
+
+/// The rule's composition as word `k` is drawn with it.
+priv fn composition_for_word(r: view bglyph.model.Rule, k: u64, segs: view Vec<str>) -> Option<bglyph.model.Composition> {
+    let .Some(comp) = r.output.composition_view() else { return .None }
+    if k == 0 || k > r.also_inputs.len() { return .Some(comp.clone()) }
+    let .Some(a) = r.also_inputs.get_view(k - 1) else { return .None }
+    .Some(match comp {
+        .Slices { extra_json, .. } => .Slices { segments: segs.to_owned(), weights: a.weights.clone(), extra_json: extra_json.clone() },
+        .Overlay { algorithm, seed, polarity, width_em, extra_json, .. } => .Overlay {
+            segments: segs.to_owned(), algorithm, seed, polarity, width_em, extra_json: extra_json.clone(),
+        },
+        .Reveal { center_em, width_em, ink_color, extra_json, .. } => .Reveal {
+            segments: segs.to_owned(),
+            advance_adjust_em: if a.advance_adjust_em is .Some(adv) { adv.clone() } else { Vec.filled(segs.len(), bglyph.model.FiniteF64.from_f64(0.0)) },
+            center_em: if a.center_em is .Some(c) { [c.x, c.y] } else { center_em },
+            width_em: a.width_em ?? width_em,
+            ink_color: ink_color.clone(),
+            extra_json: extra_json.clone(),
+        },
+    })
+}
+
+/// The rule as if each of its words had a rule of its own, in the order of the words.
+pub fn words_as_rules(r: view bglyph.model.Rule) -> Vec<bglyph.model.Rule> {
+    let segs = if r.also_inputs.is_empty() { [] } else { segments_of_words(r) }
+    let out: Vec<bglyph.model.Rule> = Vec.with_capacity(r.word_count())
+    for k in 0..r.word_count() {
+        let output = if k == 0 || segs.is_empty() { r.output.clone() } else { r.output.with_composition(composition_for_word(r, k, segs[k])) }
+        out.push(bglyph.model.Rule {
+            id: r.id.clone(),
+            enabled: r.enabled,
+            input: r.word(k),
+            output,
+            extra_json: r.extra_json.clone(),
+        })
+    }
+    out
+}
+
+/// A word of a rule together with the way the output is drawn over it.
+@derive(Eq, Show)
+pub struct RuleWord {
+    pub text: str
+    pub composition: Option<bglyph.model.Composition>
+    /// Fields of the word that this version does not know.
+    pub extra_json: Vec<(str, str)>
+}
+
+pub fn list_words(r: view bglyph.model.Rule) -> Vec<RuleWord> {
+    let out: Vec<RuleWord> = Vec.with_capacity(r.word_count())
+    let ones = words_as_rules(r)
+    for k in 0..ones.len() {
+        out.push(RuleWord {
+            text: ones[k].input.clone(),
+            composition: ones[k].output.composition_view().to_owned(),
+            extra_json: if k == 0 { [] } else { r.also_inputs[k - 1].extra_json.clone() },
+        })
+    }
+    out
+}
+
+/// Replaces the words of the rule; there has to be at least one. What the words share about the drawing
+/// is taken from the first.
+pub fn store_words(mut r: bglyph.model.Rule, words: view Vec<RuleWord>) {
+    if words.is_empty() { return }
+    r.input = words[0].text.clone()
+    r.output = r.output.with_composition(words[0].composition.clone())
+    r.also_inputs = []
+    for k in 1..words.len() {
+        let a = bglyph.model.AlsoInput { input: words[k].text.clone(), extra_json: words[k].extra_json.clone() }
+        match words[k].composition {
+            .None => {},
+            .Some(.Slices { segments, weights, .. }) => {
+                a.segments = .Some(segments.clone())
+                a.weights = weights.clone()
+            },
+            .Some(.Overlay { segments, .. }) => { a.segments = .Some(segments.clone()) },
+            .Some(.Reveal { segments, advance_adjust_em, center_em, width_em, .. }) => {
+                a.segments = .Some(segments.clone())
+                a.advance_adjust_em = .Some(advance_adjust_em.clone())
+                a.center_em = .Some(bglyph.model.EmPoint { x: center_em[0], y: center_em[1] })
+                a.width_em = .Some(width_em)
+            },
+        }
+        r.also_inputs.push(move a)
+    }
+}
+
+/// `comp` with the settings all words of a rule share taken from `from`, which has the same mode.
+pub fn with_shared_settings(comp: view bglyph.model.Composition, from: view bglyph.model.Composition) -> bglyph.model.Composition {
+    match comp {
+        .Slices { segments, weights, extra_json } => .Slices {
+            segments: segments.clone(),
+            weights: weights.clone(),
+            extra_json: if from is .Slices { extra_json: ex, .. } { ex.clone() } else { extra_json.clone() },
+        },
+        .Overlay { segments, .. } => {
+            let .Overlay { algorithm, seed, polarity, width_em, extra_json, .. } = from else { return comp.to_owned() }
+            .Overlay { segments: segments.clone(), algorithm, seed, polarity, width_em, extra_json: extra_json.clone() }
+        },
+        .Reveal { segments, advance_adjust_em, center_em, width_em, .. } => {
+            let .Reveal { ink_color, extra_json, .. } = from else { return comp.to_owned() }
+            .Reveal {
+                segments: segments.clone(),
+                advance_adjust_em: advance_adjust_em.clone(),
+                center_em,
+                width_em,
+                ink_color: ink_color.clone(),
+                extra_json: extra_json.clone(),
+            }
+        },
+    }
+}
+
+/// Word `k` of the rule as a rule of its own.
+pub fn word_as_rule(r: view bglyph.model.Rule, k: u64) -> bglyph.model.Rule {
+    if r.also_inputs.is_empty() { return r.to_owned() }
+    let all = words_as_rules(r)
+    all[std.num.min<u64>(k, all.len() - 1)].clone()
+}
+
+/// The rules with every word in a rule of its own, for code that looks at single words. Words a rule
+/// repeats are left out, as in the font.
+pub fn split_into_single_words(rules: [bglyph.model.Rule]) -> Vec<bglyph.model.Rule> {
+    let out: Vec<bglyph.model.Rule> = Vec.with_capacity(rules.len())
+    for r in rules {
+        if r.also_inputs.is_empty() {
+            out.push(r.clone())
+            continue
+        }
+        let known: Set<str> = Set.new()
+        for one in words_as_rules(r) {
+            if known.insert(one.input.clone()) { out.push(one.clone()) }
+        }
+    }
+    out
 }
 
 /// Proposes non-empty segment splits for `input` respecting atomic character clusters and natural
@@ -1053,6 +1389,8 @@ priv fn load_and_diagnose_base_font(
 @derive(Eq)
 priv struct ActiveTriggerPlan {
     rule_idx: u64
+    word_idx: u64
+    whole_word: bool
     rule_id: str
     input_str: str
     input_gids: Vec<u16>
@@ -1073,6 +1411,8 @@ priv enum SubstActionSpec {
 @derive(Eq)
 priv struct RegisteredUnit {
     rule_idx: u64
+    word_idx: u64
+    word: str
     rule_id: str
     is_composition: bool
     seg_str: str
@@ -1080,6 +1420,8 @@ priv struct RegisteredUnit {
     input_gids: Vec<u16>
     role_desc: str
     action: SubstActionSpec
+    /// The new glyph the text is first replaced with.
+    entry_gid: Option<u16>
     allocated_target_gids: Vec<u16>
 }
 
@@ -1277,6 +1619,9 @@ priv struct UnitRegistry {
     upem: u16
     rule_summaries: Vec<PlannedLogicalRuleSummary>
     active_logical_rule_count: u64
+    /// Which word of its rule is being registered, and that word.
+    word_idx: u64
+    word: str
 }
 
 priv fn new_unit_registry(num_glyphs: u16, upem: u16) -> UnitRegistry {
@@ -1295,7 +1640,27 @@ priv fn new_unit_registry(num_glyphs: u16, upem: u16) -> UnitRegistry {
         upem,
         rule_summaries: [],
         active_logical_rule_count: 0,
+        word_idx: 0,
+        word: "",
     }
+}
+
+/// The glyphs an earlier word of the same rule got for the same replacement, so that every further
+/// word costs one substitution and not another copy of the drawing.
+priv fn glyphs_of_other_word(reg: view UnitRegistry, rule_idx: u64, action: view SubstActionSpec) -> Option<(u16, Vec<u16>)> {
+    if reg.word_idx == 0 { return .None }
+    match action {
+        .ReplaceWithOutline { .. } | .ExpandToBaseGids { .. } | .ExpandToOutlines { .. } => {},
+        _ => return .None,
+    }
+    for back in 0..reg.units.len() {
+        let .Some(u) = reg.units.get_view(reg.units.len() - 1 - back) else { break }
+        if u.rule_idx != rule_idx { break }
+        if u.entry_gid is .Some(entry) && u.action == action {
+            return .Some((entry, u.allocated_target_gids.clone()))
+        }
+    }
+    .None
 }
 
 priv fn register_and_allocate_unit(
@@ -1349,6 +1714,17 @@ priv fn register_and_allocate_unit(
         if prev_same_rule {
             if eq_action {
                 return reg.units[prev_ix].allocated_target_gids.clone()
+            } else if reg.units[prev_ix].word_idx != reg.word_idx {
+                let other = reg.units[prev_ix].word.clone()
+                diags.push(bglyph.model.Diagnostic {
+                    severity: .Error,
+                    code: "SEGMENT_CONFLICT",
+                    rule_id: rule_id.clone(),
+                    field: field_path.clone(),
+                    message: bglyph.i18n.fmt(lang, "diag.word_segment_conflict", [seg_str.clone(), other, reg.word.clone()]),
+                    suggestion: bglyph.i18n.tr(lang, "diag.word_segment_conflict.fix"),
+                })
+                return []
             } else {
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Error,
@@ -1426,8 +1802,18 @@ priv fn register_and_allocate_unit(
 
     let seg_gids: Vec<u16> = if seg_gids_opt is .Some(gs) { gs.clone() } else { [] }
     let target_gids: Vec<u16> = []
+    let entry_gid: Option<u16> = .None
 
-    if allocate_gsub && !seg_gids.is_empty() {
+    if allocate_gsub && !seg_gids.is_empty() && glyphs_of_other_word(reg, rule_idx, action) is .Some(shared) {
+        entry_gid = .Some(shared.0)
+        target_gids = shared.1.clone()
+        rule_appended_ids.push(shared.0)
+        if seg_gids.len() >= 2 {
+            reg.multi_ligs.push(bglyph.ttf_minimal.LigRule { trigger_gids: seg_gids.clone(), target_gid: shared.0 })
+        } else {
+            reg.single_triggers.push((seg_gids[0], shared.0))
+        }
+    } else if allocate_gsub && !seg_gids.is_empty() {
         match action {
             .PreserveBase | .LightOpaque { .. } => {
                 target_gids = seg_gids.clone()
@@ -1442,6 +1828,7 @@ priv fn register_and_allocate_unit(
                     mut diags,
                 ) is .Some(fgid) {
                     rule_appended_ids.push(fgid)
+                    entry_gid = .Some(fgid)
                     target_gids.push(fgid)
                     if seg_gids.len() >= 2 {
                         reg.multi_ligs.push(bglyph.ttf_minimal.LigRule {
@@ -1463,6 +1850,7 @@ priv fn register_and_allocate_unit(
                     mut diags,
                 ) is .Some(mid_gid) {
                     rule_appended_ids.push(mid_gid)
+                    entry_gid = .Some(mid_gid)
                     target_gids = dst_gids.clone()
                     if seg_gids.len() >= 2 {
                         reg.multi_ligs.push(bglyph.ttf_minimal.LigRule {
@@ -1500,6 +1888,7 @@ priv fn register_and_allocate_unit(
                         rule_id.clone(), field_path.clone(), mut diags,
                     ) is .Some(mid_gid) {
                         rule_appended_ids.push(mid_gid)
+                        entry_gid = .Some(mid_gid)
                         if seg_gids.len() >= 2 {
                             reg.multi_ligs.push(bglyph.ttf_minimal.LigRule { trigger_gids: seg_gids.clone(), target_gid: mid_gid })
                         } else {
@@ -1619,6 +2008,8 @@ priv fn register_and_allocate_unit(
     if !(action is .PreserveBase) && !seg_gids.is_empty() {
         reg.active_triggers.push(ActiveTriggerPlan {
             rule_idx,
+            word_idx: reg.word_idx,
+            whole_word: !is_composition,
             rule_id: rule_id.clone(),
             input_str: seg_str.clone(),
             input_gids: seg_gids.clone(),
@@ -1626,6 +2017,9 @@ priv fn register_and_allocate_unit(
     }
     reg.units.push(RegisteredUnit {
         rule_idx,
+        word_idx: reg.word_idx,
+        word: reg.word.clone(),
+        entry_gid,
         rule_id: rule_id.clone(),
         is_composition,
         seg_str: seg_str.clone(),
@@ -1994,6 +2388,7 @@ priv fn empty_rule_summary(rule: view bglyph.model.Rule) -> PlannedLogicalRuleSu
         composition_mode: if has_mode_label { mode.clone() } else { "none" },
         drawing_mode: mode,
         input: rule.input.clone(),
+        word_index: 0,
         total_orig_advance_units: 0,
         total_effective_advance_units: 0,
         appended_glyph_ids: [],
@@ -2865,6 +3260,79 @@ priv fn check_reveal_ground(
     )
 }
 
+/// Whether an earlier word of the rule is the same. Reports it, since the word is then ignored.
+priv fn is_repeated_word(words: view Vec<bglyph.model.Rule>, k: u64, field_base: str, lang: bglyph.i18n.Lang, mut diags: Vec<bglyph.model.Diagnostic>) -> bool {
+    for j in 0..k {
+        if words[j].input != words[k].input { continue }
+        diags.push(bglyph.model.Diagnostic {
+            severity: .Warning,
+            code: "REPEATED_WORD",
+            rule_id: words[k].id.clone(),
+            field: bglyph.model.word_field(field_base, k),
+            message: bglyph.i18n.fmt(lang, "diag.repeated_word", [words[k].input.clone(), words[k].id.clone()]),
+            suggestion: "",
+        })
+        return true
+    }
+    false
+}
+
+/// Finishes the diagnostics of word `k`, which start at `from`; those of the whole rule start at
+/// `rule_from`. The checks see one word at a time, so what is wrong with the shared output comes up
+/// again for every word, and what is wrong with a word does not say which.
+priv fn settle_word_diagnostics(
+    mut diags: Vec<bglyph.model.Diagnostic>,
+    rule_from: u64,
+    from: u64,
+    field_base: str,
+    k: u64,
+    word: str,
+    lang: bglyph.i18n.Lang,
+) {
+    let kept: Vec<bglyph.model.Diagnostic> = []
+    for i in from..diags.len() {
+        let d = diags[i].clone()
+        let own_field = field_of_word(d.field, field_base, k)
+        let own = own_field.is_some()
+        if !own && k > 0 {
+            let known = false
+            for j in rule_from..from {
+                if diags[j].code == d.code && diags[j].message == d.message { known = true }
+            }
+            if known { continue }
+        }
+        d.field = own_field ?? d.field.clone()
+        if (own || k > 0) && !word.is_empty() && !d.message.contains(word) {
+            d.message = bglyph.i18n.fmt(lang, "diag.for_word", [d.message.clone(), word.clone()])
+        }
+        kept.push(d)
+    }
+    diags.truncate(from)
+    diags.append_move(move kept)
+}
+
+/// The JSON field of word `k` that `field`, written for a rule with one word, stands for. `.None`
+/// for a field all words share.
+priv fn field_of_word(field: str, field_base: str, k: u64) -> Option<str> {
+    if field == "$field_base.input" { return .Some(bglyph.model.word_field(field_base, k)) }
+    let comp = "$field_base.output.composition."
+    if !field.starts_with(comp) { return .None }
+    let rest: str = field[comp.len()..field.len()]
+    for key in ["segments", "weights", "advanceAdjustEm", "centerEm"] {
+        if rest.starts_with(key) {
+            return .Some(if k == 0 { field.clone() } else { "$field_base.alsoInputs[${k - 1}].$rest" })
+        }
+    }
+    .None
+}
+
+/// Counts a rule once, however many of its words were planned.
+priv fn count_rule_once(mut reg: UnitRegistry, before: u64) {
+    reg.active_logical_rule_count = std.num.min<u64>(reg.active_logical_rule_count, before + 1)
+    reg.word_idx = 0
+    reg.word = ""
+}
+
 /// Plans every rule of the project: what each input is replaced with, and the glyphs that needs.
 priv fn plan_rules_unified(
     project_dir: str,
@@ -2885,20 +3353,25 @@ priv fn plan_rules_unified(
             reg.rule_summaries.push(empty_rule_summary(rule))
             continue
         }
-        if !check_rule_input(rule, field_base, reg, lang, mut diags) { continue }
-        if base_opt is .Some(base) {
-            let cmap_view: Option<view Map<u32, u16>> = .Some(base.cmap)
-            let content = check_output_content(rule, field_base, cmap_view, lang, mut diags)
-            if rule.output.composition_view() is .Some(comp) {
-                plan_composed_rule(
-                    mut reg, mut cache, use_cache, project_dir, base, proj.font.base, i, rule, field_base, comp, content, lang, mut diags,
-                )
-            } else {
-                plan_standard_rule(mut reg, mut cache, use_cache, project_dir, base, i, rule, field_base, content, lang, mut diags)
-            }
-        } else {
-            register_rule_undrawn(mut reg, i, rule, field_base, .None, [], proj.font.base, .None, lang, mut diags)
+        if rule.also_inputs.is_empty() {
+            plan_word(mut reg, mut cache, use_cache, project_dir, base_opt, proj.font.base, i, rule, field_base, lang, mut diags)
+            continue
         }
+        let words = words_as_rules(rule)
+        let rule_from = diags.len()
+        let active_before = reg.active_logical_rule_count
+        for k in 0..words.len() {
+            if is_repeated_word(words, k, field_base, lang, mut diags) { continue }
+            let from = diags.len()
+            let summaries_from = reg.rule_summaries.len()
+            reg.word_idx = k
+            reg.word = words[k].input.clone()
+            plan_word(mut reg, mut cache, use_cache, project_dir, base_opt, proj.font.base, i, words[k], field_base, lang, mut diags)
+            for j in summaries_from..reg.rule_summaries.len() { reg.rule_summaries[j].word_index = k }
+            settle_word_diagnostics(mut diags, rule_from, from, field_base, k, words[k].input, lang)
+        }
+        check_words_apart(words, field_base, lang, mut diags)
+        count_rule_once(mut reg, active_before)
     }
 
     // Analyze prefix & suffix-prefix overlaps across all active substituted units in O(N * L)
@@ -2913,6 +3386,36 @@ priv fn plan_rules_unified(
         colr_specs: reg.colr_specs,
         rule_summaries: reg.rule_summaries,
         active_logical_rule_count: reg.active_logical_rule_count,
+    }
+}
+
+/// Plans a rule with a single word.
+priv fn plan_word(
+    mut reg: UnitRegistry,
+    mut cache: CompileCache,
+    use_cache: bool,
+    project_dir: str,
+    base_opt: Option<view bglyph.ttf_core.ParsedBaseFont>,
+    base_rel_path: str,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) needs { std.sys.Fs } {
+    if !check_rule_input(rule, field_base, reg, lang, mut diags) { return }
+    let .Some(base) = base_opt else {
+        register_rule_undrawn(mut reg, rule_idx, rule, field_base, .None, [], base_rel_path, .None, lang, mut diags)
+        return
+    }
+    let cmap_view: Option<view Map<u32, u16>> = .Some(base.cmap)
+    let content = check_output_content(rule, field_base, cmap_view, lang, mut diags)
+    if rule.output.composition_view() is .Some(comp) {
+        plan_composed_rule(
+            mut reg, mut cache, use_cache, project_dir, base, base_rel_path, rule_idx, rule, field_base, comp, content, lang, mut diags,
+        )
+    } else {
+        plan_standard_rule(mut reg, mut cache, use_cache, project_dir, base, rule_idx, rule, field_base, content, lang, mut diags)
     }
 }
 
@@ -3193,13 +3696,16 @@ priv fn analyze_overlapping_triggers(
         for b_ix in cands {
             let .Some(tb) = active_triggers.get_view(b_ix) else { continue }
             if ta.input_str == tb.input_str { continue }
+            // Words of one rule all turn into the same thing, whichever of them wins. Where their
+            // parts get in each other's way, `check_words_apart` has said so
+            if ta.rule_idx == tb.rule_idx && (ta.word_idx != tb.word_idx || (ta.whole_word && tb.whole_word)) { continue }
 
             if tb.input_str.starts_with(ta.input_str) {
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Warning,
                     code: "OVERLAPPING_TRIGGER_PREFIX",
                     rule_id: ta.rule_id.clone(),
-                    field: "rules[${ta.rule_idx}].input",
+                    field: bglyph.model.word_field("rules[${ta.rule_idx}]", ta.word_idx),
                     message: bglyph.i18n.fmt(lang, "diag.overlap_prefix", [
                         ta.input_str.clone(),
                         ta.rule_id.clone(),
@@ -3223,7 +3729,7 @@ priv fn analyze_overlapping_triggers(
                         severity: .Warning,
                         code: "OVERLAPPING_TRIGGER_CHAIN",
                         rule_id: ta.rule_id.clone(),
-                        field: "rules[${ta.rule_idx}].input",
+                        field: bglyph.model.word_field("rules[${ta.rule_idx}]", ta.word_idx),
                         message: bglyph.i18n.fmt(lang, "diag.overlap_chain", [
                             ta.input_str.clone(),
                             ta.rule_id.clone(),
@@ -3301,17 +3807,46 @@ priv fn validate_rules_light_in_memory(
         let field_base = "rules[$i]"
         check_rule_id(rule, field_base, mut seen_ids, lang, mut diags)
         if !rule.enabled { continue }
-        if !check_rule_input(rule, field_base, reg, lang, mut diags) { continue }
-        if base_summary is .Some(bs) {
-            register_rule_undrawn(
-                mut reg, i, rule, field_base, .Some(bs.cmap), bs.h_advances, bs.base_rel_path,
-                bs.colr_incompatible_reason.clone(), lang, mut diags,
-            )
-        } else {
-            register_rule_undrawn(mut reg, i, rule, field_base, .None, [], proj.font.base, .None, lang, mut diags)
+        if rule.also_inputs.is_empty() {
+            check_word_in_memory(mut reg, i, rule, field_base, base_summary, proj.font.base, lang, mut diags)
+            continue
         }
+        let words = words_as_rules(rule)
+        let rule_from = diags.len()
+        let active_before = reg.active_logical_rule_count
+        for k in 0..words.len() {
+            if is_repeated_word(words, k, field_base, lang, mut diags) { continue }
+            let from = diags.len()
+            reg.word_idx = k
+            reg.word = words[k].input.clone()
+            check_word_in_memory(mut reg, i, words[k], field_base, base_summary, proj.font.base, lang, mut diags)
+            settle_word_diagnostics(mut diags, rule_from, from, field_base, k, words[k].input, lang)
+        }
+        check_words_apart(words, field_base, lang, mut diags)
+        count_rule_once(mut reg, active_before)
     }
     analyze_overlapping_triggers(reg.active_triggers, lang, mut diags)
+}
+
+priv fn check_word_in_memory(
+    mut reg: UnitRegistry,
+    rule_idx: u64,
+    rule: view bglyph.model.Rule,
+    field_base: str,
+    base_summary: Option<view LightBaseSummary>,
+    base_rel_path: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) {
+    if !check_rule_input(rule, field_base, reg, lang, mut diags) { return }
+    if base_summary is .Some(bs) {
+        register_rule_undrawn(
+            mut reg, rule_idx, rule, field_base, .Some(bs.cmap), bs.h_advances, bs.base_rel_path,
+            bs.colr_incompatible_reason.clone(), lang, mut diags,
+        )
+    } else {
+        register_rule_undrawn(mut reg, rule_idx, rule, field_base, .None, [], base_rel_path, .None, lang, mut diags)
+    }
 }
 
 /// Zero-I/O structural validation of `proj.attachments` (IDs, stored filenames, NFC/case collisions,

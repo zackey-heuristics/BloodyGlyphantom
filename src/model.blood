@@ -1,7 +1,7 @@
 namespace bglyph.model
 
 /// Newest `schemaVersion` this build reads and writes.
-pub const MAX_SCHEMA_VERSION: u64 = 4
+pub const MAX_SCHEMA_VERSION: u64 = 5
 
 @derive(Copy, Eq, Show)
 pub enum Severity {
@@ -207,13 +207,80 @@ pub fn RuleOutput.overlay_algorithm(o: view RuleOutput) -> Option<OverlayAlgorit
     }
 }
 
+@derive(Eq, Show, Copy)
+pub struct EmPoint {
+    pub x: FiniteF64
+    pub y: FiniteF64
+}
+
+/// Another word that turns into the output of its rule. Holds only what depends on the word itself;
+/// everything else about the drawing is the rule's and the same for all of its words.
+@derive(Eq, Show)
+pub struct AlsoInput {
+    pub input: str
+    /// Where the word is split. Omitted, the compiler chooses.
+    pub segments: Option<Vec<str>> = .None
+    /// Widths of the slices.
+    pub weights: Option<Vec<FiniteF64>> = .None
+    /// Spacing after each segment of a hidden drawing. Omitted, there is none.
+    pub advance_adjust_em: Option<Vec<FiniteF64>> = .None
+    /// Where a hidden drawing sits in this word; it needs one, since the words differ in length.
+    pub center_em: Option<EmPoint> = .None
+    /// How wide the hidden drawing is in this word. Omitted, as in the first word.
+    pub width_em: Option<FiniteF64> = .None
+    pub extra_json: Vec<(str, str)> = []
+}
+
+/// What one or more words turn into.
 @derive(Eq, Show)
 pub struct Rule {
     pub id: str
     pub enabled: bool
+    /// The first word. The others are in `also_inputs`.
     pub input: str
+    pub also_inputs: Vec<AlsoInput> = []
     pub output: RuleOutput
     pub extra_json: Vec<(str, str)>
+}
+
+pub fn Rule.word_count(r: view Rule) -> u64 {
+    1 + r.also_inputs.len()
+}
+
+/// Word `k` of the rule, or an empty text when there are not that many.
+pub fn Rule.word(r: view Rule, k: u64) -> str {
+    if k == 0 {
+        r.input.clone()
+    } else if k <= r.also_inputs.len() {
+        r.also_inputs[k - 1].input.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn Rule.words(r: view Rule) -> Vec<str> {
+    let out: Vec<str> = [r.input.clone()]
+    for a in r.also_inputs { out.push(a.input.clone()) }
+    out
+}
+
+/// The JSON field of word `k` in the rule at `field_base`.
+pub fn word_field(field_base: str, k: u64) -> str {
+    if k == 0 { "$field_base.input" } else { "$field_base.alsoInputs[${k - 1}].input" }
+}
+
+/// Which word of its rule a diagnostic's field belongs to; `0` for the first word and for fields all
+/// words share.
+pub fn word_of_field(field: str) -> u64 {
+    let key = ".alsoInputs["
+    let .Some(at) = (try field.find(key)).ok() else { return 0 }
+    let n: u64 = 0
+    let i = at + key.len()
+    while i < field.len() && field.byte(i) >= '0' && field.byte(i) <= '9' {
+        n = n * 10 + (field.byte(i) - '0').to_u64()
+        i += 1
+    }
+    n + 1
 }
 
 @derive(Eq, Show)
@@ -555,6 +622,134 @@ priv fn reject_foreign_composition_keys(
     .Ok(())
 }
 
+/// Reads the parts a word is split into.
+priv fn parse_segments(
+    segs_v: view std.json.Value,
+    mode_s: str,
+    rule_id: str,
+    field_prefix: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<str>, Diagnostic> {
+    if !segs_v.is_array() {
+        return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments", rule_id.clone(), "expected non-empty array of strings"])))
+    }
+    if segs_v.len() < 2 {
+        return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments", rule_id.clone(), "requires at least 2 segments"])))
+    }
+    if mode_s == "overlay" && segs_v.len() != 2 {
+        return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments", rule_id.clone(), "overlay mode requires exactly 2 segments"])))
+    }
+
+    let segments: Vec<str> = Vec.with_capacity(segs_v.len())
+    for i in 0..segs_v.len() {
+        let .Some(sv) = segs_v.at_view(i) else { continue }
+        let .Some(ss) = sv.as_str() else {
+            return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments[$i]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments[$i]", rule_id.clone(), "expected string"])))
+        }
+        if ss.is_empty() {
+            return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments[$i]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments[$i]", rule_id.clone(), "segment must not be empty"])))
+        }
+        if ss.contains("\n") || ss.contains("\r") {
+            return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments[$i]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments[$i]", rule_id.clone(), "segment must not contain line breaks"])))
+        }
+        segments.push(ss)
+    }
+    .Ok(segments)
+}
+
+priv fn parse_weights(
+    wv: view std.json.Value,
+    segment_count: u64,
+    rule_id: str,
+    field_prefix: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<FiniteF64>, Diagnostic> {
+    if !wv.is_array() || wv.len() != segment_count {
+        return .Err(err_diag("INVALID_COMPOSITION_WEIGHTS", rule_id, "$field_prefix.weights", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights", rule_id.clone(), "must be an array of positive numbers matching segments.length"])))
+    }
+    let ws: Vec<FiniteF64> = Vec.with_capacity(wv.len())
+    for wi in 0..wv.len() {
+        let .Some(item) = wv.at_view(wi) else { continue }
+        let .Some(wf) = item.as_f64() else {
+            return .Err(err_diag("INVALID_COMPOSITION_WEIGHTS", rule_id, "$field_prefix.weights[$wi]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights[$wi]", rule_id.clone(), "expected finite positive number"])))
+        }
+        if !(wf > 0.0) || wf > 1000000.0 {
+            return .Err(err_diag("INVALID_COMPOSITION_WEIGHTS", rule_id, "$field_prefix.weights[$wi]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights[$wi]", rule_id.clone(), "weight must be > 0 and <= 1000000"])))
+        }
+        ws.push(FiniteF64.from_f64(wf))
+    }
+    .Ok(ws)
+}
+
+priv fn parse_advances(
+    adv_v: view std.json.Value,
+    segment_count: u64,
+    rule_id: str,
+    field_prefix: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<FiniteF64>, Diagnostic> {
+    if !adv_v.is_array() || adv_v.len() != segment_count {
+        return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm", rule_id.clone(), "must be an array of numbers with length equal to segments.length"])))
+    }
+    let advs: Vec<FiniteF64> = Vec.with_capacity(adv_v.len())
+    for ai in 0..adv_v.len() {
+        let .Some(av) = adv_v.at_view(ai) else { continue }
+        let .Some(af) = av.as_f64() else {
+            return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm[$ai]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm[$ai]", rule_id.clone(), "expected finite number"])))
+        }
+        if af < -8.0 || af > 8.0 {
+            return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm[$ai]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm[$ai]", rule_id.clone(), "must be within -8.0..8.0 em"])))
+        }
+        if ai + 1 == adv_v.len() && af != 0.0 {
+            return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm[$ai]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm[$ai]", rule_id.clone(), "final segment advanceAdjustEm must be 0"])))
+        }
+        advs.push(FiniteF64.from_f64(af))
+    }
+    .Ok(advs)
+}
+
+priv fn parse_center(
+    cen_v: view std.json.Value,
+    rule_id: str,
+    field_prefix: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<[FiniteF64; 2], Diagnostic> {
+    if !cen_v.is_array() || cen_v.len() != 2 {
+        return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm", rule_id.clone(), "expected [xEm, yEm] array of 2 numbers"])))
+    }
+    let .Some(cx_v) = cen_v.at_view(0) else {
+        return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[0]", "missing xEm"))
+    }
+    let .Some(cy_v) = cen_v.at_view(1) else {
+        return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[1]", "missing yEm"))
+    }
+    let .Some(cx_f) = cx_v.as_f64() else {
+        return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[0]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm[0]", rule_id.clone(), "expected finite number"])))
+    }
+    let .Some(cy_f) = cy_v.as_f64() else {
+        return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[1]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm[1]", rule_id.clone(), "expected finite number"])))
+    }
+    if cx_f < -16.0 || cx_f > 64.0 || cy_f < -16.0 || cy_f > 16.0 {
+        return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm", rule_id.clone(), "coordinates out of bounds (-16..64 em X, -16..16 em Y)"])))
+    }
+    .Ok([FiniteF64.from_f64(cx_f), FiniteF64.from_f64(cy_f)])
+}
+
+priv fn parse_reveal_width(
+    we_v: view std.json.Value,
+    rule_id: str,
+    field_prefix: str,
+    lang: bglyph.i18n.Lang,
+) -> Result<FiniteF64, Diagnostic> {
+    let .Some(we_f) = we_v.as_f64() else {
+        return .Err(err_diag("INVALID_COMPOSITION_WIDTH", rule_id, "$field_prefix.widthEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["widthEm", rule_id.clone(), "expected finite positive number"])))
+    }
+    if !(we_f > 0.0) || we_f > 16.0 {
+        return .Err(err_diag("INVALID_COMPOSITION_WIDTH", rule_id, "$field_prefix.widthEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["widthEm", rule_id.clone(), "must be > 0 and <= 16.0 em"])))
+    }
+    .Ok(FiniteF64.from_f64(we_f))
+}
+
 pub fn parse_composition_value(
     val: view std.json.Value,
     output_kind: str,
@@ -606,50 +801,13 @@ pub fn parse_composition_value(
     let .Some(segs_v) = val.get_view("segments") else {
         return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.segments"])))
     }
-    if !segs_v.is_array() {
-        return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments", rule_id.clone(), "expected non-empty array of strings"])))
-    }
-    if segs_v.len() < 2 {
-        return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments", rule_id.clone(), "requires at least 2 segments"])))
-    }
-    if mode_s == "overlay" && segs_v.len() != 2 {
-        return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments", rule_id.clone(), "overlay mode requires exactly 2 segments"])))
-    }
-
-    let segments: Vec<str> = Vec.with_capacity(segs_v.len())
-    for i in 0..segs_v.len() {
-        let .Some(sv) = segs_v.at_view(i) else { continue }
-        let .Some(ss) = sv.as_str() else {
-            return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments[$i]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments[$i]", rule_id.clone(), "expected string"])))
-        }
-        if ss.is_empty() {
-            return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments[$i]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments[$i]", rule_id.clone(), "segment must not be empty"])))
-        }
-        if ss.contains("\n") || ss.contains("\r") {
-            return .Err(err_diag("INVALID_COMPOSITION_SEGMENTS", rule_id, "$field_prefix.segments[$i]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["segments[$i]", rule_id.clone(), "segment must not contain line breaks"])))
-        }
-        segments.push(ss)
-    }
+    let segments = parse_segments(segs_v, mode_s, rule_id.clone(), field_prefix.clone(), lang)?
 
     match mode_s {
         "slices" => {
             reject_foreign_composition_keys(val, ["mode", "segments", "weights"], rule_id.clone(), field_prefix.clone(), "slices", lang)?
             let weights_opt: Option<Vec<FiniteF64>> = if val.get_view("weights") is .Some(wv) {
-                if !wv.is_array() || wv.len() != segments.len() {
-                    return .Err(err_diag("INVALID_COMPOSITION_WEIGHTS", rule_id, "$field_prefix.weights", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights", rule_id.clone(), "must be an array of positive numbers matching segments.length"])))
-                }
-                let ws: Vec<FiniteF64> = Vec.with_capacity(wv.len())
-                for wi in 0..wv.len() {
-                    let .Some(item) = wv.at_view(wi) else { continue }
-                    let .Some(wf) = item.as_f64() else {
-                        return .Err(err_diag("INVALID_COMPOSITION_WEIGHTS", rule_id, "$field_prefix.weights[$wi]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights[$wi]", rule_id.clone(), "expected finite positive number"])))
-                    }
-                    if !(wf > 0.0) || wf > 1000000.0 {
-                        return .Err(err_diag("INVALID_COMPOSITION_WEIGHTS", rule_id, "$field_prefix.weights[$wi]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["weights[$wi]", rule_id.clone(), "weight must be > 0 and <= 1000000"])))
-                    }
-                    ws.push(FiniteF64.from_f64(wf))
-                }
-                .Some(move ws)
+                .Some(parse_weights(wv, segments.len(), rule_id.clone(), field_prefix.clone(), lang)?)
             } else {
                 .None
             }
@@ -749,55 +907,17 @@ pub fn parse_composition_value(
             let .Some(adv_v) = val.get_view("advanceAdjustEm") else {
                 return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.advanceAdjustEm", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.advanceAdjustEm"])))
             }
-            if !adv_v.is_array() || adv_v.len() != segments.len() {
-                return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm", rule_id.clone(), "must be an array of numbers with length equal to segments.length"])))
-            }
-            let advs: Vec<FiniteF64> = Vec.with_capacity(adv_v.len())
-            for ai in 0..adv_v.len() {
-                let .Some(av) = adv_v.at_view(ai) else { continue }
-                let .Some(af) = av.as_f64() else {
-                    return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm[$ai]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm[$ai]", rule_id.clone(), "expected finite number"])))
-                }
-                if af < -8.0 || af > 8.0 {
-                    return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm[$ai]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm[$ai]", rule_id.clone(), "must be within -8.0..8.0 em"])))
-                }
-                if ai + 1 == adv_v.len() && af != 0.0 {
-                    return .Err(err_diag("INVALID_COMPOSITION_ADVANCE_ADJUST", rule_id, "$field_prefix.advanceAdjustEm[$ai]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["advanceAdjustEm[$ai]", rule_id.clone(), "final segment advanceAdjustEm must be 0"])))
-                }
-                advs.push(FiniteF64.from_f64(af))
-            }
+            let advs = parse_advances(adv_v, segments.len(), rule_id.clone(), field_prefix.clone(), lang)?
 
             let .Some(cen_v) = val.get_view("centerEm") else {
                 return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.centerEm", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.centerEm"])))
             }
-            if !cen_v.is_array() || cen_v.len() != 2 {
-                return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm", rule_id.clone(), "expected [xEm, yEm] array of 2 numbers"])))
-            }
-            let .Some(cx_v) = cen_v.at_view(0) else {
-                return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[0]", "missing xEm"))
-            }
-            let .Some(cy_v) = cen_v.at_view(1) else {
-                return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[1]", "missing yEm"))
-            }
-            let .Some(cx_f) = cx_v.as_f64() else {
-                return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[0]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm[0]", rule_id.clone(), "expected finite number"])))
-            }
-            let .Some(cy_f) = cy_v.as_f64() else {
-                return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm[1]", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm[1]", rule_id.clone(), "expected finite number"])))
-            }
-            if cx_f < -16.0 || cx_f > 64.0 || cy_f < -16.0 || cy_f > 16.0 {
-                return .Err(err_diag("INVALID_COMPOSITION_CENTER", rule_id, "$field_prefix.centerEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["centerEm", rule_id.clone(), "coordinates out of bounds (-16..64 em X, -16..16 em Y)"])))
-            }
+            let center = parse_center(cen_v, rule_id.clone(), field_prefix.clone(), lang)?
 
             let .Some(we_v) = val.get_view("widthEm") else {
                 return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.widthEm", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.widthEm"])))
             }
-            let .Some(we_f) = we_v.as_f64() else {
-                return .Err(err_diag("INVALID_COMPOSITION_WIDTH", rule_id, "$field_prefix.widthEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["widthEm", rule_id.clone(), "expected finite positive number"])))
-            }
-            if !(we_f > 0.0) || we_f > 16.0 {
-                return .Err(err_diag("INVALID_COMPOSITION_WIDTH", rule_id, "$field_prefix.widthEm", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", ["widthEm", rule_id.clone(), "must be > 0 and <= 16.0 em"])))
-            }
+            let width = parse_reveal_width(we_v, rule_id.clone(), field_prefix.clone(), lang)?
 
             let .Some(ink_v) = val.get_view("inkColor") else {
                 return .Err(err_diag("MISSING_FIELD", rule_id, "$field_prefix.inkColor", bglyph.i18n.fmt(lang, "err.missing_arg", ["$field_prefix.inkColor"])))
@@ -813,8 +933,8 @@ pub fn parse_composition_value(
             .Ok(Composition.Reveal {
                 segments: move segments,
                 advance_adjust_em: move advs,
-                center_em: [FiniteF64.from_f64(cx_f), FiniteF64.from_f64(cy_f)],
-                width_em: FiniteF64.from_f64(we_f),
+                center_em: center,
+                width_em: width,
                 ink_color: parsed_ink.0,
                 extra_json: move extras,
             })
@@ -927,6 +1047,100 @@ pub fn parse_rule_output_value(
     parse_rule_output_value_for_schema(val, rule_id, field_prefix, MAX_SCHEMA_VERSION, lang)
 }
 
+/// Reads `alsoInputs`. Whether the settings suit the rule's output is checked by `check_also_inputs`.
+pub fn parse_also_inputs(
+    val: view std.json.Value,
+    field: str,
+    rule_id: str,
+    schema_version: u64,
+    lang: bglyph.i18n.Lang,
+) -> Result<Vec<AlsoInput>, Diagnostic> {
+    if schema_version < 5 {
+        return .Err(Diagnostic {
+            severity: .Error,
+            code: "SCHEMA_ALSO_INPUTS_REQUIRES_V5",
+            rule_id: rule_id.clone(),
+            field: field.clone(),
+            message: bglyph.i18n.fmt(lang, "diag.schema_v5_words", ["$schema_version", rule_id.clone()]),
+            suggestion: bglyph.i18n.tr(lang, "diag.schema_v5_words.fix"),
+        })
+    }
+    if !val.is_array() {
+        return .Err(err_diag("INVALID_SCHEMA", rule_id, field.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [field.clone(), "expected array of objects"])))
+    }
+    let out: Vec<AlsoInput> = Vec.with_capacity(val.len())
+    for i in 0..val.len() {
+        let .Some(item) = val.at_view(i) else { continue }
+        let label = "$field[$i]"
+        if !item.is_object() {
+            return .Err(err_diag("INVALID_SCHEMA", rule_id, label.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [label, "expected object with \"input\""])))
+        }
+        check_no_duplicate_object_keys(item, label.clone(), lang)?
+        let .Some(in_v) = item.get_view("input") else {
+            return .Err(err_diag("MISSING_FIELD", rule_id, "$label.input", bglyph.i18n.fmt(lang, "err.missing_arg", ["$label.input"])))
+        }
+        let .Some(input) = in_v.as_str() else {
+            return .Err(err_diag("INVALID_SCHEMA", rule_id, "$label.input", bglyph.i18n.fmt(lang, "err.json_parse", ["$label.input", "expected string"])))
+        }
+        let word = AlsoInput { input }
+        if item.get_view("segments") is .Some(sv) {
+            word.segments = .Some(parse_segments(sv, "", rule_id, label, lang)?)
+        }
+        let count: u64 = if word.segments is .Some(sg) { sg.len() } else { 0 }
+        for key in ["weights", "advanceAdjustEm"] {
+            if count == 0 && item.get_view(key).is_some() {
+                return .Err(err_diag("INVALID_COMPOSITION_ARG", rule_id, "$label.$key", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", [key.clone(), rule_id.clone(), "needs \"segments\" of the same word"])))
+            }
+        }
+        if item.get_view("weights") is .Some(wv) {
+            word.weights = .Some(parse_weights(wv, count, rule_id, label, lang)?)
+        }
+        if item.get_view("advanceAdjustEm") is .Some(av) {
+            word.advance_adjust_em = .Some(parse_advances(av, count, rule_id, label, lang)?)
+        }
+        if item.get_view("centerEm") is .Some(cv) {
+            let c = parse_center(cv, rule_id, label, lang)?
+            word.center_em = .Some(EmPoint { x: c[0], y: c[1] })
+        }
+        if item.get_view("widthEm") is .Some(wv) {
+            word.width_em = .Some(parse_reveal_width(wv, rule_id, label, lang)?)
+        }
+        word.extra_json = collect_unknown_fields(item, ["input", "segments", "weights", "advanceAdjustEm", "centerEm", "widthEm"])
+        out.push(move word)
+    }
+    .Ok(out)
+}
+
+/// Checks that the words after the first only have settings the rule's drawing mode uses.
+pub fn check_also_inputs(r: view Rule, field: str, lang: bglyph.i18n.Lang) -> Result<(), Diagnostic> {
+    let mode = r.output.drawing_mode_str()
+    for i in 0..r.also_inputs.len() {
+        let .Some(a) = r.also_inputs.get_view(i) else { continue }
+        let hidden = mode == "reveal"
+        let wrong: Option<(str, str)> = if a.segments.is_some() && mode == "standard" {
+            .Some(("segments", "needs an output.composition; without one the whole word is replaced"))
+        } else if mode == "overlay" && a.segments is .Some(sg) && sg.len() != 2 {
+            .Some(("segments", "overlay mode requires exactly 2 segments"))
+        } else if a.weights.is_some() && mode != "slices" {
+            .Some(("weights", "only applies to mode 'slices'"))
+        } else if hidden && a.center_em.is_none() {
+            .Some(("centerEm", "each word of a hidden drawing needs its own centerEm"))
+        } else if a.advance_adjust_em.is_some() && !hidden {
+            .Some(("advanceAdjustEm", "only applies to mode 'reveal'"))
+        } else if a.center_em.is_some() && !hidden {
+            .Some(("centerEm", "only applies to mode 'reveal'"))
+        } else if a.width_em.is_some() && !hidden {
+            .Some(("widthEm", "only applies to mode 'reveal'; other modes share output.composition.widthEm"))
+        } else {
+            .None
+        }
+        if wrong is .Some(w) {
+            return .Err(err_diag(if w.0 == "centerEm" && hidden { "MISSING_FIELD" } else { "INVALID_COMPOSITION_ARG" }, r.id, "$field[$i].${w.0}", bglyph.i18n.fmt(lang, "diag.comp_bad_arg", [w.0.clone(), r.id.clone(), w.1.clone()])))
+        }
+    }
+    .Ok(())
+}
+
 pub fn parse_rule_value_for_schema(
     val: view std.json.Value,
     idx_label: str,
@@ -968,8 +1182,16 @@ pub fn parse_rule_value_for_schema(
         .Err(d) => return .Err(d),
     }
 
-    let extras = collect_unknown_fields(val, ["id", "enabled", "input", "output"])
-    .Ok(Rule { id, enabled, input, output, extra_json: move extras })
+    let also_field = "$idx_label.alsoInputs"
+    let also_inputs: Vec<AlsoInput> = if val.get_view("alsoInputs") is .Some(also_v) {
+        parse_also_inputs(also_v, also_field.clone(), id.clone(), schema_version, lang)?
+    } else {
+        []
+    }
+    let extras = collect_unknown_fields(val, ["id", "enabled", "input", "alsoInputs", "output"])
+    let rule = Rule { id, enabled, input, also_inputs, output, extra_json: move extras }
+    check_also_inputs(rule, also_field, lang)?
+    .Ok(rule)
 }
 
 pub fn parse_rule_value(val: view std.json.Value, idx_label: str, lang: bglyph.i18n.Lang) -> Result<Rule, Diagnostic> {
@@ -1422,11 +1644,52 @@ pub fn write_rule_output_json(mut w: std.json.Writer, o: view RuleOutput) {
     }
 }
 
+/// Writes the `alsoInputs` array.
+pub fn write_also_inputs_json(mut w: std.json.Writer, words: [AlsoInput]) {
+    w.array { mut w =>
+        for a in words {
+            w.object { mut w =>
+                w.field_str("input", a.input)
+                if a.segments is .Some(segs) {
+                    w.key("segments")
+                    w.array { mut w => for sg in segs { w.str(sg) } }
+                }
+                if a.weights is .Some(ws) {
+                    w.key("weights")
+                    w.array { mut w => for n in ws { write_clean_json_num(mut w, n) } }
+                }
+                if a.advance_adjust_em is .Some(adv) {
+                    w.key("advanceAdjustEm")
+                    w.array { mut w => for n in adv { write_clean_json_num(mut w, n) } }
+                }
+                if a.center_em is .Some(c) {
+                    w.key("centerEm")
+                    w.array { mut w =>
+                        write_clean_json_num(mut w, c.x)
+                        write_clean_json_num(mut w, c.y)
+                    }
+                }
+                if a.width_em is .Some(we) {
+                    w.key("widthEm")
+                    write_clean_json_num(mut w, we)
+                }
+                for ex in a.extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            }
+        }
+    }
+}
+
 pub fn write_rule_json(mut w: std.json.Writer, r: view Rule) {
     w.object { mut w =>
         w.field_str("id", r.id)
         w.field_bool("enabled", r.enabled)
         w.field_str("input", r.input)
+        if !r.also_inputs.is_empty() {
+            w.key("alsoInputs")
+            write_also_inputs_json(mut w, r.also_inputs)
+        }
         w.key("output")
         write_rule_output_json(mut w, r.output)
         for ex in r.extra_json {
@@ -1449,17 +1712,23 @@ pub fn rule_output_schema_version(o: view RuleOutput) -> u64 {
     if comp is .Overlay { algorithm: .Some(_), .. } { 4 } else { 3 }
 }
 
+/// Oldest `schemaVersion` that can store the rule: `5` when it has several words, otherwise what its
+/// output needs.
+pub fn rule_schema_version(r: view Rule) -> u64 {
+    if r.also_inputs.is_empty() { rule_output_schema_version(r.output) } else { 5 }
+}
+
 /// Oldest `schemaVersion` that can store every rule, disabled ones included.
 pub fn rules_schema_version(rules: [Rule]) -> u64 {
     let v: u64 = 1
     for r in rules {
-        v = std.num.max<u64>(v, rule_output_schema_version(r.output))
+        v = std.num.max<u64>(v, rule_schema_version(r))
     }
     v
 }
 
 /// The `schemaVersion` a project is saved with: never lower than the version it was loaded with, and
-/// raised only as far as its rules (see `rule_output_schema_version`) and protected attachments
+/// raised only as far as its rules (see `rule_schema_version`) and protected attachments
 /// (`2`) need.
 pub fn effective_project_schema_version(proj: view Project) -> u64 {
     let v = std.num.max<u64>(

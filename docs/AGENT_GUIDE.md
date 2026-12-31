@@ -136,13 +136,25 @@ Supported `output` shapes:
 
 A `reveal` rule for a QR code needs a wide black character in an earlier segment (such as `■`), `"advanceAdjustEm": [0, 0]`, and a light `"inkColor"`. Working examples of all 16 combinations are in `examples/06-all-sixteen.json`.
 
+**Several words for one output:** a rule may list further triggers in `"alsoInputs"` next to `"input"` (**requires `"schemaVersion": 5`**, else `SCHEMA_ALSO_INPUTS_REQUIRES_V5`). Prefer this to copying a rule: the output is stored once and edited once.
+
+```json
+{ "id": "city-hall", "enabled": true, "input": "旧市庁舎",
+  "alsoInputs": [{ "input": "市役所" }, { "input": "町役場", "segments": ["町", "役場"], "weights": [1, 2] }],
+  "output": { "type": "text", "value": "...", "composition": { "mode": "slices", "segments": ["旧市", "庁舎"] } } }
+```
+
+- `output.composition.segments` splits `"input"`; each further word has its own optional `"segments"`. Leave them out and a split that goes together with the other words is chosen. `"weights"` (slices) and `"advanceAdjustEm"` (reveal) need `"segments"` of the same word. A `reveal` needs `"centerEm"` for every word and may set `"widthEm"`. Everything else (`seed`, `algorithm`, `polarity`, `inkColor`, ...) is shared.
+- In one rule, a part must stand for the same piece in every word (`"weights"` move the cuts, so words that share a part need the same weights), and no part may be the beginning of what another word continues with (`市|役所` beside `市役|場`). Otherwise `SEGMENT_CONFLICT` names both words. A word listed twice gives `REPEATED_WORD` (warning) and is ignored the second time.
+- `update` operations take `"set": { "alsoInputs": [...] }`, which replaces the whole list; `[]` leaves only `"input"`. When an update changes the drawing mode without it, the words stay and lose their old splits.
+
 Do not raise `"schemaVersion"` unless the change needs it. Applying a v4 proposal to an older project upgrades the project; an older version is never written over v4 content.
 
 ### Multi-Segment Diagnostics (v3 / v4), `rulePlans`, `compositionChecks`, and `preview` Flags
 
-- `inspect --json`, `validate --json`, and `build --json` expose `data.schemaVersion` (`1` to `4`) and per-rule `data.rulePlans[]` (`outputKind`, `drawingMode`, `overlayAlgorithm`, `qrModules`, `qrModuleUnits`, `blankLinesNeeded` (only when above 0), ordered segments, effective GID substitutions, adjusted advances, local placement coordinates, `COLR` v0 palette colors, and shared/conflicting segment diagnostics such as `SEGMENT_CONFLICT`, `DUPLICATE_SEGMENT_ROLE_IN_RULE`, `SEGMENT_SHARED`, `SINGLE_CHAR_SEGMENT_COLLATERAL`).
+- `inspect --json`, `validate --json`, and `build --json` expose `data.schemaVersion` (`1` to `5`) and per-rule `data.rulePlans[]` (`outputKind`, `drawingMode`, `overlayAlgorithm`, `qrModules`, `qrModuleUnits`, `blankLinesNeeded` (only when above 0), `wordIndex` (which word of the rule, only for further words), ordered segments, effective GID substitutions, adjusted advances, local placement coordinates, `COLR` v0 palette colors, and shared/conflicting segment diagnostics such as `SEGMENT_CONFLICT`, `DUPLICATE_SEGMENT_ROLE_IN_RULE`, `SEGMENT_SHARED`, `SINGLE_CHAR_SEGMENT_COLLATERAL`).
 - `verify --json` exposes `data.rendererBackend` (`"coretext"`, `"freetype-harfbuzz"`, or `"hb-shape+glyf-raster"`), `data.inProcessPreview`, and `data.compositionChecks[]` (reporting TTF vs WOFF2 split-segment shaping parity, `liga=off` base restoration, per-segment isolated ink preservation vs advance delta separately, and actual rendered pixel verification).
-- `verify --json` also exposes `data.qrChecks[]` for every QR code: `drawingMode`, `status`, `recommendedMinPx`, `px64` to `px1024`, `readings[]` (`px`, `ttfJoined`, `woff2Joined`, `ttfSplit`, `woff2Split`), `partialInputs[]` (each part alone, reversed, spaced, and a similar word, each with `reads`), and `suggestedSeed` when one overlay layer can be read alone.
+- `verify --json` also exposes `data.qrChecks[]` for every word that shows a QR code: `input`, `drawingMode`, `status`, `recommendedMinPx`, `px64` to `px1024`, `readings[]` (`px`, `ttfJoined`, `woff2Joined`, `ttfSplit`, `woff2Split`), `partialInputs[]` (each part alone, reversed, spaced, and a similar word, each with `reads`), and `suggestedSeed` when one overlay layer can be read alone.
 - Drawing diagnostics: `DRAWING_TOO_COMPLEX`, `DRAWING_TOO_LARGE`, `DRAWING_BLANK`, `DRAWING_NEEDS_SHAPING`, `OVERLAY_TEXT_TOO_FINE`, `REVEAL_NOT_COVERED`, `REVEAL_QR_NOT_COVERED`, `REVEAL_QR_LOW_CONTRAST`, `INVALID_OVERLAY_ALGORITHM`. Each names the `ruleId` and how to fix it.
 - `preview` supports explicit multi-run and high-DPI zoom inspection without mutating `project.json`:
   ```sh

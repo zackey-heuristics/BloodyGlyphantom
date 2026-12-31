@@ -4,6 +4,8 @@ namespace bglyph.collab
 pub struct RulePatch {
     pub enabled: Option<bool>
     pub input: Option<str>
+    /// All words after the first; an empty list leaves only the first.
+    pub also_inputs: Option<Vec<bglyph.model.AlsoInput>>
     pub output: Option<bglyph.model.RuleOutput>
 }
 
@@ -271,6 +273,11 @@ priv fn parse_change_op(
             } else {
                 .None
             }
+            let also_opt: Option<Vec<bglyph.model.AlsoInput>> = if set_v.get_view("alsoInputs") is .Some(wv) {
+                .Some(bglyph.model.parse_also_inputs(wv, "$field.set.alsoInputs", id.clone(), req_schema_version, lang)?)
+            } else {
+                .None
+            }
             let out_opt: Option<bglyph.model.RuleOutput> = if set_v.get_view("output") is .Some(ov) {
                 let parsed_o = match bglyph.model.parse_rule_output_value_for_schema(ov, id.clone(), "$field.set.output", req_schema_version, lang) {
                     .Ok(o) => o,
@@ -280,19 +287,19 @@ priv fn parse_change_op(
             } else {
                 .None
             }
-            if en_opt.is_none() && in_opt.is_none() && out_opt.is_none() {
+            if en_opt.is_none() && in_opt.is_none() && also_opt.is_none() && out_opt.is_none() {
                 return .Err(bglyph.model.Diagnostic {
                     severity: .Error,
                     code: "EMPTY_UPDATE_SET",
                     rule_id: id,
                     field: "$field.set",
-                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "must specify at least one of enabled, input, or output"]),
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "must specify at least one of enabled, input, alsoInputs, or output"]),
                     suggestion: "",
                 })
             }
             .Ok(ChangeOp.Update {
                 id,
-                patch: RulePatch { enabled: en_opt, input: in_opt, output: out_opt },
+                patch: RulePatch { enabled: en_opt, input: in_opt, also_inputs: also_opt, output: out_opt },
             })
         },
         "remove" => {
@@ -753,9 +760,20 @@ priv fn apply_single_op_step(
                 id: old_rule.id.clone(),
                 enabled: patch.enabled ?? old_rule.enabled,
                 input: if patch.input is .Some(inp) { inp.clone() } else { old_rule.input.clone() },
+                also_inputs: if patch.also_inputs is .Some(words) { words.clone() } else { old_rule.also_inputs.clone() },
                 output: if patch.output is .Some(outp) { outp.clone() } else { old_rule.output.clone() },
                 extra_json: old_rule.extra_json.clone(),
             }
+            if patch.also_inputs.is_none() && updated.output.drawing_mode_str() != old_rule.output.drawing_mode_str() {
+                // What the words kept for the old drawing mode means nothing in the new one
+                for wi in 0..updated.also_inputs.len() {
+                    updated.also_inputs[wi] = bglyph.model.AlsoInput {
+                        input: updated.also_inputs[wi].input.clone(),
+                        extra_json: updated.also_inputs[wi].extra_json.clone(),
+                    }
+                }
+            }
+            bglyph.model.check_also_inputs(updated, "rules[$ix].alsoInputs", lang)?
             diffs.push(RuleDiffEntry {
                 op: "update",
                 target_kind: "rule",
@@ -1172,6 +1190,10 @@ pub fn write_change_op_json_for_schema(
                     if patch.input is .Some(inp) {
                         w.field_str("input", inp)
                     }
+                    if patch.also_inputs is .Some(words) {
+                        w.key("alsoInputs")
+                        bglyph.model.write_also_inputs_json(mut w, words)
+                    }
                     if patch.output is .Some(outp) {
                         w.key("output")
                         bglyph.model.write_rule_output_json(mut w, outp)
@@ -1225,10 +1247,16 @@ pub fn write_change_op_json_for_schema(
     }
 }
 
+/// Oldest `schemaVersion` that can store the patch.
+priv fn rule_patch_schema_version(patch: view RulePatch) -> u64 {
+    if patch.also_inputs.is_some() { return 5 }
+    if patch.output is .Some(o) { bglyph.model.rule_output_schema_version(o) } else { 1 }
+}
+
 pub fn write_change_op_json(mut w: std.json.Writer, op: view ChangeOp) {
     let sv: u64 = match op {
-        .Add { rule } => bglyph.model.rule_output_schema_version(rule.output),
-        .Update { patch, .. } => if patch.output is .Some(o) { bglyph.model.rule_output_schema_version(o) } else { 1 },
+        .Add { rule } => bglyph.model.rule_schema_version(rule),
+        .Update { patch, .. } => rule_patch_schema_version(patch),
         .AddAttachment { attachment, .. } => if attachment.protection == .Passphrase { 2 } else { 1 },
         .UpdateAttachment { patch, .. } => if patch.protection.is_some() { 2 } else { 1 },
         _ => 1,
@@ -1295,8 +1323,8 @@ pub fn write_rule_diff_json_for_schema(
 }
 
 priv fn diff_rules_schema_version(diff: view RuleDiffEntry) -> u64 {
-    let before: u64 = if diff.before is .Some(b) { bglyph.model.rule_output_schema_version(b.output) } else { 1 }
-    let after: u64 = if diff.after is .Some(a) { bglyph.model.rule_output_schema_version(a.output) } else { 1 }
+    let before: u64 = if diff.before is .Some(b) { bglyph.model.rule_schema_version(b) } else { 1 }
+    let after: u64 = if diff.after is .Some(a) { bglyph.model.rule_schema_version(a) } else { 1 }
     std.num.max<u64>(before, after)
 }
 
@@ -1535,10 +1563,8 @@ priv fn effective_proposal_schema_version(
     )
     for op in ops {
         match op {
-            .Add { rule } => { v = std.num.max<u64>(v, bglyph.model.rule_output_schema_version(rule.output)) },
-            .Update { patch, .. } => {
-                if patch.output is .Some(o) { v = std.num.max<u64>(v, bglyph.model.rule_output_schema_version(o)) }
-            },
+            .Add { rule } => { v = std.num.max<u64>(v, bglyph.model.rule_schema_version(rule)) },
+            .Update { patch, .. } => { v = std.num.max<u64>(v, rule_patch_schema_version(patch)) },
             _ => {},
         }
     }

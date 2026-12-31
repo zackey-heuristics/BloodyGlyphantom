@@ -699,9 +699,9 @@ pub fn build_no_stencil_control_ttf(
     .Some(bglyph.ttf_minimal.assemble_sfnt(move kept))
 }
 
-priv fn collect_active_trigger_units_for_project(proj: view bglyph.model.Project) -> Vec<str> {
+priv fn collect_active_trigger_units(words: view Vec<bglyph.model.Rule>) -> Vec<str> {
     let out: Vec<str> = []
-    for r in proj.rules {
+    for r in words {
         if !r.enabled || r.input.is_empty() { continue }
         if r.output.composition_view() is .Some(comp) {
             match comp {
@@ -1085,6 +1085,7 @@ pub fn init_sample_project(
                 patch: bglyph.collab.RulePatch {
                     enabled: .None,
                     input: .None,
+                    also_inputs: .None,
                     output: .Some(.Text { value: "地下二階。七番の扉です。", composition: .None, extra_json: [] }),
                 },
             },
@@ -1258,6 +1259,8 @@ pub struct QrPartReading {
 
 pub struct QrSizeCheck {
     pub rule_id: str
+    /// The word that was typed.
+    pub input: str
     pub expected: str
     pub drawing_mode: str
     /// `readable`, `enlarged-only` (nothing below 1024 px), `unreadable`, `wrong-data`, or `not-rendered`.
@@ -1277,6 +1280,7 @@ pub struct QrSizeCheck {
 pub fn write_qr_check_json(mut w: std.json.Writer, qc: view QrSizeCheck) {
     w.object { mut w =>
         w.field_str("ruleId", qc.rule_id)
+        w.field_str("input", qc.input)
         w.field_str("expected", qc.expected)
         w.field_bool("px64", qc.px_64)
         w.field_bool("px128", qc.px_128)
@@ -1543,6 +1547,7 @@ priv fn check_qr_rule(
 
     QrSizeCheck {
         rule_id: r.id.clone(),
+        input: r.input.clone(),
         expected: value.clone(),
         drawing_mode: mode.clone(),
         status,
@@ -1702,7 +1707,9 @@ pub fn verify_built_fonts_with_passphrases(
         })
     }
 
-    let active_units = collect_active_trigger_units_for_project(proj)
+    // Everything below looks at one word at a time
+    let words = bglyph.compiler.split_into_single_words(proj.rules)
+    let active_units = collect_active_trigger_units(words)
     let shaper_cfg = resolve_shaper_env_config()
 
     if renderer_backend == "none" {
@@ -1750,7 +1757,7 @@ pub fn verify_built_fonts_with_passphrases(
 
         let no_stencil_ctrl_opt = build_no_stencil_control_ttf(ttf_bytes, base_parsed_opt)
 
-        for r in proj.rules {
+        for r in words {
             if r.input.is_empty() || r.input.contains("\n") { continue }
 
             if r.output.composition_view() is .Some(comp) {
@@ -2111,7 +2118,7 @@ pub fn verify_built_fonts_with_passphrases(
 
             if !r.enabled {
                 let other_matches = false
-                for other in proj.rules {
+                for other in words {
                     if other.enabled && !other.input.is_empty() && r.input.contains(other.input) {
                         other_matches = true
                         break
@@ -2162,7 +2169,7 @@ pub fn verify_built_fonts_with_passphrases(
     if ttf_exists {
         if find_executable_on_path("hb-shape") is .Some(hb_bin) {
             hb_checked = true
-            for r in proj.rules {
+            for r in words {
                 if !r.enabled || r.input.is_empty() || r.input.contains("\n") { continue }
                 let hb_targets: Vec<str> = if r.output.composition_view() is .Some(comp) {
                     match comp {
@@ -2405,7 +2412,7 @@ pub fn verify_built_fonts_with_passphrases(
     let attachments_verified = !att_load_had_err && ttf_mode_ok && woff2_mode_ok && ttf_att_ok && woff2_att_ok
 
     let any_verifiable_rule = false
-    for r in proj.rules {
+    for r in words {
         if r.enabled && !r.input.is_empty() && !r.input.contains("\n") {
             let is_identity = match r.output {
                 .Text { value, .. } => value == r.input,

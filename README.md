@@ -194,7 +194,7 @@ cd archive
 Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`) and follow the four steps across the top. You can click any step at any time (`Cmd+1`–`Cmd+4`).
 
 1. **Base Font:** Choose the `.ttf` to build on and name your font. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
-2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. A **Text** can have several lines: press Enter or **+ Add a line**. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
+2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. Any number of words can turn into the same thing: **type one and press Enter to make it a chip**, click a chip to change it, and press **×** to remove it. The preview and the splits follow the chip you select. A **Text** can have several lines: press Enter or **+ Add a line**. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
 3. **Hidden Files (optional):** Put any files inside the font, with or without a passphrase.
 4. **Export:** Check the list, use **Fix →** to jump to anything that needs attention, then export (`Cmd+E`). You can keep editing while it runs.
 
@@ -223,6 +223,29 @@ Copy `dist/ArchiveSeven.woff2` into `examples/browser-test/ArchiveSeven.woff2` a
 | **QR code (`qr`)** | v1 | v4 | v4 | v4 |
 
 v1 to v4 is the `schemaVersion` a combination needs. It is only raised when needed, so existing projects are read and saved in their own version. [`examples/06-all-sixteen.json`](./examples/06-all-sixteen.json) has all 16 in one font.
+
+**Several words for the same output (`alsoInputs`)**
+
+An output can have any number of words, and each of them shows the same thing. The output is stored in the font once (words that are split differently add their own pieces), so more words hardly make it larger.
+
+```json
+{
+  "id": "city-hall",
+  "enabled": true,
+  "input": "旧市庁舎",
+  "alsoInputs": [
+    { "input": "市役所" },
+    { "input": "本庁舎", "segments": ["本", "庁舎"] }
+  ],
+  "output": {
+    "type": "qr",
+    "value": "https://example.com/archive/7",
+    "composition": { "mode": "slices", "segments": ["旧市", "庁舎"] }
+  }
+}
+```
+
+Further words go into `alsoInputs` and need `schemaVersion: 5`. Without `segments`, a split that goes together with the other words is chosen. **Hidden in text** needs a place (`centerEm`) for each word. A rule with one word keeps its format and version.
 
 **Two ways to share a drawing out between the overlay layers (`algorithm`)**
 
@@ -276,7 +299,7 @@ Sample projects for every mode are included in [`examples/`](./examples/):
 
 ### 1. Configuration Examples
 
-Projects without `output.composition` remain `schemaVersion: 1` (or `2` when using attachment passphrase protection). Adding `output.composition` to an image upgrades `project.json` to `schemaVersion: 3`; adding it to text, a URL, or a QR code, or naming an `algorithm`, upgrades it to `schemaVersion: 4` (retaining all v2 attachment protection rules while preventing older v1/v2 tools from silently ignoring composition fields):
+Projects without `output.composition` remain `schemaVersion: 1` (or `2` when using attachment passphrase protection). Adding `output.composition` to an image upgrades `project.json` to `schemaVersion: 3`; adding it to text, a URL, or a QR code, or naming an `algorithm`, upgrades it to `schemaVersion: 4`; giving a rule several words (`alsoInputs`) upgrades it to `schemaVersion: 5` (retaining all v2 attachment protection rules while preventing older v1/v2 tools from silently ignoring composition fields):
 
 ```json
 {
@@ -313,7 +336,7 @@ Projects without `output.composition` remain `schemaVersion: 1` (or `2` when usi
 
 1. In **2. Words**, choose what **It turns into** (**Text**, **URL**, **Image** or **QR code**) and **How it appears** (**As is**, **Split**, **Overlay** or **Hidden in text**). Switching one keeps the other, and brings back what you entered before. For an image, the preview uses a sample picture until you pick a file; exporting needs your own image.
    - For a **QR code**, the editor works out from which size it can be read, and says how to fix it when it cannot.
-2. **Where to split the word:** Click between characters to add or remove a split, or click **Suggest** to see a split based on script boundaries. Nothing changes until you click **Use This**.
+2. **Where to split the word:** Click between characters to add or remove a split, or click **Suggest** to see a split based on script boundaries. Nothing changes until you click **Use This**. If the word is already split as recommended, the app just says so. With several words, the suggestion also changes how the other words are split if that is what it takes for all of them to go together.
 3. **Adjust it:**
    - **Split (`slices`):** Set the width of each part, or click **Make Equal**.
    - **Overlay (`overlay`):** Choose how it is shared out (**Dots** or **Pieces**; QR codes always use pieces), change the pattern number (`seed`) or click **Try Another Pattern**, set the tone (`light-on-dark` / `dark-on-light`, dots only) and the width (`widthEm`).
@@ -352,6 +375,7 @@ For pure-CSS browser comparison (zero `<script>` tags—natural text, explicit `
   - `③ reveal` uses an opaque `COLR` v0 + `CPAL` v0 color (`inkColor`, e.g. `#FFFFFF`), **not** alpha erasure. On non-matching backgrounds (`#FAF7F2`, `#888888`, `#181A1F`), the stencil is visible even on standalone `"通報"` or near-misses; conversely, if foreground text is also `#FFFFFF` on dark mode, white-on-white hides the stencil.
   - Non-zero CSS `letter-spacing` / tracking, line wraps between segments, font fallback across segments, `overflow: hidden` containers clipping negative left overhangs, non-standard paint order, or renderers without `COLR` v0 support will offset or hide the effect. (On non-`COLR` viewers, `bglyph` emits an empty base `glyf` contour for the stencil glyph so base characters remain clean rather than drawing a black rectangle.)
 - **Texts of several lines:** Letters keep their size, and the lines after the first hang below the word. **Leave one empty line below the word for each of them** (the app shows how many), or they overlap the text that is there. Some apps cut off what reaches below a line. A text that follows on the same line starts after the widest line. Only **Hidden in text** stays inside its character and needs no room. Line breaks in pasted text become spaces. In `project.json`, write `\n` in `value`.
+- **Several words for one output:** In **Split** and **Overlay**, a part has to stand for the same piece in every word. `庁舎` (庁|舎) and `市庁` (市|庁), for example, need `庁` for different pieces and do not go together. This is an error that names both words: move a split or remove one of them. **As is** has no such limit. A short word also reacts inside a longer one: with `市庁` listed, it changes while you are still typing `旧市庁舎`.
 - **Splitting, overlaying, or hiding text and URLs:** Characters are set one by one with the outlines and advance widths of the base font. GPOS kerning and scripts that join or reorder characters are not applied. A long line gets coarse in an overlay (`OVERLAY_TEXT_TOO_FINE`): shorten it or use **Split**. A drawing too complex for one glyph is an error (`DRAWING_TOO_COMPLEX`, `DRAWING_TOO_LARGE`), never cut short.
 - **Size of a dotted overlay:** when the dots get finer than the pixels of the screen, the two layers no longer line up and it looks like static. For small text or low-resolution screens, make the text larger, raise `widthEm`, or set `algorithm` to `partition`.
 - **Seams in a split drawing:** at some zoom levels a hairline can show where a drawing is cut. It comes from edge smoothing on the screen; nothing is missing.

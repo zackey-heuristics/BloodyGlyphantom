@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2, 3, 4]
+      "enum": [1, 2, 3, 4, 5]
     },
     "font": {
       "type": "object",
@@ -41,7 +41,23 @@
     {
       "if": {
         "properties": {
-          "schemaVersion": { "enum": [2, 3, 4] }
+          "schemaVersion": { "enum": [1, 2, 3, 4] }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": { "not": { "required": ["alsoInputs"] } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "enum": [2, 3, 4, 5] }
         },
         "required": ["schemaVersion"]
       },
@@ -137,9 +153,44 @@
           "type": "string",
           "minLength": 1
         },
+        "alsoInputs": {
+          "$comment": "Further words that turn into the same output. The output is stored once, however many there are.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/alsoInput" }
+        },
         "output": {
           "$ref": "#/$defs/output"
         }
+      },
+      "additionalProperties": true
+    },
+    "alsoInput": {
+      "$comment": "How the drawing mode of output.composition is laid over this word. Without segments, a split that goes together with the other words is chosen. A reveal needs centerEm.",
+      "type": "object",
+      "required": ["input"],
+      "properties": {
+        "input": { "type": "string", "minLength": 1 },
+        "segments": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "weights": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "advanceAdjustEm": {
+          "type": "array",
+          "items": { "type": "number" }
+        },
+        "centerEm": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number" }
+        },
+        "widthEm": { "type": "number", "exclusiveMinimum": 0 }
       },
       "additionalProperties": true
     },

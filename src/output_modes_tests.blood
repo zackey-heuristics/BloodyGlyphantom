@@ -853,3 +853,217 @@ test "fonts with texts of several lines pass the full check as TTF and WOFF2" {
         for c in rep.composition_checks { assert c.liga_off_restores_base && c.rendered_effect_verified }
     }
 }
+
+/// A project with one rule for several words. `also` holds the objects of `alsoInputs`.
+priv fn words_json(version: u64, input: str, also: str, output: str) -> str {
+    "{\"schemaVersion\":$version,\"font\":{\"family\":\"Words\",\"base\":\"assets/BIZUDGothic-Regular.ttf\"},\"rules\":[{\"id\":\"r\",\"enabled\":true,\"input\":\"$input\",\"alsoInputs\":[$also],\"output\":$output}]}"
+}
+
+priv fn cut_text(segments: str) -> str {
+    "{\"type\":\"text\",\"value\":\"地下二階\",\"composition\":{\"mode\":\"slices\",\"segments\":[$segments]}}"
+}
+
+/// How the words of the first rule are split: `旧市|庁舎 市|役所`.
+priv fn splits_in(p: view bglyph.model.Project) -> str {
+    let out: Vec<str> = []
+    for one in bglyph.compiler.words_as_rules(p.rules[0]) { out.push(std.text.join(segments_of(one), "|")) }
+    std.text.join(out, " ")
+}
+
+priv fn font_of(p: view bglyph.model.Project) -> Vec<u8> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    match bglyph.compiler.compile_project_ttf("examples", p, .En) {
+        .Ok(c) => c.ttf_bytes,
+        .Err(d) => {
+            assert codes_of(d) == ["a font"]
+            []
+        },
+    }
+}
+
+test "version 5 is only asked for by a rule with several words, and mistakes in them are named" {
+    let text = "{\"type\":\"text\",\"value\":\"x\"}"
+    let p = parsed(words_json(5, "旧市庁舎", "{\"input\":\"市役所\",\"note\":1},{\"input\":\"町役場\"}", text))
+    assert p.rules[0].words() == ["旧市庁舎", "市役所", "町役場"]
+    assert bglyph.model.effective_project_schema_version(p) == 5
+    assert parsed(bglyph.model.encode_project_pretty(p)) == p
+    assert parsed(bglyph.model.encode_project_compact(p)) == p
+    assert bglyph.model.encode_project_compact(p).contains("\"note\":1")
+    // Without further words the file is what it always was
+    let one = p.clone()
+    one.rules[0].also_inputs = []
+    one.schema_version = 1
+    assert bglyph.model.effective_project_schema_version(one) == 1
+    assert !bglyph.model.encode_project_pretty(one).contains("alsoInputs")
+
+    let at = "rules[0].alsoInputs"
+    for v in [1u64, 2u64, 3u64, 4u64] {
+        assert refusal(words_json(v, "旧市庁舎", "{\"input\":\"市役所\"}", text)) == ("SCHEMA_ALSO_INPUTS_REQUIRES_V5", at.clone(), "r")
+    }
+    assert refusal(words_json(5, "旧市庁舎", "\"市役所\"", text)) == ("INVALID_SCHEMA", "$at[0]", "r")
+    assert refusal(words_json(5, "旧市庁舎", "{\"input\":\"市役所\"},{}", text)) == ("MISSING_FIELD", "$at[1].input", "r")
+    assert refusal(words_json(5, "旧市庁舎", "{\"input\":\"市役所\",\"segments\":[\"市\",\"役所\"]}", text)) == ("INVALID_COMPOSITION_ARG", "$at[0].segments", "r")
+    let cut = cut_text("\"旧市\",\"庁舎\"")
+    assert refusal(words_json(5, "旧市庁舎", "{\"input\":\"市役所\",\"weights\":[1,2]}", cut)) == ("INVALID_COMPOSITION_ARG", "$at[0].weights", "r")
+    assert refusal(words_json(5, "旧市庁舎", "{\"input\":\"市役所\",\"segments\":[\"市\",\"役所\"],\"weights\":[1,2]}", cut)).0 == "accepted"
+    assert refusal(words_json(5, "旧市庁舎", "{\"input\":\"市役所\",\"centerEm\":[0.5,0.4]}", cut)) == ("INVALID_COMPOSITION_ARG", "$at[0].centerEm", "r")
+    assert refusal(words_json(5, "■SCAN", "{\"input\":\"●SCAN\"}", hidden_qr("■", "#FFFFFF"))) == ("MISSING_FIELD", "$at[0].centerEm", "r")
+}
+
+test "words without a split of their own get one that goes together with as many others as possible" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let ok = parsed(words_json(5, "旧市庁舎", "{\"input\":\"市役所\"},{\"input\":\"本庁舎\"},{\"input\":\"町役場\"}", cut_text("\"旧市\",\"庁舎\"")))
+        assert splits_in(ok).starts_with("旧市|庁舎 ") && splits_in(ok).contains("本|庁舎")
+        assert !codes_of(bglyph.compiler.validate_project("examples", ok, .En).diagnostics).contains("SEGMENT_CONFLICT")
+
+        // 庁舎 needs 庁 as its first part and 市庁 as its last, so only one of the two can be used.
+        // The words beside them are split as if the odd one were not there
+        let odd = "{\"input\":\"市役所\"},{\"input\":\"庁舎\"},{\"input\":\"市庁\"},{\"input\":\"町役場\"}"
+        let some = parsed(words_json(5, "旧倉庫街", odd, cut_text("\"旧倉\",\"庫街\"")))
+        let diags = bglyph.compiler.validate_project("examples", some, .En).diagnostics
+        let clashes: Vec<str> = []
+        for d in diags { if d.severity == .Error { clashes.push("${d.code} ${d.field} ${d.message}") } }
+        assert clashes.len() == 1
+        assert clashes[0].starts_with("SEGMENT_CONFLICT rules[0].alsoInputs[2]")
+        assert clashes[0].contains("'庁舎' and '市庁' both contain the part '庁'")
+    }
+}
+
+test "splits for all words together are found where there are any" {
+    let sets: [(str, bool); 6] = [
+        ("旧市庁舎 庁舎", true),
+        ("旧市庁舎 市役所 本庁舎 庁舎", true),
+        ("市役所 役所 町役場 役場", true),
+        ("第七倉庫 倉庫 第七", true),
+        ("庁舎 市庁", false),
+        ("旧市庁舎 庁舎 市庁", false),
+    ]
+    for (line, possible) in sets {
+        for mode in ["slices", "overlay"] {
+            let now: Vec<Vec<str>> = []
+            for w in line.split(" ") { now.push(bglyph.compiler.suggest_composition_segments(w.clone(), mode)) }
+            for at in 0..now.len() {
+                let got = bglyph.compiler.suggest_splits_together(now, at, mode)
+                assert bglyph.compiler.splits_fit(got, mode) == possible
+                for k in 0..now.len() { assert std.text.join(got[k].clone(), "") == std.text.join(now[k].clone(), "") }
+                // Asked again, the answer stays the same
+                if possible { assert bglyph.compiler.suggest_splits_together(got, at, mode) == got }
+            }
+        }
+    }
+}
+
+test "a word whose split is taken by another word is refused instead of being drawn wrongly" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        // Typing 市役所 matches 市役 before 市
+        let bad = parsed(words_json(5, "市役所", "{\"input\":\"市役場\",\"segments\":[\"市役\",\"場\"]}", cut_text("\"市\",\"役所\"")))
+        let rep = bglyph.compiler.validate_project("examples", bad, .En)
+        let errors: Vec<str> = []
+        for d in rep.diagnostics { if d.severity == .Error { errors.push("${d.code} ${d.field} ${d.message}") } }
+        assert errors == ["SEGMENT_CONFLICT rules[0].input '市役所' is not drawn correctly: '市役', a part of '市役場', reacts first."]
+        assert bglyph.compiler.compile_project_ttf("examples", bad, .En).is_err()
+
+        // The same words split alike are fine, and say nothing about overlapping each other
+        let good = parsed(words_json(5, "市役所", "{\"input\":\"市役場\",\"segments\":[\"市役\",\"場\"]}", cut_text("\"市役\",\"所\"")))
+        let notes = codes_of(bglyph.compiler.validate_project("examples", good, .En).diagnostics)
+        assert !notes.contains("SEGMENT_CONFLICT") && !notes.contains("OVERLAPPING_TRIGGER_PREFIX") && !notes.contains("OVERLAPPING_TRIGGER_CHAIN")
+        // Left to the program, the second word is split to suit the first
+        assert splits_in(parsed(words_json(5, "市役所", "{\"input\":\"市役場\"}", cut_text("\"市\",\"役所\"")))) == "市|役所 市|役場"
+    }
+}
+
+test "a word listed twice is ignored with a note, and a word another rule has is refused" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let twice = parsed(words_json(5, "旧市庁舎", "{\"input\":\"市役所\"},{\"input\":\"旧市庁舎\"}", "{\"type\":\"text\",\"value\":\"x\"}"))
+        let rep = bglyph.compiler.validate_project("examples", twice, .En)
+        assert !bglyph.model.has_errors(rep.diagnostics)
+        assert codes_of(rep.diagnostics) == ["REPEATED_WORD"]
+        assert rep.diagnostics[0].field.starts_with("rules[0].alsoInputs[1]")
+
+        let two = twice.clone()
+        two.rules[0].also_inputs.truncate(1)
+        let other = two.rules[0].clone()
+        other.id = "other"
+        other.input = "市役所"
+        other.also_inputs = []
+        other.output = .Text { value: "y", composition: .None, extra_json: [] }
+        two.rules.push(other)
+        assert bglyph.model.has_errors(bglyph.compiler.validate_project("examples", two, .En).diagnostics)
+    }
+}
+
+test "every word of a rule draws the same thing, and a QR code is stored once for all of them" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let qr = "{\"type\":\"qr\",\"value\":\"https://ex.test/7\"}"
+        let words = "{\"input\":\"市役所\"},{\"input\":\"町役場\"},{\"input\":\"本庁舎\"}"
+        let many = parsed(words_json(5, "旧市庁舎", words, qr))
+        let one = many.clone()
+        one.rules[0].also_inputs = []
+        one.schema_version = 1
+        let many_ttf = font_of(many)
+        let one_ttf = font_of(one)
+        assert many_ttf.len() < one_ttf.len() + 1000
+        let first = drawn(many_ttf, ["旧市庁舎"], 96)
+        assert first == drawn(one_ttf, ["旧市庁舎"], 96)
+        for w in many.rules[0].words() { assert drawn(many_ttf, [w.clone()], 96) == first }
+        assert drawn(many_ttf, ["市役"], 96) == drawn(one_ttf, ["市役"], 96)
+    }
+}
+
+test "rules with several words pass the full check in every drawing mode, as TTF and WOFF2" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-words")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rules: Vec<str> = [
+            "{\"id\":\"plain\",\"enabled\":true,\"input\":\"第七倉庫\",\"alsoInputs\":[{\"input\":\"第八倉庫\"}],\"output\":{\"type\":\"qr\",\"value\":\"https://ex.test/1\"}}",
+            "{\"id\":\"cut\",\"enabled\":true,\"input\":\"旧市庁舎\",\"alsoInputs\":[{\"input\":\"本庁舎\"},{\"input\":\"市役所\",\"segments\":[\"市\",\"役\",\"所\"],\"weights\":[1,2,1]}],\"output\":{\"type\":\"qr\",\"value\":\"https://ex.test/2\",\"composition\":{\"mode\":\"slices\",\"segments\":[\"旧市\",\"庁舎\"]}}}",
+            "{\"id\":\"over\",\"enabled\":true,\"input\":\"最後通報\",\"alsoInputs\":[{\"input\":\"緊急通報\"}],\"output\":{\"type\":\"qr\",\"value\":\"https://ex.test/3\",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"最後\",\"通報\"],\"seed\":7}}}",
+            "{\"id\":\"hide\",\"enabled\":true,\"input\":\"■SCAN\",\"alsoInputs\":[{\"input\":\"■READ\",\"segments\":[\"■\",\"READ\"],\"centerEm\":[0.5,0.38]}],\"output\":${hidden_qr("■", "#FFFFFF")}}",
+        ]
+        let proj = parsed("{\"schemaVersion\":5,\"font\":{\"family\":\"Words\",\"base\":\"assets/BIZUDGothic-Regular.ttf\"},\"rules\":[${std.text.join(rules, ",")}]}")
+        let dist = tmp.join("dist")?
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        let none = bglyph.attachments.PassphraseMap.empty()
+        assert bglyph.compiler.export_project_distribution_with_passphrases("examples", proj, none, dist.clone(), true, true, limits, .En).is_ok()
+        let rep = bglyph.verify_font.verify_built_fonts_with_passphrases("examples", proj, dist, none, .En)
+        for d in rep.diagnostics { assert d.severity != .Error || d.message == "" }
+        assert rep.ok && rep.ttf_woff2_shaping_equal
+        // Each word is typed and read on its own
+        let read: Vec<str> = []
+        for q in rep.qr_checks {
+            assert q.status == "readable" && q.px_256
+            read.push(q.input.clone())
+        }
+        read.sort()
+        let want: Vec<str> = []
+        for r in proj.rules { for w in r.words() { want.push(w.clone()) } }
+        want.sort()
+        assert read == want
+    }
+}
+
+test "a proposal can add words to a rule, and older projects take them over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-prop-words")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("old")?
+        project_folder(dir.clone())
+        let path = bglyph.model.host_join(dir.clone(), "project.json")
+        let old = parsed(one_rule_json(1, "旧市庁舎", "{\"type\":\"text\",\"value\":\"x\"}"))
+        let old_text = bglyph.model.encode_project_pretty(old)
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(old_text.clone()))?
+        let revision = bglyph.model.compute_project_revision(dir.clone(), old)
+        let changes = tmp.join("changes.json")?
+        let prop = tmp.join("words.proposal.json")?
+        let set = "\"operations\":[{\"op\":\"update\",\"id\":\"r\",\"set\":{\"alsoInputs\":[{\"input\":\"市役所\"},{\"input\":\"町役場\"}]}}]"
+        std.sys.Fs.write_atomic(changes.clone(), std.bytes.of_str("{\"schemaVersion\":4,\"baseRevision\":\"$revision\",$set}"))?
+        assert bglyph.cli.run_cli(["propose", path.clone(), "--changes", changes.clone(), "--out", prop.clone(), "--json"]) != bglyph.cli.EXIT_OK
+        std.sys.Fs.write_atomic(changes.clone(), std.bytes.of_str("{\"schemaVersion\":5,\"baseRevision\":\"$revision\",$set}"))?
+        assert bglyph.cli.run_cli(["propose", path.clone(), "--changes", changes, "--out", prop.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["diff", path.clone(), "--proposal", prop.clone()]) == bglyph.cli.EXIT_OK
+        assert bglyph.cli.run_cli(["apply", path.clone(), "--proposal", prop, "--json"]) == bglyph.cli.EXIT_OK
+        let applied = parsed(std.sys.Fs.read_text(path.clone())?)
+        assert applied.schema_version == 5 && applied.rules[0].words() == ["旧市庁舎", "市役所", "町役場"]
+        assert bglyph.cli.run_cli(["undo", path.clone(), "--json"]) == bglyph.cli.EXIT_OK
+        assert std.sys.Fs.read_text(path)? == old_text
+    }
+}

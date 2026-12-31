@@ -736,6 +736,21 @@ pub fn catalog() -> Vec<Entry> {
             ja: "✓ 主要な環境で反応します（Mac・Windows・Linux・Web）",
         },
         Entry {
+            key: "gui.compat.ok_all",
+            en: "✓ All {0} words work on Mac, Windows, Linux and the web",
+            ja: "✓ {0}語とも主要な環境で反応します（Mac・Windows・Linux・Web）",
+        },
+        Entry {
+            key: "gui.compat.ok_others",
+            en: "✓ The other {0} words work on Mac, Windows, Linux and the web",
+            ja: "✓ ほかの{0}語は主要な環境で反応します（Mac・Windows・Linux・Web）",
+        },
+        Entry {
+            key: "gui.compat.ok_other",
+            en: "✓ {0} other word works on Mac, Windows, Linux and the web",
+            ja: "✓ ほかの{0}語は主要な環境で反応します（Mac・Windows・Linux・Web）",
+        },
+        Entry {
             key: "gui.compat.mac_only",
             en: "Does not work in Chrome, Windows or Linux",
             ja: "Chrome・Windows・Linux では反応しません",
@@ -1831,6 +1846,36 @@ pub fn catalog() -> Vec<Entry> {
             ja: "この言葉を打つと",
         },
         Entry {
+            key: "gui.step2.cause_label_any",
+            en: "When any of these is typed",
+            ja: "この言葉のどれかを打つと",
+        },
+        Entry {
+            key: "gui.words.hint",
+            en: "Type, then Enter",
+            ja: "言葉を入れて Enter",
+        },
+        Entry {
+            key: "gui.words.more",
+            en: " +{0}",
+            ja: " ほか{0}語",
+        },
+        Entry {
+            key: "gui.words.edit",
+            en: "Edit {0}",
+            ja: "「{0}」を直す",
+        },
+        Entry {
+            key: "gui.words.remove",
+            en: "Remove {0}",
+            ja: "「{0}」を消す",
+        },
+        Entry {
+            key: "gui.words.repeated",
+            en: "“{0}” is already in the list",
+            ja: "「{0}」はもう入っています",
+        },
+        Entry {
             key: "gui.step2.try_btn",
             en: "Test Phrase",
             ja: "この語句を試写",
@@ -1976,6 +2021,16 @@ pub fn catalog() -> Vec<Entry> {
             ja: "project / changes / proposal JSON の \"schemaVersion\" を 4 に設定してください。",
         },
         Entry {
+            key: "diag.schema_v5_words",
+            en: "schemaVersion {0} cannot store alsoInputs (found on rule '{1}'); before schemaVersion 5 a rule has a single word.",
+            ja: "schemaVersion {0} では alsoInputs を保存できません（ルール '{1}'）。1つの出力に複数の言葉を登録するには schemaVersion 5 が必要です。",
+        },
+        Entry {
+            key: "diag.schema_v5_words.fix",
+            en: "Set \"schemaVersion\": 5 in the project/change/proposal JSON.",
+            ja: "project / changes / proposal JSON の \"schemaVersion\" を 5 に設定してください。",
+        },
+        Entry {
             key: "diag.schema_v4_algorithm",
             en: "schemaVersion {0} cannot store output.composition.algorithm (found on rule '{1}').",
             ja: "schemaVersion {0} では output.composition.algorithm を保存できません（ルール '{1}'）。",
@@ -2049,6 +2104,31 @@ pub fn catalog() -> Vec<Entry> {
             key: "diag.comp_segment_conflict.fix",
             en: "Change segment boundaries or trigger wording in '{0}' or '{1}', or disable one of the conflicting rules.",
             ja: "ルール '{0}' または '{1}' の区切り位置・トリガー語句を変更するか、片方を無効化してください。",
+        },
+        Entry {
+            key: "diag.word_segment_conflict",
+            en: "'{1}' and '{2}' both contain the part '{0}', but it stands for different pieces of the drawing, so they do not go together.",
+            ja: "「{1}」と「{2}」には同じ区切り「{0}」がありますが、受け持つ部分が違うため、いっしょには使えません。",
+        },
+        Entry {
+            key: "diag.word_swallowed",
+            en: "'{0}' is not drawn correctly: '{2}', a part of '{1}', reacts first.",
+            ja: "「{0}」は正しく表示されません。「{1}」の区切り「{2}」が先に反応するためです。",
+        },
+        Entry {
+            key: "diag.word_segment_conflict.fix",
+            en: "Split one of them at another place, or remove one of them.",
+            ja: "区切りの位置を変えるか、どちらかの言葉を外してください。",
+        },
+        Entry {
+            key: "diag.repeated_word",
+            en: "The word '{0}' is listed twice in rule '{1}'; the second one is ignored.",
+            ja: "ルール '{1}' に「{0}」が2回登録されています。2つ目は無視します。",
+        },
+        Entry {
+            key: "diag.for_word",
+            en: "{0} (word '{1}')",
+            ja: "{0}（言葉「{1}」）",
         },
         Entry {
             key: "diag.comp_segment_shared",
@@ -2221,9 +2301,34 @@ pub fn catalog() -> Vec<Entry> {
             ja: "言葉の区切り",
         },
         Entry {
+            key: "gui.comp.segments_hd_of",
+            en: "Where to split “{0}”",
+            ja: "「{0}」の区切り",
+        },
+        Entry {
             key: "gui.comp.suggest_btn",
             en: "Suggest",
             ja: "おすすめの区切り",
+        },
+        Entry {
+            key: "gui.comp.suggest_same",
+            en: "This is the recommended split already",
+            ja: "今の区切りがおすすめです",
+        },
+        Entry {
+            key: "gui.comp.suggest_none",
+            en: "No split found that lets all of these words go together. Remove one of them, or choose As is",
+            ja: "この言葉の組み合わせに合う区切りが見つかりません。どれかの言葉を外すか、「そのまま」にしてください",
+        },
+        Entry {
+            key: "gui.comp.suggest_others",
+            en: "Other words are split again too, so that all of them go together",
+            ja: "いっしょに使えるように、ほかの言葉の区切りも変えます",
+        },
+        Entry {
+            key: "gui.comp.suggest_close",
+            en: "Close",
+            ja: "閉じる",
         },
         Entry {
             key: "gui.comp.apply_suggest",

@@ -459,6 +459,15 @@ pub enum Msg {
     SetRuleId { text: str }
     ToggleRuleEnabled
     SetRuleInput { text: str }
+    /// An edit in the word field, which holds the open word or is empty for a new one.
+    EditWordField { change: ui.FieldChange }
+    /// Turns the word being typed into a chip.
+    CloseWord
+    WordFieldEntered
+    WordFieldLeft
+    SelectWord { word: u64 }
+    RemoveWord { word: u64 }
+    JumpToWord { rule_id: str, word: u64 }
     SetRuleOutputKind { kind_idx: u64 }
     SetRuleTextValue { text: str }
     EditTextLine { line: u64, change: ui.FieldChange }
@@ -664,6 +673,7 @@ pub struct ImageStepJob {
     pub key: str
     pub owner: str
     pub rule_id: str
+    pub word_index: u64
     pub steps: Vec<ImageStep>
 }
 
@@ -869,6 +879,8 @@ pub struct RuleOutputDraft {
     pub reveal: Option<bglyph.model.Composition>
     /// The split into more than two parts that the overlay had to join.
     pub joined_from: Option<Vec<str>>
+    /// The same for the further words of the rule: how each was last drawn, by drawing mode and word.
+    pub further_words: Map<str, bglyph.model.Composition>
     /// Whether a QR overlay names its only algorithm or leaves it out.
     pub qr_overlay_algorithm: Option<bglyph.model.OverlayAlgorithm>
     /// Overlay choices a QR code does not have.
@@ -892,10 +904,23 @@ pub fn RuleOutputDraft.empty() -> RuleOutputDraft {
         overlay: .None,
         reveal: .None,
         joined_from: .None,
+        further_words: Map.new(),
         qr_overlay_algorithm: .None,
         overlay_algorithm: .None,
         overlay_polarity: .None,
     }
+}
+
+/// An answer to "Suggest" above the splits of a word.
+@derive(Eq, Show)
+pub struct SplitSuggestion {
+    /// What was split how when it was asked for. The answer is about nothing else.
+    pub rule_id: str
+    pub mode: str
+    pub word: u64
+    pub now: Vec<Vec<str>>
+    /// The recommended splits of all words, or `.None` if none was found that lets them go together.
+    pub splits: Option<Vec<Vec<str>>>
 }
 
 pub struct PreviewWorkerCtx {
@@ -948,7 +973,9 @@ pub struct QrReadReport {
     pub project_epoch: u64
     pub rules_generation: u64
     pub base_font: str
+    /// The selected word as a rule of its own, and which word of its rule it is.
     pub rule: bglyph.model.Rule
+    pub word_index: u64
     /// Smallest tried size at which the whole word reads, drawn in one go and segment by segment.
     pub joined_min_px: Option<u32>
     pub split_min_px: Option<u32>
@@ -1123,12 +1150,13 @@ pub struct GuiState {
     pub sync_worker_ctx: PreviewWorkerCtx
 
     // Preview settings & GPU texture handles (mutated strictly on UI thread)
-    pub suggested_segments_preview: Option<(str, Vec<str>)>
+    pub split_suggestion: Option<SplitSuggestion>
     pub preview_mode: u64 // 0 = Try Phrase, 1 = Paste Manuscript
     pub preview_word: str
     pub manuscript_lines: Vec<str>
     /// The text of the selected word as it is being edited, line by line.
     pub text_lines: TextLinesEditor
+    pub words: WordEditor
     pub preview_run_mode: u64 // 0 = Natural, 1 = Split Segments, 2 = Isolated Segment, 3 = Near-Miss / Custom
     pub preview_isolated_idx: u64
     pub preview_custom_segments: Vec<str>
@@ -1350,6 +1378,40 @@ priv fn TextLinesEditor.join_line(mut e: TextLinesEditor, line: u64) -> bool {
     true
 }
 
+/// The words of the selected rule, shown as chips with one input field between or after them. The field
+/// holds one of the words or is empty for a new one. A word is in the project from its first character
+/// on; closing it only turns it into a chip.
+pub struct WordEditor {
+    /// The word whose preview and splits are shown.
+    pub at: u64
+    /// Whether the input field holds that word.
+    pub open: bool
+    /// Where the empty field stands among the chips, and where a new word goes.
+    pub slot: u64
+    /// The open word is new, so nobody has chosen its splits yet.
+    pub fresh: bool
+    /// The keyboard has left the field. The open word is closed a little later, since chips that move
+    /// while the mouse button is down would make the click miss.
+    pub left: bool
+    pub field: ui.TextField
+    /// Id of the rule all of this belongs to.
+    owner: str
+    /// Never used twice, so that an edit made for a replaced field cannot reach the new one.
+    priv next_rev: u64
+}
+
+pub fn WordEditor.new() -> WordEditor {
+    WordEditor { at: 0, open: false, slot: 1, fresh: false, left: false, field: ui.TextField { rev: 1 }, owner: "", next_rev: 1_000_001 }
+}
+
+priv fn WordEditor.show(mut e: WordEditor, text: str) {
+    if e.field.value == text { return }
+    e.field = ui.TextField { rev: e.next_rev }
+    e.next_rev += 1_000_000
+    e.field.set(text.clone())
+    e.field.select(text.len(), text.len())
+}
+
 pub fn sample_manuscript_lines() -> Vec<str> {
     [
         "市政資料 第七号（議事録抜粋）",
@@ -1413,10 +1475,11 @@ priv fn rebuild_filtered_rules(mut s: GuiState) {
             let r = s.project.rules.get_view(i)
             if r is .Some(rule) {
                 let hay1 = std.text.ascii_lower_str(rule.id)
-                let hay2 = std.text.ascii_lower_str(rule.input)
-                if hay1.contains(q) || hay2.contains(q) {
-                    indices.push(i)
+                let hit = hay1.contains(q)
+                for w in rule.words() {
+                    if std.text.ascii_lower_str(w).contains(q) { hit = true }
                 }
+                if hit { indices.push(i) }
             }
         }
     }
@@ -1609,11 +1672,12 @@ pub fn init_gui_state(
         pending_disk_check: false,
         perf_stats: GuiPerfStats.zero(),
         sync_worker_ctx: PreviewWorkerCtx.new(),
-        suggested_segments_preview: .None,
+        split_suggestion: .None,
         preview_mode: 0,
         preview_word: "旧市庁舎 / warehouse / 第七倉庫",
         manuscript_lines: sample_manuscript_lines(),
         text_lines: TextLinesEditor.new(),
+        words: WordEditor.new(),
         preview_run_mode: 0,
         preview_isolated_idx: 0,
         preview_custom_segments: [],
@@ -1743,6 +1807,7 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs, b
             s.workspace_tab = 0
             s.att_submode = 0
             s.selected_rule_idx = 0
+            s.words = WordEditor.new()
             s.selected_proj_att_idx = 0
             s.proj_att_export_dir_input = bglyph.model.host_join(dir.clone(), "dist")
             s.proj_att_stats_map.clear()
@@ -1756,7 +1821,7 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs, b
             s.pending_clear_main_image = true
             s.pending_clear_base_image = true
             s.pending_clear_zoom_image = true
-            s.suggested_segments_preview = .None
+            s.split_suggestion = .None
             s.preview_bg_override = .None
             s.preview_dirty = true
             s.status_banner = ""
@@ -1831,7 +1896,24 @@ priv fn preview_follows_selected_rule(s: view GuiState) -> bool {
     if s.selected_rule_idx >= s.project.rules.len() {
         return false
     }
-    s.preview_word == s.project.rules[s.selected_rule_idx].input
+    s.preview_word == selected_word_text(s)
+}
+
+/// Which word of `r`, the selected rule, is shown.
+priv fn word_index(s: view GuiState, r: view bglyph.model.Rule) -> u64 {
+    if s.words.owner != r.id { return 0 }
+    std.num.min<u64>(s.words.at, r.word_count() - 1)
+}
+
+/// The selected word, or an empty text without rules.
+pub fn selected_word_text(s: view GuiState) -> str {
+    if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word(word_index(s, r)) } else { "" }
+}
+
+/// The selected word as a rule of its own.
+priv fn selected_word_rule(s: view GuiState) -> Option<bglyph.model.Rule> {
+    let .Some(r) = s.project.rules.get_view(s.selected_rule_idx) else { return .None }
+    .Some(bglyph.compiler.word_as_rule(r, word_index(s, r)))
 }
 
 /// Points the preview at the selected rule after the selection moved as a side effect (add/delete/undo).
@@ -1840,7 +1922,7 @@ priv fn point_preview_at_selected_rule(mut s: GuiState) {
         return
     }
     sync_preview_for_rule_selection(mut s, s.selected_rule_idx, false)
-    let word = s.project.rules[s.selected_rule_idx].input.clone()
+    let word = selected_word_text(s)
     if s.preview_mode == 0 && !word.is_empty() {
         s.preview_word = word
     }
@@ -1898,11 +1980,11 @@ priv fn rule_composition_segments(r: view bglyph.model.Rule) -> Option<Vec<str>>
 }
 
 priv fn sync_preview_for_rule_selection(mut s: GuiState, rule_idx: u64, on_project_load: bool) {
-    s.suggested_segments_preview = .None
+    s.split_suggestion = .None
     if rule_idx >= s.project.rules.len() {
         return
     }
-    let r = s.project.rules[rule_idx].clone()
+    let r = bglyph.compiler.word_as_rule(s.project.rules[rule_idx], word_index(s, s.project.rules[rule_idx]))
     if r.output.composition_view() is .Some(comp) {
         let segs: Vec<str> = comp.segments_view().to_owned()
         s.preview_isolated_idx = 0
@@ -1980,7 +2062,8 @@ priv fn active_preview_segments(s: view GuiState, eff_proj: view bglyph.model.Pr
         return (0u64, [active_preview_text(s)])
     }
     let rule_segs: Option<Vec<str>> = if s.selected_rule_idx < eff_proj.rules.len() {
-        rule_composition_segments(eff_proj.rules[s.selected_rule_idx])
+        let eff = eff_proj.rules.get_view(s.selected_rule_idx)
+        if eff is .Some(er) { rule_composition_segments(bglyph.compiler.word_as_rule(er, word_index(s, er))) } else { .None }
     } else {
         .None
     }
@@ -2019,8 +2102,8 @@ priv fn active_preview_segments(s: view GuiState, eff_proj: view bglyph.model.Pr
     (3u64, [s.preview_word.clone()])
 }
 
-priv fn image_step_owner(r: view bglyph.model.Rule) -> str {
-    "${r.id}:${r.output.kind_str()}:${r.output.drawing_mode_str()}"
+priv fn image_step_owner(r: view bglyph.model.Rule, word_index: u64) -> str {
+    "${r.id}:$word_index:${r.output.kind_str()}:${r.output.drawing_mode_str()}"
 }
 
 priv fn step_caption_upto(typed: str, lang: bglyph.i18n.Lang) -> str {
@@ -2104,18 +2187,19 @@ priv fn wanted_image_steps(s: view GuiState, eff_proj: view bglyph.model.Project
     if s.top_view_mode == 1 || (s.top_view_mode == 0 && s.guided_step != 1) {
         return .None
     }
-    let .Some(r) = eff_proj.rules.get_view(s.selected_rule_idx) else { return .None }
+    let .Some(rule) = eff_proj.rules.get_view(s.selected_rule_idx) else { return .None }
+    let word_index = word_index(s, rule)
     let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
-    let owner = image_step_owner(r)
+    let owner = image_step_owner(rule, word_index)
     let key = "${s.project_epoch}:${s.rules_generation}:$bg_rgb:$fg_rgb:${s.lang == .Ja}:$owner"
     if key == s.applied_steps_key {
         return .None
     }
-    let steps = image_steps_for_rule(r, s.lang)
+    let steps = image_steps_for_rule(bglyph.compiler.word_as_rule(rule, word_index), s.lang)
     if steps.is_empty() {
         return .None
     }
-    .Some(ImageStepJob { key, owner, rule_id: r.id.clone(), steps: move steps })
+    .Some(ImageStepJob { key, owner, rule_id: rule.id.clone(), word_index, steps: move steps })
 }
 
 /// Captures a coalesced `PreviewJob` if the project/rules generation or visible preview parameters changed.
@@ -2195,6 +2279,7 @@ pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
 priv fn image_step_viewport(
     ctx: view PreviewWorkerCtx,
     rule_id: str,
+    word_index: u64,
     look: ImageStepView,
 ) -> Option<bglyph.platform.ZoomCropViewport> {
     match look {
@@ -2203,7 +2288,7 @@ priv fn image_step_viewport(
         .OverlayPattern { from_part } => {
             let upem = (bglyph.compiler.cached_units_per_em(ctx.compile_cache) ?? return .None).to_f64()
             for plan in ctx.cached_rule_plans {
-                if plan.rule_id != rule_id { continue }
+                if plan.rule_id != rule_id || plan.word_index != word_index { continue }
                 let b = plan.overlay_bounds_units ?? return .None
                 let before: i32 = 0
                 for k in 0..std.num.min<u64>(from_part, plan.segments.len()) {
@@ -2257,10 +2342,13 @@ pub fn execute_preview_job(
                 ctx.cached_ttf_bytes = .None
                 ctx.cached_rule_plans = []
                 ctx.cached_diagnostics = diags.clone()
-                ctx.cached_error_msg = if diags.len() > 0 {
-                    "[${diags[0].code}] ${diags[0].message}"
-                } else {
-                    "Build failed"
+                // Notes about other words may come before what stopped the build
+                ctx.cached_error_msg = "Build failed"
+                for d in diags {
+                    if d.severity == .Error {
+                        ctx.cached_error_msg = "[${d.code}] ${d.message}"
+                        break
+                    }
                 }
             },
         }
@@ -2405,7 +2493,7 @@ pub fn execute_preview_job(
         let bitmaps: Vec<bglyph.platform.RenderedBitmap> = []
         if ctx.cached_compile_ok && ctx.cached_ttf_bytes is .Some(ttf) {
             for st in sj.steps {
-                let area = image_step_viewport(ctx, sj.rule_id, st.look)
+                let area = image_step_viewport(ctx, sj.rule_id, sj.word_index, st.look)
                 let em_px: u32 = if area is .Some(z) {
                     // Sized to be drawn 1:1 on a 2x display, so fine overlay patterns stay crisp
                     let fit = std.f64.min(200.0 / z.width_em.val(), 160.0 / z.height_em.val())
@@ -4515,11 +4603,12 @@ priv fn call_auto_reveal_stroke_placement(
 }
 
 /// Reconciles `old_segs` against an edited `new_input` by preserving existing split byte boundaries
-/// that still land on valid atomic character cluster boundaries, falling back to `suggest_composition_segments`
-/// only when all previous split positions were removed.
+/// that still land on valid atomic character cluster boundaries. Only when all previous split positions were
+/// removed, a new split is proposed that goes together with those of the rule's other words, `others`.
 priv fn reconcile_composition_on_input_edit(
     comp: view bglyph.model.Composition,
     new_input: str,
+    others: view Vec<Vec<str>>,
 ) -> bglyph.model.Composition {
     let clusters = bglyph.compiler.split_atomic_clusters(new_input.clone())
     let mode_str = comp.mode_str()
@@ -4551,7 +4640,7 @@ priv fn reconcile_composition_on_input_edit(
                 let s1: view str = new_input[c0..new_input.len()]
                 [s0.to_owned(), s1.to_owned()]
             } else {
-                bglyph.compiler.suggest_composition_segments(new_input.clone(), "overlay")
+                bglyph.compiler.suggest_segments_beside(new_input.clone(), "overlay", others)
             }
         } else if !matched_cuts.is_empty() {
             let built: Vec<str> = Vec.with_capacity(matched_cuts.len() + 1)
@@ -4565,7 +4654,7 @@ priv fn reconcile_composition_on_input_edit(
             built.push(tail.to_owned())
             built
         } else {
-            bglyph.compiler.suggest_composition_segments(new_input.clone(), mode_str)
+            bglyph.compiler.suggest_segments_beside(new_input.clone(), mode_str, others)
         }
     }
 
@@ -4624,21 +4713,248 @@ priv fn drawing_mode_index(out: view bglyph.model.RuleOutput) -> u64 {
     }
 }
 
-/// An owned copy of the selected rule's composition, so that the state can change while it is used.
+/// An owned copy of the composition over the selected word, so that the state can change while it is used.
 priv fn selected_composition(s: view GuiState) -> Option<bglyph.model.Composition> {
-    if s.selected_rule_idx < s.project.rules.len() {
-        s.project.rules[s.selected_rule_idx].output.composition_view().to_owned()
+    if selected_word_rule(s) is .Some(r) { r.output.composition_view().to_owned() } else { .None }
+}
+
+/// Gives the selected word another composition. What all words of a rule share changes for all of them.
+/// The caller records the undo step first.
+priv fn apply_selected_composition(mut s: GuiState, next: bglyph.model.Composition) {
+    let ix = s.selected_rule_idx
+    if s.project.rules[ix].also_inputs.is_empty() {
+        s.project.rules[ix].output = s.project.rules[ix].output.with_composition(.Some(next.clone()))
     } else {
-        .None
+        let at = word_index(s, s.project.rules[ix])
+        let words = bglyph.compiler.list_words(s.project.rules[ix])
+        for k in 0..words.len() {
+            if k == at {
+                words[k].composition = .Some(next.clone())
+            } else if words[k].composition is .Some(c) {
+                let same = bglyph.compiler.with_shared_settings(c, next)
+                words[k].composition = .Some(same)
+            }
+        }
+        bglyph.compiler.store_words(mut s.project.rules[ix], words)
+    }
+    s.words.fresh = false
+    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+    mark_project_edited_fast(mut s, false)
+}
+
+/// The selected rule, its drawing mode, the selected word, and how all of its words are split.
+priv fn splits_now(s: view GuiState) -> Option<(str, str, u64, Vec<Vec<str>>)> {
+    let .Some(r) = s.project.rules.get_view(s.selected_rule_idx) else { return .None }
+    let .Some(comp) = r.output.composition_view() else { return .None }
+    let now: Vec<Vec<str>> = []
+    for one in bglyph.compiler.words_as_rules(r) {
+        now.push(rule_composition_segments(one) ?? [])
+    }
+    let at = word_index(s, r)
+    // A single character cannot be split
+    if at >= now.len() || bglyph.compiler.split_atomic_clusters(std.text.join(now[at].clone(), "")).len() < 2 { return .None }
+    .Some((r.id.clone(), comp.mode_str(), at, now))
+}
+
+/// The answer to "Suggest", unless something it depends on has changed since.
+pub fn current_split_suggestion(s: view GuiState) -> Option<SplitSuggestion> {
+    let .Some(sug) = s.split_suggestion.clone() else { return .None }
+    let .Some((rule_id, mode, word, now)) = splits_now(s) else { return .None }
+    if rule_id == sug.rule_id && mode == sug.mode && word == sug.word && now == sug.now { .Some(sug) } else { .None }
+}
+
+/// Splits the words of the selected rule like `splits`, with equal parts. Words that are split like that
+/// already stay as they are. The caller records the undo step first.
+priv fn split_words_like(mut s: GuiState, splits: view Vec<Vec<str>>) {
+    let ix = s.selected_rule_idx
+    let words = bglyph.compiler.list_words(s.project.rules[ix])
+    for k in 0..words.len() {
+        if k >= splits.len() { break }
+        if words[k].composition is .Some(comp) {
+            if comp.segments_view() == splits[k] { continue }
+            let even: bglyph.model.Composition = match comp {
+                .Slices { extra_json, .. } => .Slices { segments: splits[k].clone(), weights: .None, extra_json: extra_json.clone() },
+                .Overlay { .. } => with_segments(comp, splits[k]),
+                .Reveal { .. } => with_reveal(with_segments(comp, splits[k]), .Some(Vec.filled(splits[k].len(), zero_em())), .None, .None, .None),
+            }
+            words[k].composition = .Some(even)
+        }
+    }
+    bglyph.compiler.store_words(mut s.project.rules[ix], words)
+}
+
+/// How the words of a rule other than `k` are split.
+priv fn splits_of_others(words: view Vec<bglyph.compiler.RuleWord>, k: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for i in 0..words.len() {
+        if i == k { continue }
+        if words[i].composition is .Some(c) { out.push(c.segments_view().to_owned()) }
+    }
+    out
+}
+
+/// A composition for a word nobody has set anything for yet: drawn like `like`, which belongs to another
+/// word of the rule, over `segs`.
+priv fn composition_like(s: view GuiState, like: view bglyph.model.Composition, segs: [str]) -> bglyph.model.Composition {
+    match like {
+        .Slices { extra_json, .. } => .Slices { segments: segs.to_vec(), weights: .None, extra_json: extra_json.clone() },
+        .Overlay { .. } => with_segments(like, segs.to_vec()),
+        .Reveal { width_em, .. } => {
+            let adj: Vec<bglyph.model.FiniteF64> = Vec.filled(segs.len(), zero_em())
+            let place = call_auto_reveal_stroke_placement(s, segs, adj)
+            let moved = with_reveal(with_segments(like, segs.to_vec()), .Some(adj), .None, .None, .None)
+            if place is .Some(res) {
+                let w = if res.1 > 0.005 { round_em_6(res.1) } else { width_em }
+                with_reveal(moved, .None, .Some([round_em_6(res.0[0]), round_em_6(res.0[1])]), .Some(w), .None)
+            } else {
+                moved
+            }
+        },
     }
 }
 
-/// Gives the selected rule another composition. The caller records the undo step first.
-priv fn apply_selected_composition(mut s: GuiState, next: bglyph.model.Composition) {
+/// Changes word `k` of the selected rule to `text`. The caller records the undo step first.
+priv fn put_word(mut s: GuiState, k: u64, text: str) {
     let ix = s.selected_rule_idx
-    s.project.rules[ix].output = s.project.rules[ix].output.with_composition(.Some(next.clone()))
-    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-    mark_project_edited_fast(mut s, false)
+    let words = bglyph.compiler.list_words(s.project.rules[ix])
+    if k >= words.len() { return }
+    let next: Option<bglyph.model.Composition> = if words[k].composition is .Some(comp) {
+        let others = splits_of_others(words, k)
+        .Some(if s.words.fresh {
+            composition_like(s, comp, bglyph.compiler.suggest_segments_beside(text.clone(), comp.mode_str(), others))
+        } else {
+            reconcile_composition_on_input_edit(comp, text.clone(), others)
+        })
+    } else {
+        .None
+    }
+    if next is .Some(comp) { show_segments_in_preview(mut s, comp.segments_view()) }
+    words[k].composition = next
+    words[k].text = text.clone()
+    bglyph.compiler.store_words(mut s.project.rules[ix], words)
+    words_changed(mut s)
+}
+
+/// Adds a word before the `k`-th and selects it.
+priv fn insert_word(mut s: GuiState, k: u64, text: str) {
+    let ix = s.selected_rule_idx
+    let words = bglyph.compiler.list_words(s.project.rules[ix])
+    let at = std.num.min<u64>(k, words.len())
+    let grown: Vec<bglyph.compiler.RuleWord> = Vec.with_capacity(words.len() + 1)
+    for i in 0..(words.len() + 1) {
+        if i == at { grown.push(bglyph.compiler.RuleWord { text: "", composition: words[0].composition.clone(), extra_json: [] }) }
+        if i < words.len() { grown.push(words[i].clone()) }
+    }
+    if grown[at].composition is .Some(c) { grown[at].composition = .Some(with_segments(c, [])) }
+    bglyph.compiler.store_words(mut s.project.rules[ix], grown)
+    s.words.at = at
+    s.words.fresh = true
+    put_word(mut s, at, text)
+}
+
+/// Takes word `k` out of the selected rule, which keeps at least one. If it was the selected word, `then`
+/// (counted without it) is selected.
+priv fn take_out_word(mut s: GuiState, k: u64, then: u64) {
+    let ix = s.selected_rule_idx
+    let words = bglyph.compiler.list_words(s.project.rules[ix])
+    if k >= words.len() || words.len() < 2 { return }
+    let kept: Vec<bglyph.compiler.RuleWord> = Vec.with_capacity(words.len() - 1)
+    for i in 0..words.len() {
+        if i != k { kept.push(words[i].clone()) }
+    }
+    bglyph.compiler.store_words(mut s.project.rules[ix], kept)
+    if s.words.at == k {
+        s.words.open = false
+        s.words.fresh = false
+        s.words.at = std.num.min<u64>(then, kept.len() - 1)
+        sync_preview_for_rule_selection(mut s, ix, false)
+    } else if s.words.at > k {
+        s.words.at -= 1
+    }
+    if s.words.slot > k { s.words.slot -= 1 }
+    words_changed(mut s)
+}
+
+priv fn words_changed(mut s: GuiState) {
+    let ix = s.selected_rule_idx
+    s.split_suggestion = .None
+    if s.project.rules[ix].output.composition_view().is_some() {
+        record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
+    }
+    if s.preview_mode == 0 { s.preview_word = selected_word_text(s) }
+    let filter_active = !s.search_query.trim().is_empty()
+    mark_project_edited_fast(mut s, filter_active)
+}
+
+/// Turns the open word into a chip. The empty field then stands behind the last one.
+priv fn close_word(mut s: GuiState) {
+    let state: Option<(u64, Vec<str>)> = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { .Some((word_index(s, r), r.words())) } else { .None }
+    let .Some((at, words)) = state else { return }
+    let was_open = s.words.open
+    s.words.open = false
+    s.words.fresh = false
+    s.words.left = false
+    s.words.slot = words.len()
+    if !was_open { return }
+    for k in 0..words.len() {
+        if k == at || words[k] != words[at] { continue }
+        // Typing it a second time was one step, and so is leaving it out again
+        push_undo_snapshot_grouped(mut s, "input:${s.selected_rule_idx}:$at")
+        take_out_word(mut s, at, if k > at { k - 1 } else { k })
+        s.words.slot = words.len() - 1
+        s.status_banner = bglyph.i18n.fmt(s.lang, "gui.words.repeated", [words[at].clone()])
+        s.status_is_error = false
+        break
+    }
+    s.undo_group_tag = "" // the next word is a step of its own
+}
+
+/// Makes the word field follow the selected rule, whatever changed it.
+priv fn show_words(mut s: GuiState) {
+    let state: Option<(str, u64, bool)> = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { .Some((r.id.clone(), r.word_count(), r.input.is_empty())) } else { .None }
+    let .Some((id, n, first_empty)) = state else { return }
+    if s.words.owner != id { start_words(mut s) }
+    if s.words.at >= n {
+        s.words.at = n - 1
+        s.words.open = false
+    }
+    s.words.slot = std.num.min<u64>(s.words.slot, n)
+    // An empty chip would say nothing, so the only word is typed right away
+    if n == 1 && first_empty { s.words.open = true }
+    let shown = if s.words.open { selected_word_text(s) } else { "" }
+    s.words.show(shown)
+}
+
+/// Starts with the first word of the selected rule and no word open.
+priv fn start_words(mut s: GuiState) {
+    let state: Option<(str, u64)> = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { .Some((r.id.clone(), r.word_count())) } else { .None }
+    s.words.at = 0
+    s.words.open = false
+    s.words.fresh = false
+    s.words.left = false
+    if state is .Some(st) {
+        s.words.owner = st.0.clone()
+        s.words.slot = st.1
+    }
+}
+
+/// Where the word field is. The row it stands in has the same key wherever that row is, so typing goes on
+/// undisturbed when the chips wrap differently.
+pub fn word_field_id(s: view GuiState) -> ui.Id {
+    let body_key = if s.viewport_w >= WIDE_LAYOUT_MIN_W { "wide_body" } else { "compact_body" }
+    ui.key("root").child(body_key).child("center_scroll").child("word_box").child("typing_row").child("rule_in_f")
+}
+
+/// Shows the preview and the splits of word `k`.
+priv fn show_word_in_preview(mut s: GuiState, k: u64) {
+    s.words.at = k
+    s.split_suggestion = .None
+    s.undo_group_tag = ""
+    let ix = s.selected_rule_idx
+    sync_preview_for_rule_selection(mut s, ix, false)
+    let word = selected_word_text(s)
+    if s.preview_mode == 0 && !word.is_empty() { s.preview_word = word }
+    bump_preview_only(mut s)
 }
 
 priv fn show_segments_in_preview(mut s: GuiState, segs: view Vec<str>) {
@@ -4839,7 +5155,7 @@ priv fn composition_for_mode(
         .None
     }
     if remembered is .Some(prev) {
-        let same_input = reconcile_composition_on_input_edit(prev, input)
+        let same_input = reconcile_composition_on_input_edit(prev, input, [])
         return .Some(if current is .Some(parts) { with_segments(same_input, parts) } else { same_input })
     }
 
@@ -4874,6 +5190,43 @@ priv fn composition_for_mode(
         ink_color: if s.light_mode || kind == "qr" { "#FFFFFF" } else { "#181A1F" },
         extra_json: [],
     })
+}
+
+/// Draws the further words of `rule` in the mode that `first`, the new composition of its first word, has.
+/// `rule` is still as it was before the change.
+priv fn further_words_for_mode(
+    s: view GuiState,
+    rule: view bglyph.model.Rule,
+    first: view bglyph.model.Composition,
+) -> Vec<bglyph.compiler.RuleWord> {
+    let words = bglyph.compiler.list_words(rule)
+    let mode = first.mode_str()
+    let draft = (try s.rule_output_drafts.get(rule.id.clone())).ok() ?? RuleOutputDraft.empty()
+    let fixed: Vec<Vec<str>> = [first.segments_view().to_owned()]
+    // Short words can be split in few ways, so they choose before long ones
+    let order: Vec<(u64, u64)> = []
+    for k in 1..words.len() { order.push((bglyph.compiler.split_atomic_clusters(words[k].text.clone()).len(), k)) }
+    order.sort()
+    for (_, k) in order {
+        let known = (try draft.further_words.get("$mode:${words[k].text}")).ok()
+        let known_parts: Vec<str> = if known is .Some(c) { c.segments_view().to_owned() } else { [] }
+        let now_parts: Vec<str> = if words[k].composition is .Some(c) { c.segments_view().to_owned() } else { [] }
+        let usable = now_parts.len() == 2 || (now_parts.len() > 2 && mode != "overlay")
+        // Leaving an overlay brings back the finer split it was made from
+        let wanted = if usable && !only_joins(now_parts, known_parts) { now_parts } else { known_parts }
+        let with_wanted = fixed.clone()
+        with_wanted.push(wanted.clone())
+        let parts = if wanted.len() >= 2 && bglyph.compiler.splits_fit(with_wanted, mode) {
+            wanted
+        } else {
+            bglyph.compiler.suggest_segments_beside(words[k].text.clone(), mode, fixed)
+        }
+        fixed.push(parts.clone())
+        let next = if known is .Some(c) { with_segments(c, parts) } else { composition_like(s, first, parts) }
+        words[k].composition = .Some(bglyph.compiler.with_shared_settings(next, first))
+    }
+    words[0].composition = .Some(first.to_owned())
+    words
 }
 
 priv fn format_neutral_item_id(n: u64) -> str {
@@ -5385,7 +5738,7 @@ priv fn next_default_trigger(rules: [bglyph.model.Rule], lang: bglyph.i18n.Lang)
         }
         let taken = false
         for r in rules {
-            if r.input == cand { taken = true }
+            for w in r.words() { if w == cand { taken = true } }
         }
         if !taken {
             return cand
@@ -5405,6 +5758,7 @@ pub fn gui_update(
 } {
     apply_msg(mut s, move msg, mut cmds)
     show_selected_text(mut s)
+    show_words(mut s)
 }
 
 /// Brings the line fields up to date with the selected word, whatever changed it.
@@ -5560,6 +5914,7 @@ priv fn apply_msg(
         .UndoEdit => {
             if s.undo_stack.pop_back() is .Some(prev) {
                 let follow = preview_follows_selected_rule(s)
+                let words_before = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word_count() } else { 0 }
                 s.undo_group_tag = ""
                 let glyph_changed = (s.project.font != prev.font) || (s.project.rules != prev.rules)
                 s.redo_stack.push(s.project.clone())
@@ -5567,6 +5922,12 @@ priv fn apply_msg(
                 s.unsaved = true
                 if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
                     s.selected_rule_idx = s.project.rules.len() - 1
+                }
+                let words_now = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word_count() } else { 0 }
+                if words_now != words_before {
+                    s.words.at = std.num.min<u64>(s.words.at, if words_now > 0 { words_now - 1 } else { 0 })
+                    s.words.open = false
+                    s.words.slot = words_now
                 }
                 if s.selected_proj_att_idx >= s.project.attachments.len() {
                     s.selected_proj_att_idx = if s.project.attachments.is_empty() { 0 } else { s.project.attachments.len() - 1 }
@@ -5588,6 +5949,7 @@ priv fn apply_msg(
         .RedoEdit => {
             if (try s.redo_stack.pop()).ok() is .Some(next_p) {
                 let follow = preview_follows_selected_rule(s)
+                let words_before = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word_count() } else { 0 }
                 s.undo_group_tag = ""
                 let glyph_changed = (s.project.font != next_p.font) || (s.project.rules != next_p.rules)
                 if s.undo_stack.len() >= MAX_UNDO_HISTORY {
@@ -5598,6 +5960,12 @@ priv fn apply_msg(
                 s.unsaved = true
                 if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
                     s.selected_rule_idx = s.project.rules.len() - 1
+                }
+                let words_now = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word_count() } else { 0 }
+                if words_now != words_before {
+                    s.words.at = std.num.min<u64>(s.words.at, if words_now > 0 { words_now - 1 } else { 0 })
+                    s.words.open = false
+                    s.words.slot = words_now
                 }
                 if s.selected_proj_att_idx >= s.project.attachments.len() {
                     s.selected_proj_att_idx = if s.project.attachments.is_empty() { 0 } else { s.project.attachments.len() - 1 }
@@ -5851,7 +6219,11 @@ priv fn apply_msg(
         },
         .SelectRule { index } => {
             if index < s.project.rules.len() {
-                s.selected_rule_idx = index
+                close_word(mut s)
+                if s.selected_rule_idx != index {
+                    s.selected_rule_idx = index
+                    start_words(mut s)
+                }
                 s.undo_group_tag = ""
                 let prev_rm = s.preview_run_mode
                 let prev_ze = s.preview_zoom_enabled
@@ -5862,8 +6234,8 @@ priv fn apply_msg(
                     || s.preview_zoom_enabled != prev_ze
                     || s.preview_zoom_cx_em != prev_zcx
                     || s.preview_zoom_cy_em != prev_zcy
-                if s.preview_mode == 0 && !s.project.rules[index].input.is_empty() {
-                    let next_w = s.project.rules[index].input.clone()
+                let next_w = selected_word_text(s)
+                if s.preview_mode == 0 && !next_w.is_empty() {
                     if s.preview_word != next_w || changed_view {
                         s.preview_word = next_w
                         bump_preview_only(mut s)
@@ -5876,9 +6248,11 @@ priv fn apply_msg(
         .JumpToDiagnosticRule { rule_id } => {
             let was_vis = is_preview_visible(s)
             let jumped_rule = false
+            close_word(mut s)
             for i in 0..s.project.rules.len() {
                 if s.project.rules[i].id == rule_id {
                     s.selected_rule_idx = i
+                    start_words(mut s)
                     s.top_view_mode = 0
                     s.guided_step = 1
                     s.workspace_tab = 0
@@ -5917,7 +6291,13 @@ priv fn apply_msg(
                 s.preview_request_id += 1
             }
         },
+        .JumpToWord { rule_id, word } => {
+            apply_msg(mut s, .JumpToDiagnosticRule { rule_id }, mut cmds)
+            let n = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word_count() } else { 0 }
+            if word < n && word > 0 { show_word_in_preview(mut s, word) }
+        },
         .AddRule => {
+            close_word(mut s)
             push_undo_snapshot(mut s)
             let new_id = next_unique_rule_id(s.project.rules, "rule")
             s.project.rules.push(bglyph.model.Rule {
@@ -5928,6 +6308,8 @@ priv fn apply_msg(
                 extra_json: [],
             })
             s.selected_rule_idx = s.project.rules.len() - 1
+            start_words(mut s)
+            s.words.open = true
             s.search_query = ""
             s.top_view_mode = 0
             s.guided_step = 1
@@ -5935,22 +6317,28 @@ priv fn apply_msg(
             s.compact_tab = 0
             point_preview_at_selected_rule(mut s)
             mark_project_edited_fast(mut s, true)
-            let body_key = if s.viewport_w >= WIDE_LAYOUT_MIN_W { "wide_body" } else { "compact_body" }
-            cmds.focus(ui.key("root").child(body_key).child("center_scroll").child("rule_in_f"))
+            cmds.focus(word_field_id(s))
         },
         .DuplicateSelectedRule => {
             if s.selected_rule_idx < s.project.rules.len() {
+                close_word(mut s)
                 push_undo_snapshot(mut s)
-                let src = s.project.rules[s.selected_rule_idx].clone()
-                let dup_id = next_unique_rule_id(s.project.rules, src.id)
-                s.project.rules.push(bglyph.model.Rule {
-                    id: dup_id,
-                    enabled: src.enabled,
-                    input: "${src.input}_copy",
-                    output: src.output,
-                    extra_json: src.extra_json,
-                })
+                let dup = s.project.rules[s.selected_rule_idx].clone()
+                dup.id = next_unique_rule_id(s.project.rules, dup.id)
+                let words = bglyph.compiler.list_words(dup)
+                let splits: Vec<Vec<str>> = []
+                for k in 0..words.len() {
+                    // One word may be in the font only once, so the copy needs words of its own
+                    let text = "${words[k].text}_copy"
+                    let next: Option<bglyph.model.Composition> = if words[k].composition is .Some(c) { .Some(reconcile_composition_on_input_edit(c, text.clone(), splits)) } else { .None }
+                    if next is .Some(c) { splits.push(c.segments_view().to_owned()) }
+                    words[k].composition = next
+                    words[k].text = text
+                }
+                bglyph.compiler.store_words(mut dup, words)
+                s.project.rules.push(move dup)
                 s.selected_rule_idx = s.project.rules.len() - 1
+                start_words(mut s)
                 s.search_query = ""
                 point_preview_at_selected_rule(mut s)
                 mark_project_edited_fast(mut s, true)
@@ -5996,6 +6384,7 @@ priv fn apply_msg(
                 }
                 push_undo_snapshot_grouped(mut s, "id:${s.selected_rule_idx}")
                 s.project.rules[s.selected_rule_idx].id = text.clone()
+                s.words.owner = text.clone()
                 if !old_id.is_empty() && !text.is_empty() {
                     for ai in 0..s.project.attachments.len() {
                         for ri in 0..s.project.attachments[ai].rule_ids.len() {
@@ -6018,23 +6407,91 @@ priv fn apply_msg(
             }
         },
         .SetRuleInput { text } => {
-            if s.selected_rule_idx < s.project.rules.len() && s.project.rules[s.selected_rule_idx].input != text {
-                let ix = s.selected_rule_idx
-                push_undo_snapshot_grouped(mut s, "input:${s.selected_rule_idx}")
-                s.project.rules[ix].input = text.clone()
-                s.suggested_segments_preview = .None
-                if selected_composition(s) is .Some(comp) {
-                    let next_comp = reconcile_composition_on_input_edit(comp, text.clone())
-                    show_segments_in_preview(mut s, next_comp.segments_view())
-                    s.project.rules[ix].output = s.project.rules[ix].output.with_composition(.Some(next_comp))
-                    record_rule_output_draft(mut s.rule_output_drafts, s.project.rules[ix].id.clone(), s.project.rules[ix].output)
-                }
-                if s.preview_mode == 0 {
-                    s.preview_word = text
-                }
-                let filter_active = !s.search_query.trim().is_empty()
-                mark_project_edited_fast(mut s, filter_active)
+            show_words(mut s)
+            if s.selected_rule_idx < s.project.rules.len() && selected_word_text(s) != text {
+                let at = word_index(s, s.project.rules[s.selected_rule_idx])
+                push_undo_snapshot_grouped(mut s, "input:${s.selected_rule_idx}:$at")
+                put_word(mut s, at, text)
             }
+        },
+        .EditWordField { change } => {
+            show_words(mut s)
+            if s.selected_rule_idx >= s.project.rules.len() { return }
+            let op = change.operation
+            // Each pasted line is a word
+            let more: Vec<str> = []
+            if op is .Paste && change.text.contains("\n") {
+                for line in change.text.split("\n") {
+                    let word = line.trim()
+                    if !word.is_empty() { more.push(word.clone()) }
+                }
+                change.text = if more.is_empty() { "" } else { more[0].clone() }
+            }
+            let was_empty = s.words.field.value.is_empty()
+            let changed = s.words.field.apply_change(change) is .Changed
+            let ix = s.selected_rule_idx
+            let n = s.project.rules[ix].word_count()
+            let at = word_index(s, s.project.rules[ix])
+            let text = s.words.field.value.clone()
+            if !changed {
+                if op is .Undo {
+                    apply_msg(mut s, .UndoEdit, mut cmds)
+                } else if op is .Redo {
+                    apply_msg(mut s, .RedoEdit, mut cmds)
+                } else if op is .Backspace && was_empty && !s.words.open && s.words.slot > 0 {
+                    // Nothing to delete here, so go on with the chip before the field
+                    apply_msg(mut s, .SelectWord { word: s.words.slot - 1 }, mut cmds)
+                }
+                return
+            }
+            if s.words.open {
+                push_undo_snapshot_grouped(mut s, "input:$ix:$at")
+                if text.is_empty() && n > 1 {
+                    take_out_word(mut s, at, at)
+                    s.words.slot = at
+                } else {
+                    put_word(mut s, at, text)
+                }
+            } else if !text.is_empty() {
+                let slot = s.words.slot
+                push_undo_snapshot_grouped(mut s, "input:$ix:$slot")
+                insert_word(mut s, slot, text)
+                s.words.open = true
+            }
+            for i in 1..more.len() {
+                close_word(mut s)
+                let end = s.words.slot
+                push_undo_snapshot_grouped(mut s, "input:$ix:$end")
+                insert_word(mut s, end, more[i].clone())
+                s.words.open = true
+            }
+        },
+        .CloseWord => { close_word(mut s) },
+        .WordFieldEntered => { s.words.left = false },
+        .WordFieldLeft => { s.words.left = s.words.open },
+        .SelectWord { word } => {
+            show_words(mut s)
+            let target = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word(word) } else { "" }
+            close_word(mut s)
+            // Closing a repeated word takes it out, which moves the ones behind it
+            let words: Vec<str> = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.words() } else { [] }
+            if words.is_empty() { return }
+            let k = std.num.min<u64>(word, words.len() - 1)
+            if words[k] != target && k > 0 && words[k - 1] == target { k -= 1 }
+            show_word_in_preview(mut s, k)
+            s.words.open = true
+            s.words.show(words[k].clone())
+            cmds.focus(word_field_id(s))
+        },
+        .RemoveWord { word } => {
+            show_words(mut s)
+            let n = if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) { r.word_count() } else { 0 }
+            if n < 2 || word >= n { return }
+            if word != s.words.at { close_word(mut s) }
+            push_undo_snapshot(mut s)
+            take_out_word(mut s, word, word)
+            s.words.open = false
+            s.words.slot = n - 1
         },
         .SetRuleOutputKind { kind_idx } => {
             if s.selected_rule_idx < s.project.rules.len() {
@@ -6287,7 +6744,29 @@ priv fn apply_msg(
                 let next_comp = composition_for_mode(s, rule, target_mode)
                 let old_parts: Vec<str> = if rule_composition_segments(rule) is .Some(p) { p } else { [] }
                 push_undo_snapshot(mut s)
-                s.project.rules[ix].output = rule.output.with_composition(next_comp)
+                if !rule.also_inputs.is_empty() {
+                    let draft = (try s.rule_output_drafts.get(rule.id.clone())).ok() ?? RuleOutputDraft.empty()
+                    for w in bglyph.compiler.list_words(rule) {
+                        if w.composition is .Some(c) { draft.further_words.insert("${c.mode_str()}:${w.text}", c.clone()) }
+                    }
+                    s.rule_output_drafts.insert(rule.id.clone(), move draft)
+                    if next_comp is .Some(first) {
+                        let words = further_words_for_mode(s, rule, first)
+                        bglyph.compiler.store_words(mut s.project.rules[ix], words)
+                        // The first word chose before the others. If that leaves no split for one of them,
+                        // all choose again
+                        if splits_now(s) is .Some((_, mode, word, now)) && !bglyph.compiler.splits_fit(now, mode) {
+                            let better = bglyph.compiler.suggest_splits_together(now, word, mode)
+                            if bglyph.compiler.splits_fit(better, mode) { split_words_like(mut s, better) }
+                        }
+                    } else {
+                        let words = bglyph.compiler.list_words(rule)
+                        for k in 0..words.len() { words[k].composition = .None }
+                        bglyph.compiler.store_words(mut s.project.rules[ix], words)
+                    }
+                } else {
+                    s.project.rules[ix].output = rule.output.with_composition(next_comp)
+                }
                 if target_mode == 2 && old_parts.len() > 2 && rule_composition_segments(s.project.rules[ix]) is .Some(parts) {
                     s.status_banner = bglyph.i18n.fmt(s.lang, "gui.comp.overlay_two_parts", [std.text.join(parts, "｜")])
                     s.status_is_error = false
@@ -6317,7 +6796,7 @@ priv fn apply_msg(
         },
         .ToggleRuleSegmentBoundary { boundary_idx } => {
             if selected_composition(s) is .Some(comp) {
-                let clusters = bglyph.compiler.split_atomic_clusters(s.project.rules[s.selected_rule_idx].input.clone())
+                let clusters = bglyph.compiler.split_atomic_clusters(selected_word_text(s))
                 let m = clusters.len()
                 if m < 2 || boundary_idx + 1 >= m { return }
                 if comp is .Overlay { .. } {
@@ -6434,31 +6913,28 @@ priv fn apply_msg(
             }
         },
         .SuggestRuleSegments => {
-            if selected_composition(s) is .Some(comp) {
-                let r = s.project.rules[s.selected_rule_idx].clone()
-                let cand = bglyph.compiler.suggest_composition_segments(r.input, comp.mode_str())
-                if cand.len() >= 2 {
-                    s.suggested_segments_preview = .Some((r.id, move cand))
-                }
+            s.split_suggestion = if splits_now(s) is .Some((rule_id, mode, word, now)) {
+                let splits = bglyph.compiler.suggest_splits_together(now, word, mode)
+                let fits = now.len() < 2 || bglyph.compiler.splits_fit(splits, mode)
+                .Some(SplitSuggestion { rule_id, mode, word, now, splits: if fits { .Some(splits) } else { .None } })
+            } else {
+                .None
             }
         },
         .DismissSuggestedRuleSegments => {
-            s.suggested_segments_preview = .None
+            s.split_suggestion = .None
         },
         .ApplySuggestedRuleSegments => {
-            let pending = s.suggested_segments_preview.clone()
-            s.suggested_segments_preview = .None
-            if selected_composition(s) is .Some(comp) && pending is .Some(pair) {
-                if pair.0 != s.project.rules[s.selected_rule_idx].id || pair.1.len() < 2 { return }
+            let pending = current_split_suggestion(s)
+            s.split_suggestion = .None
+            if pending is .Some(sug) && sug.splits is .Some(splits) && splits != sug.now {
                 push_undo_snapshot(mut s)
-                show_segments_in_preview(mut s, pair.1)
+                show_segments_in_preview(mut s, splits[sug.word])
                 s.preview_isolated_idx = 0
-                let even: bglyph.model.Composition = match comp {
-                    .Slices { extra_json, .. } => .Slices { segments: pair.1.clone(), weights: .None, extra_json: extra_json.clone() },
-                    .Overlay { .. } => with_segments(comp, pair.1),
-                    .Reveal { .. } => with_reveal(with_segments(comp, pair.1), .Some(Vec.filled(pair.1.len(), zero_em())), .None, .None, .None),
-                }
-                apply_selected_composition(mut s, even)
+                split_words_like(mut s, splits)
+                s.words.fresh = false
+                record_rule_output_draft(mut s.rule_output_drafts, sug.rule_id, s.project.rules[s.selected_rule_idx].output)
+                mark_project_edited_fast(mut s, false)
             }
         },
         .SetRuleSliceWeightText { seg_idx, text } => {
@@ -6638,11 +7114,12 @@ priv fn apply_msg(
                 s.preview_mode = 0
                 s.preview_run_mode = target
                 if target == 1 && s.selected_rule_idx < s.project.rules.len() {
-                    let trig = s.project.rules[s.selected_rule_idx].input.clone()
+                    let trig = selected_word_text(s)
                     if !trig.is_empty() {
                         s.preview_word = trig
                     }
-                    if rule_composition_segments(s.project.rules[s.selected_rule_idx]) is .Some(rs) {
+                    if selected_composition(s) is .Some(own) {
+                        let rs: Vec<str> = own.segments_view().to_owned()
                         s.preview_custom_segments = rs.clone()
                         s.preview_custom_segments_input = std.text.join(rs, "｜")
                     }
@@ -6704,12 +7181,10 @@ priv fn apply_msg(
         },
         .CenterPreviewZoomOnRule => {
             s.preview_zoom_enabled = true
-            if s.selected_rule_idx < s.project.rules.len() {
-                if s.project.rules[s.selected_rule_idx].output.composition_view() is .Some(.Reveal { center_em, width_em, .. }) {
-                    s.preview_zoom_cx_em = center_em[0].val()
-                    s.preview_zoom_cy_em = center_em[1].val()
-                    s.preview_zoom_width_em = std.f64.clamp(width_em.val() * 2.5, 0.05, 1.8)
-                }
+            if selected_composition(s) is .Some(.Reveal { center_em, width_em, .. }) {
+                s.preview_zoom_cx_em = center_em[0].val()
+                s.preview_zoom_cy_em = center_em[1].val()
+                s.preview_zoom_width_em = std.f64.clamp(width_em.val() * 2.5, 0.05, 1.8)
             }
             bump_preview_only(mut s)
         },
@@ -6892,7 +7367,7 @@ priv fn apply_msg(
         },
         .TestSelectedRuleInPreview => {
             if s.selected_rule_idx < s.project.rules.len() {
-                let trig = s.project.rules[s.selected_rule_idx].input.clone()
+                let trig = selected_word_text(s)
                 if !trig.is_empty() {
                     s.preview_mode = 0
                     s.preview_run_mode = 0
@@ -8848,11 +9323,13 @@ priv fn gui_diag_message(s: view GuiState, diag: view bglyph.model.Diagnostic) -
         "REVEAL_SMALL_STENCIL_HINT" => "gui.diag.reveal_small",
         "IMAGE_ASSET_NOT_FOUND" => "gui.diag.image_missing",
         "TEXT_LINES_BELOW" => "gui.diag.text_lines",
+        "SEGMENT_CONFLICT" => return "${diag.message}${if s.lang == .Ja { "" } else { " " }}${diag.suggestion}",
         _ => return diag.message.clone(),
     }
     for r in s.project.rules {
         if r.id == diag.rule_id {
-            return bglyph.i18n.fmt(s.lang, key, [truncate_display(r.input.clone(), 32), "${blank_lines_under_word(s, r)}"])
+            let word = r.word(bglyph.model.word_of_field(diag.field))
+            return bglyph.i18n.fmt(s.lang, key, [truncate_display(word, 32), "${blank_lines_under_word(s, r)}"])
         }
     }
     diag.message.clone()
@@ -8990,9 +9467,22 @@ priv fn draw_combo_column(
     }
 }
 
-/// One quiet line when the word works everywhere, or a plain explanation of where it does not.
+/// The part of a word that not every environment treats as one piece, with how limited it is, or `.None`
+/// for a word that works everywhere. `r` has only this word. An unusable word counts as `.Invalid`.
+priv fn limited_part(r: view bglyph.model.Rule) -> Option<(str, bglyph.compiler.TriggerRunCompat)> {
+    let parts: Vec<str> = if rule_composition_segments(r) is .Some(segs) { segs } else { [r.input.clone()] }
+    for p in parts {
+        let c = bglyph.compiler.classify_trigger_run_compat(p.clone())
+        if c != .UniversalSingleRun { return .Some((p.clone(), c)) }
+    }
+    .None
+}
+
+/// One quiet line when the words of a rule work everywhere, or a plain explanation of where one does not.
+/// `ones` are the words, each as a rule of its own; `at` is the selected one.
 priv fn draw_rule_compat_strip(
-    r: view bglyph.model.Rule,
+    ones: view Vec<bglyph.model.Rule>,
+    at: u64,
     lang: bglyph.i18n.Lang,
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
@@ -9001,41 +9491,43 @@ priv fn draw_rule_compat_strip(
         font: ui.Font.sized(12.5, 0u8),
         color: .Some(th.ok),
     })
+    let several = ones.len() > 1
+    let good: u64 = 0
+    let shown: Option<(u64, str, bglyph.compiler.TriggerRunCompat)> = .None
+    for k in 0..ones.len() {
+        let .Some(one) = ones.get_view(k) else { continue }
+        let .Some((part, c)) = limited_part(one) else {
+            good += 1
+            continue
+        }
+        if c == .Invalid && !bglyph.model.rule_output_has_composition(one.output) { continue }
+        // Explain the selected word if it needs that, else the first that does
+        if shown.is_none() || k == at { shown = .Some((k, part, c)) }
+    }
+    if good == ones.len() {
+        v.text("rule_compat_ok", if several { bglyph.i18n.fmt(lang, "gui.compat.ok_all", ["$good"]) } else { bglyph.i18n.tr(lang, "gui.compat.ok") }, ok_st)
+        return
+    }
+    if good > 0 { v.text("rule_compat_ok", bglyph.i18n.fmt(lang, if good == 1 { "gui.compat.ok_other" } else { "gui.compat.ok_others" }, ["$good"]), ok_st) }
+    let .Some((k, part, kind)) = shown else { return }
     let title = ""
     let note = ""
     let failing: Vec<ComboExample> = []
-    if rule_composition_segments(r) is .Some(segs) {
-        let risky: Option<str> = .None
-        for seg in segs {
-            if bglyph.compiler.classify_trigger_run_compat(seg.clone()) != .UniversalSingleRun {
-                risky = .Some(seg.clone())
-                break
-            }
-        }
-        let .Some(rs) = risky else {
-            v.text("rule_compat_ok", bglyph.i18n.tr(lang, "gui.compat.ok"), ok_st)
-            return
-        }
-        title = if lang == .Ja { "「$rs」が反応しない環境があります" } else { "'$rs' does not work everywhere" }
+    if bglyph.model.rule_output_has_composition(ones[k].output) {
+        title = if lang == .Ja { "「$part」が反応しない環境があります" } else { "'$part' does not work everywhere" }
         note = bglyph.i18n.tr(lang, "gui.compat.part_note")
     } else {
-        match bglyph.compiler.classify_trigger_run_compat(r.input.clone()) {
-            .Invalid => return,
-            .UniversalSingleRun => {
-                v.text("rule_compat_ok", bglyph.i18n.tr(lang, "gui.compat.ok"), ok_st)
-                return
-            },
-            .MacSafariOrWebShaperOnly => {
-                title = bglyph.i18n.tr(lang, "gui.compat.mac_only")
-                note = bglyph.i18n.tr(lang, "gui.compat.mac_only_note")
-                failing = combos_that_may_fail(false)
-            },
-            .WebShaperOnly => {
-                title = bglyph.i18n.tr(lang, "gui.compat.web_only")
-                note = bglyph.i18n.tr(lang, "gui.compat.web_only_note")
-                failing = combos_that_may_fail(true)
-            },
-        }
+        let web = kind == .WebShaperOnly
+        title = bglyph.i18n.tr(lang, if web { "gui.compat.web_only" } else { "gui.compat.mac_only" })
+        note = bglyph.i18n.tr(lang, if web { "gui.compat.web_only_note" } else { "gui.compat.mac_only_note" })
+        failing = combos_that_may_fail(web)
+    }
+    if several && ones[k].input != part {
+        let w = truncate_display(ones[k].input.clone(), 24)
+        title = if lang == .Ja { "「$w」の$title" } else { "$w: $title" }
+    } else if several && !bglyph.model.rule_output_has_composition(ones[k].output) {
+        let w = truncate_display(ones[k].input.clone(), 24)
+        title = if lang == .Ja { "「$w」は $title" } else { "$w: $title" }
     }
 
     let (box_st, title_st, body_st) = alert_styles(mut v, false, th)
@@ -9088,6 +9580,8 @@ priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.every("shot_driver", std.time.millis(60), .NoOp)
     } else {
         sh.every("disk_watch", std.time.millis(1500), .CheckExternalDisk)
+        // Not at once: chips that move while the mouse button is down would make the click miss
+        if s.words.left && s.words.open { sh.every("close_word", std.time.millis(180), .CloseWord) }
         if s.splash_active {
             sh.every("splash_frame", std.time.millis(16), .NoOp)
             // The run loop ends the startup screen; this only covers a host without a clock.
@@ -9619,9 +10113,9 @@ priv fn draw_guided_stepper_bar(
     th: GuiBrandTheme,
 ) {
     let lang = s.lang
-    let enabled_rules: u64 = 0
+    let enabled_words: u64 = 0
     for r in s.project.rules {
-        if r.enabled { enabled_rules += 1 }
+        if r.enabled { enabled_words += r.word_count() }
     }
     let att_cnt = s.project.attachments.len()
     let prot_cnt: u64 = 0
@@ -9642,9 +10136,9 @@ priv fn draw_guided_stepper_bar(
         "Missing: $base_name"
     }
     let sub2 = if lang == .Ja {
-        "$enabled_rules 件の言葉"
+        "$enabled_words 件の言葉"
     } else {
-        if enabled_rules == 1 { "1 word" } else { "$enabled_rules words" }
+        if enabled_words == 1 { "1 word" } else { "$enabled_words words" }
     }
     let sub3 = if att_cnt == 0 {
         if lang == .Ja { "なし（省略できます）" } else { "None (optional)" }
@@ -9985,12 +10479,19 @@ priv fn rule_row_notice(
     if bglyph.model.rule_output_has_composition(rule.output) {
         return .None
     }
-    match bglyph.compiler.classify_trigger_run_compat(rule.input) {
-        .UniversalSingleRun => .None,
-        .MacSafariOrWebShaperOnly => .Some(if lang == .Ja { "環境限定" } else { "Limited" }),
-        .WebShaperOnly => .Some(if lang == .Ja { "Web専用" } else { "Web only" }),
-        .Invalid => .Some(if lang == .Ja { "要修正" } else { "Fix" }),
+    let limited = false
+    let web_only = false
+    for w in rule.words() {
+        match bglyph.compiler.classify_trigger_run_compat(w) {
+            .UniversalSingleRun => {},
+            .MacSafariOrWebShaperOnly => { limited = true },
+            .WebShaperOnly => { web_only = true },
+            .Invalid => return .Some(if lang == .Ja { "要修正" } else { "Fix" }),
+        }
     }
+    if web_only && !limited && rule.also_inputs.is_empty() { return .Some(if lang == .Ja { "Web専用" } else { "Web only" }) }
+    // With several words, this says that not all of them work everywhere
+    if limited || web_only { .Some(if lang == .Ja { "環境限定" } else { "Limited" }) } else { .None }
 }
 
 priv fn draw_rules_column(
@@ -10044,7 +10545,7 @@ priv fn draw_rules_column(
 
     v.col("left_col", ui.Box { w: .Fixed { pt: col_w }, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("rules_top_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.text("rules_hd", "${bglyph.i18n.tr(lang, "gui.step2.triggers_hd")} (${s.project.rules.len()})", list_hdr_st)
+            v.text("rules_hd", "${bglyph.i18n.tr(lang, "gui.step2.triggers_hd")} (${count_words(s.project.rules)})", list_hdr_st)
             ink_button(mut v, "r_add", bglyph.i18n.tr(lang, "gui.step2.add_word"), th, 30.0, 12.0, .AddRule)
         }
 
@@ -10085,8 +10586,12 @@ priv fn draw_rules_column(
                 let has_error = (try s.rule_diag_map.get(rule.id)).ok() == .Some(bglyph.model.Severity.Error)
                 let trig = if rule.input.is_empty() {
                     if lang == .Ja { "（未入力）" } else { "(empty)" }
-                } else {
+                } else if rule.also_inputs.is_empty() {
                     truncate_display(rule.input.clone(), trig_units)
+                } else {
+                    let more = bglyph.i18n.fmt(lang, "gui.words.more", ["${rule.also_inputs.len()}"])
+                    let units = if trig_units > 14 { trig_units - 8 } else { 6 }
+                    "${truncate_display(rule.input.clone(), units)}$more"
                 }
                 let notice = rule_row_notice(rule, has_error, lang)
                 let row_sum_units = if notice.is_some() && sum_units > 12 { sum_units - 12 } else { sum_units }
@@ -10295,7 +10800,7 @@ priv fn draw_image_steps(
     let avail = std.num.min<f32>(inner_w, 620.0)
     let card_w = std.num.min<f32>((avail - joints * (joint_w + gap * 2.0)) / n.to_f32(), 220.0)
     let stage_h: f32 = 92.0
-    let ready = s.step_owner == image_step_owner(r) && s.step_textures.len() == n
+    let ready = s.step_owner == image_step_owner(r, if s.words.owner == r.id { s.words.at } else { 0 }) && s.step_textures.len() == n
 
     // One scale for every normal-size picture, so the stages can be compared
     let scale: f32 = 0.5
@@ -10397,6 +10902,186 @@ priv fn draw_text_lines_editor(s: view GuiState, mut v: ui.View<Msg>, th: GuiBra
     v.row("text_lines_tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         kit_btn(mut v, "add", bglyph.i18n.tr(lang, "gui.text.add_line"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .AddTextLine)
         v.text("hint", bglyph.i18n.tr(lang, "gui.text.enter_hint"), muted_st)
+    }
+}
+
+/// Height of a chip, and of the word field beside it.
+const CHIP_H: f32 = 32.0
+/// Height of the buttons inside the frame of a chip.
+const CHIP_IN_H: f32 = 28.0
+/// How many words the rules have together.
+priv fn count_words(rules: [bglyph.model.Rule]) -> u64 {
+    let n: u64 = 0
+    for r in rules { n += r.word_count() }
+    n
+}
+
+/// Room for the text of a chip beside its characters, and for its close button.
+const CHIP_PAD: f32 = 11.0
+const CHIP_X_W: f32 = 24.0
+
+/// The words of a rule: chips, with the field for typing after them or in place of the open one. Rows are
+/// broken by hand because the UI library has no wrapping row.
+priv fn draw_word_box(s: view GuiState, r: view bglyph.model.Rule, ones: view Vec<bglyph.model.Rule>, mut v: ui.View<Msg>, th: GuiBrandTheme, inner_w: f32) {
+    let lang = s.lang
+    let n = ones.len()
+    let at = word_index(s, r)
+    let current = s.words.owner == r.id
+    let open = current && s.words.open
+    let slot = if current { std.num.min<u64>(s.words.slot, n) } else { n }
+    let font = ui.Font.sized(15.0, ui.FACE_BOLD)
+    let hint_font = ui.Font.sized(14.0, 0u8)
+    let only_empty = n == 1 && r.input.is_empty()
+    let hint = bglyph.i18n.tr(lang, if only_empty { "gui.editor.trigger" } else { "gui.words.hint" })
+    let gap: f32 = 7.0
+    let avail = std.num.max<f32>(inner_w - 18.0, 160.0)
+
+    // What stands where: `n` is the field, everything else a chip
+    let items: Vec<u64> = Vec.with_capacity(n + 1)
+    for k in 0..n {
+        if !open && k == slot { items.push(n) }
+        items.push(if open && k == at { n } else { k })
+    }
+    if !open && slot == n { items.push(n) }
+
+    let labels: Vec<str> = Vec.with_capacity(n)
+    let limited: Vec<bool> = Vec.with_capacity(n)
+    let widths: Vec<f32> = Vec.with_capacity(n)
+    let x_w = if n > 1 { CHIP_X_W } else { CHIP_PAD }
+    for one in ones {
+        let warn = limited_part(one).is_some()
+        // The UI library cannot say how much of a text fits, so long words are cut by their usual width
+        let text = truncate_display(one.input.clone(), std.num.max<u64>(((avail - 60.0) / 8.2).to_u64(), 8))
+        let label = if warn { "⚠ $text" } else { text }
+        widths.push(std.num.min<f32>(v.measure_text(label, font) + CHIP_PAD + x_w + 4.0, avail))
+        labels.push(label)
+        limited.push(warn)
+    }
+    let typed_w = v.measure_text(s.words.field.value, font)
+    let field_w = std.num.min<f32>(std.num.max<f32>(v.measure_text(hint, hint_font), typed_w + 14.0) + 22.0, avail)
+
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for it in items {
+        let w = if it == n { field_w } else { widths[it] }
+        let last = rows.len() - 1
+        if !rows[last].is_empty() && used + gap + w > avail {
+            rows.push([it])
+            used = w
+        } else {
+            used += w + (if rows[last].is_empty() { 0.0 } else { gap })
+            rows[last].push(it)
+        }
+    }
+
+    let (warn_bg, warn_edge, warn_ink): (u32, u32, u32) = if th.light { (0xFEF3C7, 0xF59E0B, 0x92400E) } else { (0x33270D, 0xB7831A, 0xFBBF24) }
+    let box_st = v.style(ui.Style {
+        bg: .Some(th.input_bg),
+        border: .Some(th.crimson),
+        border_w: 1.4,
+        radius: 9.0,
+        pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true },
+    })
+    v.col("word_box", ui.Box { gap: 7.0, style: box_st }) { mut v =>
+        for ri in 0..rows.len() {
+            let row = rows[ri].clone()
+            let key = if row.contains(n) { "typing_row" } else { "row_$ri" }
+            v.row(key, ui.Box { align: .Center, gap }) { mut v =>
+                for ci in 0..row.len() {
+                    let k = row[ci]
+                    if k == n {
+                        let spec = word_field_spec(mut v, th, open && n > 1, !s.words.field.value.is_empty(), if ci + 1 == row.len() { .None } else { .Some(field_w) })
+                        v.text_field("rule_in_f", hint, s.words.field, spec, { move change => .EditWordField { change: move change } })
+                        place_characters(mut v, s.words.field.value, spec)
+                        v.on_key(.Enter, ui.Mods {}, .CloseWord)
+                        v.on_input_masked(ui.InputMask.focus_change(), word_field_focus)
+                        continue
+                    }
+                    let warn = limited[k]
+                    let ink = if warn { ui.Color.from_rgb(warn_ink, 1.0) } else { th.text }
+                    // A chosen chip matters only when there is something to choose from
+                    let chosen = n > 1 && k == at
+                    let edge = if warn { ui.Color.from_rgb(warn_edge, 1.0) } else if chosen { th.crimson } else { ui.Color.over_srgb(th.input_bg, th.crimson, 0.38) }
+                    let fill = if warn { ui.Color.from_rgb(warn_bg, 1.0) } else { th.crimson_soft }
+                    let st = v.style(ui.Style {
+                        bg: .Some(fill),
+                        border: .Some(edge),
+                        border_w: if chosen { 2.0 } else { 1.0 },
+                        radius: 7.0,
+                        // The buttons inside must not cover the frame
+                        pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0, specified: true },
+                    })
+                    v.row_at("chip", k, ui.Box { w: .Fixed { pt: widths[k] }, h: .Fixed { pt: CHIP_H }, align: .Center, style: st }) { mut v =>
+                        let word_id = v.scope_id().child("w")
+                        let word_st = v.style(ui.Style {
+                            bg: .Some(fill),
+                            hover_bg: .Some(fill),
+                            pressed_bg: .Some(fill),
+                            border: .Some(fill),
+                            font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Left),
+                            color: .Some(ink),
+                            radius: 7.0,
+                            focus_for: word_id,
+                            pad: ui.Insets { left: CHIP_PAD - 2.0, top: 2.5, right: 0.0, bottom: 2.5, specified: true },
+                            transition: .Snap,
+                        })
+                        v.button_box("w", labels[k].clone(), .Fill, .Fixed { pt: CHIP_IN_H }, word_st, .SelectWord { word: k })
+                        v.describe_label(bglyph.i18n.fmt(lang, "gui.words.edit", [ones[k].input.clone()]))
+                        if n > 1 {
+                            let x_id = v.scope_id().child("x")
+                            let x_st = v.style(ui.Style {
+                                bg: .Some(fill),
+                                hover_bg: .Some(ui.Color.over_srgb(fill, th.crimson, 0.14)),
+                                pressed_bg: .Some(ui.Color.over_srgb(fill, th.crimson, 0.24)),
+                                border: .Some(fill),
+                                font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center),
+                                color: .Some(if warn { ink } else { th.muted }),
+                                hover_color: .Some(th.crimson),
+                                radius: 7.0,
+                                focus_for: x_id,
+                                pad: ui.Insets { left: 0.0, top: 2.5, right: 0.0, bottom: 2.5, specified: true },
+                                transition: .Snap,
+                            })
+                            v.button_box("x", "×", .Fixed { pt: CHIP_X_W }, .Fixed { pt: CHIP_IN_H }, x_st, .RemoveWord { word: k })
+                            v.describe_label(bglyph.i18n.fmt(lang, "gui.words.remove", [ones[k].input.clone()]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn word_field_focus(move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Focus => .Send(.WordFieldEntered),
+        .Blur => .Send(.WordFieldLeft),
+        _ => .Pass,
+    }
+}
+
+/// The word field has no frame of its own while it is empty; an open chip shows one. Without `width` it
+/// takes the rest of its row.
+priv fn word_field_spec(mut v: ui.View<Msg>, th: GuiBrandTheme, framed: bool, filled: bool, width: Option<f32>) -> ui.FieldSpec {
+    let font = if filled { ui.Font.sized(15.0, ui.FACE_BOLD) } else { ui.Font.sized(14.0, 0u8) }
+    let pad_y = (CHIP_H - font.size_pt * FIELD_LINE_EM) * 0.5
+    let st = v.style(ui.Style {
+        bg: .Some(th.input_bg),
+        hover_bg: .Some(th.input_bg),
+        pressed_bg: .Some(th.input_bg),
+        border: .Some(if framed { th.border_strong } else { th.input_bg }),
+        border_w: 1.0,
+        radius: 7.0,
+        color: .Some(if filled { th.text } else { th.muted }),
+        caret_ink: .Some(th.crimson),
+        font,
+        pad: ui.Insets { left: 8.0, top: pad_y, right: 8.0, bottom: pad_y, specified: true },
+    })
+    ui.FieldSpec {
+        w: if width is .Some(w) { .Fixed { pt: w } } else { .Fill },
+        h: .Fixed { pt: CHIP_H },
+        font: .Some(font),
+        style: st,
     }
 }
 
@@ -10555,18 +11240,41 @@ priv fn draw_composition_editor(
 
     // Where the word is split
     v.row("comp_seg_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-        v.text("comp_seg_hd", bglyph.i18n.tr(lang, "gui.comp.segments_hd"), sec_bold_st)
+        let several = if s.project.rules.get_view(s.selected_rule_idx) is .Some(rule) { !rule.also_inputs.is_empty() } else { false }
+        let heading = if several { bglyph.i18n.fmt(lang, "gui.comp.segments_hd_of", [truncate_display(r.input.clone(), 20)]) } else { bglyph.i18n.tr(lang, "gui.comp.segments_hd") }
+        v.text("comp_seg_hd", heading, sec_bold_st)
         outline_button(mut v, "btn_sug_segs", bglyph.i18n.tr(lang, "gui.comp.suggest_btn"), th, 28.0, 10.0, .SuggestRuleSegments)
     }
-    if s.suggested_segments_preview is .Some(sug_pair) {
-        if sug_pair.0 == r.id {
-            v.row("comp_sug_banner", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: note_st }) { mut v =>
-                v.text("sug_t", std.text.join(sug_pair.1.clone(), "｜"), sec_bold_st)
+    if current_split_suggestion(s) is .Some(sug) {
+        // Only what would change is worth a button
+        let changes: Vec<str> = []
+        let others_change = false
+        if sug.splits is .Some(splits) {
+            for k in 0..splits.len() {
+                if splits[k] == sug.now[k] { continue }
+                changes.push(std.text.join(splits[k].clone(), "｜"))
+                if k != sug.word { others_change = true }
+            }
+        }
+        v.col("comp_sug_banner", ui.Box { w: .Fill, gap: 6.0, style: note_st }) { mut v =>
+            v.row("sug_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                let said = if sug.splits.is_none() {
+                    bglyph.i18n.tr(lang, "gui.comp.suggest_none")
+                } else if changes.is_empty() {
+                    bglyph.i18n.tr(lang, "gui.comp.suggest_same")
+                } else {
+                    std.text.join(changes.clone(), if lang == .Ja { "、" } else { ", " })
+                }
+                v.text("sug_t", said, sec_bold_st)
                 v.row("sug_btns", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    crimson_button(mut v, "btn_apply_sug", bglyph.i18n.tr(lang, "gui.comp.apply_suggest"), th, false, 28.0, 10.0, .ApplySuggestedRuleSegments)
-                    kit_btn(mut v, "btn_dis_sug", if lang == .Ja { "やめる" } else { "Cancel" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .DismissSuggestedRuleSegments)
+                    if !changes.is_empty() {
+                        crimson_button(mut v, "btn_apply_sug", bglyph.i18n.tr(lang, "gui.comp.apply_suggest"), th, false, 28.0, 10.0, .ApplySuggestedRuleSegments)
+                    }
+                    let no = if changes.is_empty() { bglyph.i18n.tr(lang, "gui.comp.suggest_close") } else if lang == .Ja { "やめる" } else { "Cancel" }
+                    kit_btn(mut v, "btn_dis_sug", no, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 5.0 }, th, .DismissSuggestedRuleSegments)
                 }
             }
+            if others_change { v.text("sug_others", bglyph.i18n.tr(lang, "gui.comp.suggest_others"), muted_st) }
         }
     }
 
@@ -10864,13 +11572,13 @@ priv fn preview_bg_name(rgb_opt: Option<u32>, lang: bglyph.i18n.Lang) -> str {
 /// cross-checking edge cases is behind "try other inputs".
 priv fn draw_preview_body(
     s: view GuiState,
-    r_opt: Option<view bglyph.model.Rule>,
     inner_w: f32,
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
     muted_st: ui.StyleId,
 ) {
     let lang = s.lang
+    let r_opt = selected_word_rule(s)
     let has_comp_rule = if r_opt is .Some(r) { bglyph.model.rule_output_has_composition(r.output) } else { false }
     let is_reveal_rule = if r_opt is .Some(r) {
         r.output.composition_view() is .Some(.Reveal { .. })
@@ -11064,7 +11772,7 @@ priv fn draw_preview_body(
 /// Checks for people who want to see how other inputs, passages and environments behave.
 priv fn draw_preview_try_tools(
     s: view GuiState,
-    r_opt: Option<view bglyph.model.Rule>,
+    r_opt: view Option<bglyph.model.Rule>,
     has_comp_rule: bool,
     inner_w: f32,
     mut v: ui.View<Msg>,
@@ -11208,7 +11916,7 @@ priv fn draw_editor_column(
     })
 
     v.scroll("center_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: card_st }) { mut v =>
-        let .Some(r) = s.project.rules.get_view(s.selected_rule_idx) else {
+        let .Some(rule) = s.project.rules.get_view(s.selected_rule_idx) else {
             v.col("rules_empty", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets { left: 0.0, top: 60.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
                 v.text_box("t", bglyph.i18n.tr(lang, "gui.step2.empty_title"), .Hug, .Hug, lbl_bold_st)
                 v.text_box("d", bglyph.i18n.tr(lang, "gui.step2.empty_desc"), .Hug, .Hug, muted_st)
@@ -11217,6 +11925,11 @@ priv fn draw_editor_column(
             return
         }
 
+        // Everything below the words is about the selected one
+        let ones = bglyph.compiler.words_as_rules(rule)
+        let word_at = word_index(s, rule)
+        let .Some(r) = ones.get_view(word_at) else { return }
+
         // Show the blocking problem next to the inputs, not at the end of the form.
         for di in 0..s.diagnostics.len() {
             let .Some(diag) = s.diagnostics.get_view(di) else { continue }
@@ -11224,23 +11937,22 @@ priv fn draw_editor_column(
                 continue // explained next to the image field
             }
             if diag.severity == .Error && !r.id.is_empty() && diag.rule_id == r.id {
-                kit_callout(mut v, "r_inline_err_$di", .Danger, friendly_diag_title(diag.code.clone(), lang), diag.message, th)
+                kit_callout(mut v, "r_inline_err_$di", .Danger, friendly_diag_title(diag.code.clone(), lang), gui_diag_message(s, diag), th)
                 break
             }
         }
 
         // 1. The word
         v.row("cause_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.text("trig_lbl", bglyph.i18n.tr(lang, "gui.step2.cause_label"), lbl_bold_st)
+            v.text("trig_lbl", bglyph.i18n.tr(lang, if ones.len() > 1 { "gui.step2.cause_label_any" } else { "gui.step2.cause_label" }), lbl_bold_st)
             v.row("rule_item_tools", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 kit_switch_compact(mut v, "rule_en_sw", bglyph.i18n.tr(lang, "gui.editor.enabled"), r.enabled, th, .ToggleRuleEnabled)
                 kit_btn(mut v, "r_dup", bglyph.i18n.tr(lang, "gui.rules.dup"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .DuplicateSelectedRule)
                 kit_btn(mut v, "r_del", bglyph.i18n.tr(lang, "gui.rules.delete"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .DeleteSelectedRule)
             }
         }
-        let trig_spec = themed_field_spec(mut v, th, 42.0, 15.0, ui.FACE_BOLD, true, !r.input.is_empty())
-        input_field(mut v, "rule_in_f", bglyph.i18n.tr(lang, "gui.editor.trigger"), r.input, trig_spec, { move txt => .SetRuleInput { text: move txt } })
-        draw_rule_compat_strip(r, lang, mut v, th)
+        draw_word_box(s, rule, ones, mut v, th, inner_w)
+        draw_rule_compat_strip(ones, word_at, lang, mut v, th)
 
         // 2. What it turns into
         v.text("kind_lbl", bglyph.i18n.tr(lang, "gui.step2.effect_label"), lbl_bold_st)
@@ -11374,7 +12086,7 @@ priv fn draw_preview_column(
         pad: ui.Insets { left: 18.0, top: 18.0, right: 18.0, bottom: 18.0, specified: true },
     })
     v.scroll("right_col", ui.Box { w, h: .Fill, gap: 12.0, style: pane_st }) { mut v =>
-        draw_preview_body(s, s.project.rules.get_view(s.selected_rule_idx), inner_w, mut v, th, muted_st)
+        draw_preview_body(s, inner_w, mut v, th, muted_st)
     }
 }
 
@@ -11606,9 +12318,9 @@ priv fn draw_step4_verify_and_export(
 ) {
     let lang = s.lang
     let center_w = std.num.min<f32>(700.0, std.num.max<f32>(360.0, s.viewport_w - 48.0))
-    let enabled_rules: u64 = 0
+    let enabled_words: u64 = 0
     for r in s.project.rules {
-        if r.enabled { enabled_rules += 1 }
+        if r.enabled { enabled_words += r.word_count() }
     }
     let att_cnt = s.project.attachments.len()
     let prot_cnt: u64 = 0
@@ -11655,14 +12367,14 @@ priv fn draw_step4_verify_and_export(
                 // Line 1: GSUB Rules
                 if !s.compile_error_msg.is_empty() && err_cnt == 0 {
                     v.text("c1", "! ${s.compile_error_msg}", err_st)
-                } else if enabled_rules == 0 {
+                } else if enabled_words == 0 {
                     v.text("c1", if lang == .Ja {
                         "⚠ 反応する言葉がありません。このまま書き出すと、元のフォントと同じ見た目になります"
                     } else {
                         "⚠ No active words. The exported font will look the same as the base font"
                     }, warn_st)
                 } else {
-                    v.text("c1", if lang == .Ja { "✓ 反応する言葉：$enabled_rules 件" } else { "✓ Active words: $enabled_rules" }, ok_st)
+                    v.text("c1", if lang == .Ja { "✓ 反応する言葉：$enabled_words 件" } else { "✓ Active words: $enabled_words" }, ok_st)
                 }
 
                 // Line 2: Base Font License
@@ -11705,41 +12417,43 @@ priv fn draw_step4_verify_and_export(
                 for ri in 0..s.project.rules.len() {
                     let .Some(rv) = s.project.rules.get_view(ri) else { continue }
                     if !rv.enabled { continue }
-                    let cmp = bglyph.compiler.classify_trigger_run_compat(rv.input)
                     // Split images are matched part by part, so the whole word's mix of scripts does not matter.
                     if bglyph.model.rule_output_has_composition(rv.output) { continue }
-                    if cmp == .MacSafariOrWebShaperOnly || cmp == .WebShaperOnly {
-                        non_universal_cnt += 1
-                        let rid_c = rv.id.clone()
-                        let t_short = truncate_chars(rv.input.clone(), 16)
-                        let cmp_line = if cmp == .MacSafariOrWebShaperOnly {
-                            if lang == .Ja {
-                                "⚠ 「$t_short」は Chrome・Windows・Linux では反応しません"
+                    let rv_words = rv.words()
+                    for wi in 0..rv_words.len() {
+                        let cmp = bglyph.compiler.classify_trigger_run_compat(rv_words[wi].clone())
+                        if cmp == .MacSafariOrWebShaperOnly || cmp == .WebShaperOnly {
+                            non_universal_cnt += 1
+                            let t_short = truncate_chars(rv_words[wi].clone(), 16)
+                            let cmp_line = if cmp == .MacSafariOrWebShaperOnly {
+                                if lang == .Ja {
+                                    "⚠ 「$t_short」は Chrome・Windows・Linux では反応しません"
+                                } else {
+                                    "⚠ '$t_short' does not work in Chrome, Windows or Linux"
+                                }
                             } else {
-                                "⚠ '$t_short' does not work in Chrome, Windows or Linux"
+                                if lang == .Ja {
+                                    "⚠ 「$t_short」は bglyph-shaper.js を使う Web ページでだけ反応します"
+                                } else {
+                                    "⚠ '$t_short' only works on web pages that use bglyph-shaper.js"
+                                }
                             }
-                        } else {
-                            if lang == .Ja {
-                                "⚠ 「$t_short」は bglyph-shaper.js を使う Web ページでだけ反応します"
-                            } else {
-                                "⚠ '$t_short' only works on web pages that use bglyph-shaper.js"
+                            v.row("s4_cmp_row_${ri}_$wi", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                v.text("m", cmp_line, warn_st)
+                                outline_button(
+                                    mut v,
+                                    "s4_cmp_jump_${ri}_$wi",
+                                    bglyph.i18n.tr(lang, "gui.step4.jump_edit"),
+                                    th,
+                                    28.0,
+                                    10.0,
+                                    .JumpToWord { rule_id: rv.id.clone(), word: wi },
+                                )
                             }
-                        }
-                        v.row("s4_cmp_row_$ri", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                            v.text("m", cmp_line, warn_st)
-                            outline_button(
-                                mut v,
-                                "s4_cmp_jump_$ri",
-                                bglyph.i18n.tr(lang, "gui.step4.jump_edit"),
-                                th,
-                                28.0,
-                                10.0,
-                                .JumpToDiagnosticRule { rule_id: rid_c },
-                            )
                         }
                     }
                 }
-                if enabled_rules > 0 && non_universal_cnt == 0 && err_cnt == 0 {
+                if enabled_words > 0 && non_universal_cnt == 0 && err_cnt == 0 {
                     let all_ok_txt = if lang == .Ja {
                         "✓ どの言葉も、主要な環境（Mac・Windows・Linux・Web）で反応する形です"
                     } else {
@@ -11748,25 +12462,34 @@ priv fn draw_step4_verify_and_export(
                     v.text("c4_all_env_ok", all_ok_txt, ok_st)
                 }
 
-                // Other errors / warnings (excluding run-compat hints already listed per rule above)
-                for di in 0..s.diagnostics.len() {
-                    let .Some(diag) = s.diagnostics.get_view(di) else { continue }
-                    if diag.code == "KANJI_KANA_BLINK_RUN_HINT" || diag.code == "MIXED_SCRIPT_RUN_WARNING" || diag.severity == .Info {
-                        continue
-                    }
-                    let target_rid = diag.rule_id.clone()
-                    v.row("d_row_$di", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                        let prefix = if diag.severity == .Error { "! " } else { "⚠ " }
-                        v.text("m", "$prefix${gui_diag_message(s, diag)}", if diag.severity == .Error { err_st } else { warn_st })
-                        outline_button(
-                            mut v,
-                            "d_jump_$di",
-                            bglyph.i18n.tr(lang, "gui.step4.jump_edit"),
-                            th,
-                            28.0,
-                            10.0,
-                            .JumpToDiagnosticRule { rule_id: target_rid },
-                        )
+                // Other errors, then warnings (excluding run-compat hints already listed per rule above).
+                // Two parts of one word can have the same thing to say, which is said once
+                let said: Vec<str> = []
+                for errors in [true, false] {
+                    for di in 0..s.diagnostics.len() {
+                        let .Some(diag) = s.diagnostics.get_view(di) else { continue }
+                        if diag.code == "KANJI_KANA_BLINK_RUN_HINT" || diag.code == "MIXED_SCRIPT_RUN_WARNING" || diag.severity == .Info {
+                            continue
+                        }
+                        if (diag.severity == .Error) != errors { continue }
+                        let line = "${if errors { "! " } else { "⚠ " }}${gui_diag_message(s, diag)}"
+                        let word = bglyph.model.word_of_field(diag.field)
+                        let key = "${diag.rule_id}:$word:$line"
+                        if said.contains(key) { continue }
+                        said.push(key)
+                        let target_rid = diag.rule_id.clone()
+                        v.row("d_row_$di", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                            v.text("m", line, if errors { err_st } else { warn_st })
+                            outline_button(
+                                mut v,
+                                "d_jump_$di",
+                                bglyph.i18n.tr(lang, "gui.step4.jump_edit"),
+                                th,
+                                28.0,
+                                10.0,
+                                .JumpToWord { rule_id: target_rid, word },
+                            )
+                        }
                     }
                 }
 
@@ -11814,13 +12537,12 @@ priv fn draw_proposals_workspace(
     muted_st: ui.StyleId,
 ) {
     let is_narrow = s.viewport_w < WIDE_LAYOUT_MIN_W
-    let sel_rule = s.project.rules.get_view(s.selected_rule_idx)
     v.row("proposals_workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
         v.scroll("proposals_left", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: card_st }) { mut v =>
             draw_proposals_panel(s, mut v, th, muted_st)
             if is_narrow {
                 kit_divider(mut v, "prop_narrow_div", th)
-                draw_preview_body(s, sel_rule, s.viewport_w - 88.0, mut v, th, muted_st)
+                draw_preview_body(s, s.viewport_w - 88.0, mut v, th, muted_st)
             }
         }
         if !is_narrow {
@@ -12531,15 +13253,17 @@ pub fn take_pending_qr_read_job(mut s: GuiState) -> Option<QrReadJob> {
     if s.preview_computing || s.trial_proposal_active || s.top_view_mode != 0 || s.guided_step != 1 { return .None }
     if s.cached_font_gen != s.rules_generation || s.enqueued_compile_epoch != s.project_epoch { return .None }
     if s.cached_ttf_bytes.is_none() || !s.compile_error_msg.is_empty() { return .None }
-    let .Some(r) = s.project.rules.get_view(s.selected_rule_idx) else { return .None }
+    let .Some(r) = selected_word_rule(s) else { return .None }
     if !r.enabled || !(r.output is .Qr { .. }) { return .None }
-    let key = "${s.project_epoch}:${s.rules_generation}:${r.id}"
+    let at = word_index(s, s.project.rules[s.selected_rule_idx])
+    let key = "${s.project_epoch}:${s.rules_generation}:${r.id}:$at"
     if key == s.requested_qr_key || qr_report_is_current(s, r) { return .None }
     let report = QrReadReport {
         project_epoch: s.project_epoch,
         rules_generation: s.rules_generation,
         base_font: s.project.font.base.clone(),
-        rule: r.to_owned(),
+        rule: r,
+        word_index: at,
         joined_min_px: .None,
         split_min_px: .None,
         reads_other_data: false,
@@ -12564,7 +13288,7 @@ pub fn qr_report_is_current(s: view GuiState, r: view bglyph.model.Rule) -> bool
 /// Whether the editor shows a QR rule whose answer is still being worked out.
 pub fn qr_check_running(s: view GuiState) -> bool {
     if s.top_view_mode != 0 || s.guided_step != 1 || !s.compile_error_msg.is_empty() { return false }
-    if s.project.rules.get_view(s.selected_rule_idx) is .Some(r) {
+    if selected_word_rule(s) is .Some(r) {
         r.enabled && r.output is .Qr { .. } && !qr_report_is_current(s, r)
     } else {
         false
@@ -12619,7 +13343,7 @@ pub fn execute_qr_read_step(
         }
         if step == 0 {
             for p in ctx.cached_rule_plans {
-                if p.rule_id == rep.rule.id && p.qr_module_units is .Some(u) {
+                if p.rule_id == rep.rule.id && p.word_index == rep.word_index && p.qr_module_units is .Some(u) {
                     if bglyph.compiler.cached_units_per_em(ctx.compile_cache) is .Some(upem) {
                         rep.module_em = .Some(u / upem.to_f64())
                     }

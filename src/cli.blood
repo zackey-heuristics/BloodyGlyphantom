@@ -966,7 +966,14 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
             } else {
                 ""
             }
-            write_stdout("  - [${r.id}] ($st) '${r.input}' -> ${r.output.kind_str()}$comp_note\n")
+            write_stdout("  - [${r.id}] ($st) ${quoted_words(r)} -> ${r.output.kind_str()}$comp_note\n")
+            if !r.also_inputs.is_empty() && !comp_note.is_empty() {
+                for one in bglyph.compiler.words_as_rules(r) {
+                    if one.output.composition_view() is .Some(c) {
+                        write_stdout("      '${one.input}' = ${std.text.join(c.segments_view().to_owned(), "|")}\n")
+                    }
+                }
+            }
         }
         write_stdout("Attachments (${proj.attachments.len()}):\n")
         for a in proj.attachments {
@@ -976,6 +983,13 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         print_human_diagnostics(vrep.diagnostics, false)
     }
     if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
+}
+
+/// The words of a rule for people to read: `'a' / 'b'`.
+priv fn quoted_words(r: view bglyph.model.Rule) -> str {
+    let out: Vec<str> = []
+    for w in r.words() { out.push("'$w'") }
+    std.text.join(out, " / ")
 }
 
 priv fn parse_flag_value(args: [str], mut i: u64, flag: str, lang: bglyph.i18n.Lang) -> Result<str, bglyph.model.Diagnostic> {
@@ -1253,10 +1267,10 @@ priv fn cmd_diff(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
             } else {
                 write_stdout("  [${ch.op}] rule '${ch.rule_id}'\n")
                 if ch.before is .Some(b) {
-                    write_stdout("    - before: input='${b.input}', type=${b.output.kind_str()}, enabled=${b.enabled}\n")
+                    write_stdout("    - before: input=${quoted_words(b)}, type=${b.output.kind_str()}, enabled=${b.enabled}\n")
                 }
                 if ch.after is .Some(a) {
-                    write_stdout("    + after:  input='${a.input}', type=${a.output.kind_str()}, enabled=${a.enabled}\n")
+                    write_stdout("    + after:  input=${quoted_words(a)}, type=${a.output.kind_str()}, enabled=${a.enabled}\n")
                 }
             }
         }
@@ -1406,40 +1420,55 @@ priv fn parse_finite_f64_opt(raw: str, flag: str) -> Result<f64, bglyph.model.Di
     .Ok(num)
 }
 
-/// Centre and width in em of the area `--zoom-rule` shows when no area is given.
+/// Centre and width in em of the area `--zoom-rule` shows when no area is given. A rule with several
+/// words is looked at as the word in `sample_text`.
 priv fn default_zoom_for_rule(
     proj: view bglyph.model.Project,
     compiled: view bglyph.compiler.CompiledTtf,
     rule_id: str,
+    sample_text: str,
 ) -> (f64, f64, f64) {
-    let fallback = (0.5, 0.38, 0.25)
     for r in proj.rules {
         if r.id != rule_id { continue }
-        let .Some(comp) = r.output.composition_view() else { return fallback }
-        if comp is .Reveal { center_em, width_em, .. } {
-            return (center_em[0].val(), center_em[1].val(), std.f64.clamp(width_em.val() * 2.5, 0.06, 2.5))
+        let word_index: u64 = 0
+        for k in 0..r.word_count() {
+            if r.word(k) == sample_text { word_index = k }
         }
-        if r.output is .Image { .. } {
-            if comp is .Overlay { width_em, .. } {
-                let wv = if width_em is .Some(we) { we.val() } else { 1.875 }
-                return (1.0, 0.38, std.f64.clamp(wv * 1.15, 0.25, 4.0))
-            }
-            return (0.8, 0.38, 1.8)
+        return default_zoom_for_word(bglyph.compiler.word_as_rule(r, word_index), word_index, compiled)
+    }
+    (0.5, 0.38, 0.25)
+}
+
+priv fn default_zoom_for_word(
+    r: view bglyph.model.Rule,
+    word_index: u64,
+    compiled: view bglyph.compiler.CompiledTtf,
+) -> (f64, f64, f64) {
+    let fallback: (f64, f64, f64) = (0.5, 0.38, 0.25)
+    let .Some(comp) = r.output.composition_view() else { return fallback }
+    if comp is .Reveal { center_em, width_em, .. } {
+        return (center_em[0].val(), center_em[1].val(), std.f64.clamp(width_em.val() * 2.5, 0.06, 2.5))
+    }
+    if r.output is .Image { .. } {
+        if comp is .Overlay { width_em, .. } {
+            let wv = if width_em is .Some(we) { we.val() } else { 1.875 }
+            return (1.0, 0.38, std.f64.clamp(wv * 1.15, 0.25, 4.0))
         }
-        // Text, URLs, and QR codes differ too much in size for a fixed area
-        let em = compiled.units_per_em.to_f64()
-        for plan in compiled.rule_plans {
-            if plan.rule_id != rule_id || em <= 0.0 { continue }
-            if plan.overlay_bounds_units is .Some(b) {
-                return (
-                    (b[0] + b[2]).to_f64() / 2.0 / em,
-                    (b[1] + b[3]).to_f64() / 2.0 / em,
-                    std.f64.max(0.25, (b[2] - b[0]).to_f64() * 1.1 / em),
-                )
-            }
-            let w = plan.total_effective_advance_units.to_f64() / em
-            return (w / 2.0, 0.38, std.f64.max(0.25, w * 1.1))
+        return (0.8, 0.38, 1.8)
+    }
+    // Text, URLs, and QR codes differ too much in size for a fixed area
+    let em = compiled.units_per_em.to_f64()
+    for plan in compiled.rule_plans {
+        if plan.rule_id != r.id || plan.word_index != word_index || em <= 0.0 { continue }
+        if plan.overlay_bounds_units is .Some(b) {
+            return (
+                (b[0] + b[2]).to_f64() / 2.0 / em,
+                (b[1] + b[3]).to_f64() / 2.0 / em,
+                std.f64.max(0.25, (b[2] - b[0]).to_f64() * 1.1 / em),
+            )
         }
+        let w = plan.total_effective_advance_units.to_f64() / em
+        return (w / 2.0, 0.38, std.f64.max(0.25, w * 1.1))
     }
     fallback
 }
@@ -1705,7 +1734,7 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         segs
     } else if run_mode == "split" {
         let matched_rule_segs: Option<Vec<str>> = .None
-        for r in effective_proj.rules {
+        for r in bglyph.compiler.split_into_single_words(effective_proj.rules) {
             if r.enabled && r.input == sample_text {
                 if r.output.composition_view() is .Some(comp) {
                     matched_rule_segs = .Some(comp.segments_view().to_owned())
@@ -1758,7 +1787,7 @@ priv fn cmd_preview(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
 
     let zoom_opt: Option<bglyph.platform.ZoomCropViewport> = if any_zoom_flag {
         let (def_cx, def_cy, def_zw): (f64, f64, f64) = if zoom_rule_opt is .Some(zrid) {
-            default_zoom_for_rule(effective_proj, compiled, zrid)
+            default_zoom_for_rule(effective_proj, compiled, zrid, sample_text)
         } else {
             (0.5, 0.38, 0.25)
         }

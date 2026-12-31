@@ -1206,7 +1206,7 @@ test "an image word can be tried before its image is chosen, and each image mode
             let taken = move s.pending_step_shots
             s.pending_step_shots = .None
             let .Some(shots) = taken else { assert false; return }
-            assert shots.owner == image_step_owner(s.project.rules[0])
+            assert shots.owner == image_step_owner(s.project.rules[0], 0)
             assert shots.bitmaps.len() == count
             assert image_steps_for_rule(s.project.rules[0], .Ja).len() == count
             for i in 0..count {
@@ -1408,7 +1408,6 @@ test "the caret of an input field is one line tall, and every field knows where 
         gui_update(mut s, .ToggleRuleAdvanced, mut cmds)
         gui_update(mut s, .TogglePreviewOptions, mut cmds)
         let long = std.text.join(Vec.filled(80, "地下二階を"), "")
-        let scroll = ui.key("root").child("wide_body").child("center_scroll")
         // Outputs with a field each: a text, a text too long to measure every start of, a URL, a QR code
         let outputs: [(u64, str); 4] = [(0, "調べて。Will"), (0, long), (1, "https://ex.test/will/7"), (3, "https://ex.test/will/7")]
         for (kind, value) in outputs {
@@ -1435,7 +1434,7 @@ test "the caret of an input field is one line tall, and every field knows where 
                     }
                 }
                 if step != 1 { continue }
-                scene.input_with(mut s, .Focus { id: scroll.child("rule_in_f") }, gui_draw, { mut st, move m, move c =>
+                scene.input_with(mut s, .Focus { id: word_field_id(s) }, gui_draw, { mut st, move m, move c =>
                     gui_update(mut st, move m, mut c)
                     c
                 })
@@ -1443,7 +1442,357 @@ test "the caret of an input field is one line tall, and every field knows where 
                 let carets: Vec<ui.Rect> = []
                 for p in scene.slab.shown.field_paints { if p.caret_ink { carets.push(p.mark.at) } }
                 assert carets.len() == 1
-                assert carets[0].h >= 18.0 && carets[0].h <= 26.0 && carets[0].y >= 8.0
+                assert carets[0].h >= 18.0 && carets[0].h <= 26.0 && carets[0].y >= 4.0
+            }
+        }
+    }
+}
+
+priv fn words_of(s: view GuiState, ix: u64) -> str {
+    std.text.join(s.project.rules[ix].words(), "/")
+}
+
+/// What a person does in the window. `Click` names a chip and one of its two buttons.
+priv enum Act {
+    Give { ev: ui.Input }
+    Click { chip: u64, part: str }
+    ClickText
+    Tell { msg: Msg }
+}
+
+priv fn chip_id(s: view GuiState, scene: view ui.Scene<Msg>, k: u64, part: str) -> ui.Id {
+    let body = if s.viewport_w >= WIDE_LAYOUT_MIN_W { "wide_body" } else { "compact_body" }
+    let words = ui.key("root").child(body).child("center_scroll").child("word_box")
+    for row in ["typing_row", "row_0", "row_1", "row_2", "row_3", "row_4"] {
+        let id = words.child(row).child("chip").index(k).child(part)
+        if scene.rect_of(id).is_some() { return id }
+    }
+    ui.key("no such chip")
+}
+
+test "words are typed into one field, turn into chips on Enter, and are changed and removed there" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        for size in [(1240.0f32, 800.0f32), (720.0f32, 640.0f32)] {
+            let (w, h) = size
+            let s = init_gui_state(.None, .Some(.Ja))
+            s.splash_active = false
+            let cmds = ui.Cmds.new<Msg>()
+            gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
+            gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+            gui_update(mut s, .AddRule, mut cmds)
+            gui_update(mut s, .SetRuleInput { text: "旧市庁舎" }, mut cmds)
+            let ix = s.selected_rule_idx
+            let scene = ui.Scene.open<Msg>(256, w, h)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+
+            // What is done, the words afterwards, the word the preview shows, and what the field holds
+            let steps: Vec<(Act, str, str, str)> = [
+                (.Give { ev: .Focus { id: word_field_id(s) } }, "旧市庁舎", "旧市庁舎", "旧市庁舎"),
+                (.Give { ev: .Key { key: .Enter } }, "旧市庁舎", "旧市庁舎", ""),
+                // Enter without a word does nothing, and a word still being converted is not one yet
+                (.Give { ev: .Key { key: .Enter } }, "旧市庁舎", "旧市庁舎", ""),
+                (.Give { ev: .Preedit { text: "しやくしょ" } }, "旧市庁舎", "旧市庁舎", ""),
+                (.Give { ev: .Commit { text: "市役所", composed: true } }, "旧市庁舎/市役所", "市役所", "市役所"),
+                (.Give { ev: .Commit { text: "前" } }, "旧市庁舎/市役所前", "市役所前", "市役所前"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市役所", "市役所", "市役所"),
+                (.Give { ev: .Key { key: .Enter } }, "旧市庁舎/市役所", "市役所", ""),
+                (.Give { ev: .Commit { text: "役場" } }, "旧市庁舎/市役所/役場", "役場", "役場"),
+                (.Give { ev: .Key { key: .Enter } }, "旧市庁舎/市役所/役場", "役場", ""),
+                // Backspace in the empty field goes on with the last chip
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市役所/役場", "役場", "役場"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市役所/役", "役", "役"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市役所", "市役所", ""),
+                (.Give { ev: .Commit { text: "町役場" } }, "旧市庁舎/市役所/町役場", "町役場", "町役場"),
+                (.Give { ev: .Key { key: .Enter } }, "旧市庁舎/市役所/町役場", "町役場", ""),
+                // A word that is there already does not come twice
+                (.Give { ev: .Commit { text: "市役所" } }, "旧市庁舎/市役所/町役場/市役所", "市役所", "市役所"),
+                (.Give { ev: .Key { key: .Enter } }, "旧市庁舎/市役所/町役場", "市役所", ""),
+                // A click opens a chip where it stands, and shows its word
+                (.Click { chip: 1, part: "w" }, "旧市庁舎/市役所/町役場", "市役所", "市役所"),
+                (.Give { ev: .Commit { text: "跡" } }, "旧市庁舎/市役所跡/町役場", "市役所跡", "市役所跡"),
+                (.Click { chip: 2, part: "w" }, "旧市庁舎/市役所跡/町役場", "町役場", "町役場"),
+                // Going elsewhere without Enter closes the word as well, a moment later
+                (.ClickText, "旧市庁舎/市役所跡/町役場", "町役場", "町役場"),
+                (.Tell { msg: .CloseWord }, "旧市庁舎/市役所跡/町役場", "町役場", ""),
+                // Emptying a word takes it out, and the field stays there for another one
+                (.Click { chip: 1, part: "w" }, "旧市庁舎/市役所跡/町役場", "市役所跡", "市役所跡"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市役所/町役場", "市役所", "市役所"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市役/町役場", "市役", "市役"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/市/町役場", "市", "市"),
+                (.Give { ev: .Key { key: .Backspace } }, "旧市庁舎/町役場", "町役場", ""),
+                (.Give { ev: .Commit { text: "庁舎" } }, "旧市庁舎/庁舎/町役場", "庁舎", "庁舎"),
+                // The cross removes a chip. The last word has none, and undo brings words back
+                (.Click { chip: 0, part: "x" }, "庁舎/町役場", "庁舎", ""),
+                (.Click { chip: 0, part: "x" }, "町役場", "町役場", ""),
+                (.Tell { msg: .UndoEdit }, "庁舎/町役場", "庁舎", ""),
+                (.Tell { msg: .UndoEdit }, "旧市庁舎/庁舎/町役場", "旧市庁舎", ""),
+                (.Tell { msg: .RedoEdit }, "庁舎/町役場", "庁舎", ""),
+            ]
+            for i in 0..steps.len() {
+                let (act, want, shown, field) = steps[i].clone()
+                let target: Option<ui.Id> = match act {
+                    .Click { chip, part } => .Some(chip_id(s, scene, chip, part)),
+                    .ClickText => .Some(text_line_id(s, 0)),
+                    _ => .None,
+                }
+                let events: Vec<ui.Input> = if target is .Some(id) {
+                    let .Some(at) = scene.rect_of(id) else { assert "$i" == "nothing to click"; return }
+                    [.Down { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 }, .Up { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 }]
+                } else if act is .Give { ev } {
+                    [ev.clone()]
+                } else {
+                    []
+                }
+                if act is .Tell { msg } {
+                    gui_update(mut s, msg.clone(), mut cmds)
+                    scene.invalidate()
+                }
+                for ev in events {
+                    scene.input_with(
+                        mut s,
+                        ev.clone(),
+                        gui_draw,
+                        { mut st, move m, move c =>
+                            gui_update(mut st, move m, mut c)
+                            c
+                        },
+                    )
+                    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                    note_text_caret(mut s, scene)
+                }
+                let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                assert "$i ${words_of(s, ix)} | ${s.preview_word} | ${s.words.field.value}" == "$i $want | $shown | $field"
+                // The field is always there, open chips are not drawn twice, and only one of several has a cross
+                assert scene.rect_of(word_field_id(s)).is_some()
+                let n = s.project.rules[ix].word_count()
+                for k in 0..n {
+                    let closed = !(s.words.open && s.words.at == k)
+                    assert "$i $k ${scene.rect_of(chip_id(s, scene, k, "w")).is_some()} ${scene.rect_of(chip_id(s, scene, k, "x")).is_some()}" == "$i $k $closed ${closed && n > 1}"
+                }
+                assert s.words.left == (act is .ClickText)
+            }
+            assert s.status_banner.contains("市役所")
+        }
+    }
+}
+
+/// The words of a rule with their splits, as `旧市｜庁舎/市役｜所`.
+priv fn splits_of(s: view GuiState, ix: u64) -> str {
+    let out: Vec<str> = []
+    for one in bglyph.compiler.words_as_rules(s.project.rules[ix]) {
+        out.push(if one.output.composition_view() is .Some(c) { std.text.join(c.segments_view().to_owned(), "｜") } else { one.input.clone() })
+    }
+    std.text.join(out, "/")
+}
+
+priv fn errors_of(s: view GuiState) -> str {
+    let out = ""
+    for d in s.diagnostics { if d.severity == .Error { out = "$out${d.code} ${d.field}: ${d.message} " } }
+    out
+}
+
+test "each word has its own splits and preview, while the rest of the drawing is shared by all of them" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.None, .Some(.Ja))
+        s.splash_active = false
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+        gui_update(mut s, .AddRule, mut cmds)
+        let ix = s.selected_rule_idx
+        let empty_end: ui.FieldChange = typed("", 0)
+        gui_update(mut s, .SetRuleInput { text: "旧市庁舎" }, mut cmds)
+        gui_update(mut s, .CloseWord, mut cmds)
+        // Every pasted line is a word
+        let pasted = empty_end.clone()
+        pasted.operation = .Paste
+        pasted.text = "市役所\n 本庁舎 \n\n市役所\n"
+        gui_update(mut s, .EditWordField { change: move pasted }, mut cmds)
+        gui_update(mut s, .CloseWord, mut cmds)
+        assert words_of(s, ix) == "旧市庁舎/市役所/本庁舎"
+
+        for kind in 0..4u64 {
+            gui_update(mut s, .SetRuleOutputKind { kind_idx: kind }, mut cmds)
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: 1 }, mut cmds)
+            assert errors_of(s) == ""
+            let sliced = splits_of(s, ix)
+            // The splits of the selected word change; those of the others stay
+            gui_update(mut s, .SelectWord { word: 2 }, mut cmds)
+            assert s.preview_word == "本庁舎" && std.text.join(s.preview_custom_segments.clone(), "") == "本庁舎"
+            let before = std.text.join(s.preview_custom_segments.clone(), "｜")
+            gui_update(mut s, .ToggleRuleSegmentBoundary { boundary_idx: if before == "本｜庁舎" { 1 } else { 0 } }, mut cmds)
+            let changed = splits_of(s, ix)
+            assert changed != sliced && changed.starts_with(sliced[0..(sliced.len() - before.len())])
+            assert std.text.join(s.preview_custom_segments.clone(), "｜") != before
+            gui_update(mut s, .UndoEdit, mut cmds)
+            assert splits_of(s, ix) == sliced
+
+            // An overlay has two parts in every word and one dot size for all of them
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: 2 }, mut cmds)
+            assert errors_of(s) == ""
+            for one in bglyph.compiler.words_as_rules(s.project.rules[ix]) {
+                let .Some(.Overlay { segments, .. }) = one.output.composition_view() else { assert false; return }
+                assert segments.len() == 2 && std.text.join(segments.clone(), "") == one.input
+            }
+            gui_update(mut s, .SelectWord { word: 1 }, mut cmds)
+            gui_update(mut s, .SetRuleOverlaySeedText { text: "77" }, mut cmds)
+            for one in bglyph.compiler.words_as_rules(s.project.rules[ix]) {
+                let .Some(.Overlay { seed, .. }) = one.output.composition_view() else { assert false; return }
+                assert seed == 77
+            }
+
+            // Hidden in the letters, every word needs a place of its own, which it keeps for the next output
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: 3 }, mut cmds)
+            assert errors_of(s) == ""
+            for a in s.project.rules[ix].also_inputs { assert a.center_em.is_some() && a.segments.is_some() }
+            let place = s.project.rules[ix].also_inputs[0].center_em
+            let other = s.project.rules[ix].also_inputs[1].center_em
+            gui_update(mut s, .SetRuleRevealCenterText { axis: 0, text: "0.1$kind" }, mut cmds)
+            assert s.project.rules[ix].also_inputs[0].center_em != place && s.project.rules[ix].also_inputs[1].center_em == other
+
+            // Going back brings back the splits, and without a drawing over the word none are left
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: 1 }, mut cmds)
+            assert splits_of(s, ix) == sliced
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: 0 }, mut cmds)
+            assert splits_of(s, ix) == "旧市庁舎/市役所/本庁舎"
+            for a in s.project.rules[ix].also_inputs { assert a.segments.is_none() && a.center_em.is_none() }
+        }
+
+        // A new word gets splits that go together with the others while it is typed
+        gui_update(mut s, .SetRuleDrawingMode { mode_idx: 1 }, mut cmds)
+        gui_update(mut s, .CloseWord, mut cmds)
+        for text in ["役", "場"] {
+            let more = typed(text, 0)
+            more.selection = s.words.field.selection
+            gui_update(mut s, .EditWordField { change: move more }, mut cmds)
+        }
+        gui_update(mut s, .CloseWord, mut cmds)
+        assert words_of(s, ix).ends_with("/役場") && splits_of(s, ix).ends_with("/役｜場")
+        assert errors_of(s) == ""
+
+        // The QR check and the pictures of the steps are about the selected word
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 3 }, mut cmds)
+        gui_update(mut s, .SelectWord { word: 1 }, mut cmds)
+        let .Some(job) = wanted_image_steps(s, s.project) else { assert false; return }
+        assert job.word_index == 1 && std.text.join(job.steps[job.steps.len() - 1].segments.clone(), "") == "市役所"
+        gui_update(mut s, .SelectWord { word: 0 }, mut cmds)
+        let .Some(first) = wanted_image_steps(s, s.project) else { assert false; return }
+        assert first.word_index == 0 && first.owner != job.owner && first.key != job.key
+
+        // The first thing done after opening a project may be a click on a chip
+        let fresh = init_gui_state(.None, .Some(.Ja))
+        fresh.project.rules = s.project.rules.clone()
+        fresh.selected_rule_idx = ix
+        gui_update(mut fresh, .SelectWord { word: 2 }, mut cmds)
+        assert fresh.words.open && fresh.words.at == 2 && fresh.preview_word == "本庁舎" && fresh.words.field.value == "本庁舎"
+
+        // Saved and opened again, everything is still there; a copy has words of its own
+        let text = bglyph.model.encode_project_compact(s.project)
+        assert text.contains("\"schemaVersion\":5")
+        match bglyph.model.parse_project_json(text, "copy", .En) {
+            .Ok(back) => { assert back.rules == s.project.rules },
+            .Err(_) => { assert false },
+        }
+        let count = s.project.rules.len()
+        gui_update(mut s, .DuplicateSelectedRule, mut cmds)
+        assert s.project.rules.len() == count + 1 && s.selected_rule_idx == count
+        assert words_of(s, count) == "旧市庁舎_copy/市役所_copy/本庁舎_copy/役場_copy"
+        for d in s.diagnostics { assert d.code != "SEGMENT_INPUT_MISMATCH" }
+        // Only one word left: the file is what older versions write
+        for _ in 0..3u64 { gui_update(mut s, .RemoveWord { word: 0 }, mut cmds) }
+        assert words_of(s, count) == "役場_copy" && s.project.rules[count].also_inputs.is_empty()
+    }
+}
+
+test "the recommended split can be used with one click, and says so when there is nothing to change" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        // The words, the drawing mode, the split somebody made by hand (word and place), the selected word,
+        // whether there is something to use, and all splits after a click on it
+        let cases: Vec<(str, u64, Option<(u64, u64)>, u64, bool, str)> = [
+            ("旧市庁舎", 1, .Some((0, 0)), 0, true, "旧｜市｜庁舎"),
+            ("旧市庁舎", 2, .Some((0, 0)), 0, true, "旧市｜庁舎"),
+            ("旧市庁舎", 2, .None, 0, false, "旧市｜庁舎"),
+            ("旧市庁舎/市役所/本庁舎", 1, .Some((1, 0)), 1, true, "旧｜市｜庁舎/市役｜所/本庁｜舎"),
+            // 庁舎 can only be split in one way, so the other word has to change
+            ("旧市庁舎/庁舎", 2, .Some((0, 1)), 1, true, "旧｜市庁舎/庁｜舎"),
+            // Nothing lets these two go together
+            ("庁舎/市庁", 2, .None, 0, false, "庁｜舎/市｜庁"),
+        ]
+        for (line, mode, by_hand, selected, useful, want) in cases {
+            let s = init_gui_state(.None, .Some(.Ja))
+            s.splash_active = false
+            let cmds = ui.Cmds.new<Msg>()
+            gui_update(mut s, .ViewportChanged { w: 1240.0, h: 1600.0 }, mut cmds)
+            gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+            gui_update(mut s, .AddRule, mut cmds)
+            let ix = s.selected_rule_idx
+            let first = true
+            for word in line.split("/") {
+                if first {
+                    gui_update(mut s, .SetRuleInput { text: word.clone() }, mut cmds)
+                } else {
+                    gui_update(mut s, .EditWordField { change: ui.FieldChange { operation: .Type, selection: s.words.field.selection, text: word.clone() } }, mut cmds)
+                }
+                first = false
+                gui_update(mut s, .CloseWord, mut cmds)
+            }
+            gui_update(mut s, .SetRuleDrawingMode { mode_idx: mode }, mut cmds)
+            if by_hand is .Some((word, place)) {
+                gui_update(mut s, .SelectWord { word }, mut cmds)
+                gui_update(mut s, .ToggleRuleSegmentBoundary { boundary_idx: place }, mut cmds)
+                assert splits_of(s, ix) != want
+            }
+            gui_update(mut s, .SelectWord { word: selected }, mut cmds)
+            gui_update(mut s, .CloseWord, mut cmds)
+
+            let scene = ui.Scene.open<Msg>(256, 1240.0, 1600.0)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+            let form = ui.key("root").child("wide_body").child("center_scroll")
+            let ask = form.child("comp_seg_hdr").child("btn_sug_segs")
+            let use = form.child("comp_sug_banner").child("sug_row").child("sug_btns").child("btn_apply_sug")
+            let close = form.child("comp_sug_banner").child("sug_row").child("sug_btns").child("btn_dis_sug")
+            for id in [ask, use] {
+                if id == use && !useful { continue }
+                let .Some(at) = scene.rect_of(id) else { assert "$line $mode" == "a button to click"; return }
+                let (x, y) = (at.x + at.w * 0.5, at.y + at.h * 0.5)
+                for ev in [ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+                    scene.input_with(mut s, ev, gui_draw, { mut st, move m, move c =>
+                        gui_update(mut st, move m, mut c)
+                        c
+                    })
+                    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                }
+                if id == ask {
+                    // There is always an answer, with a button only if it would change something
+                    assert scene.rect_of(close).is_some()
+                    assert scene.rect_of(use).is_some() == useful
+                }
+            }
+            assert splits_of(s, ix) == want
+            if useful {
+                assert errors_of(s) == "" && scene.rect_of(close).is_none()
+                gui_update(mut s, .UndoEdit, mut cmds)
+                assert splits_of(s, ix) != want
+            } else {
+                // The answer is about the splits it was asked for, and goes away with them
+                assert current_split_suggestion(s).is_some()
+                gui_update(mut s, .SetRuleDrawingMode { mode_idx: 3 }, mut cmds)
+                assert current_split_suggestion(s).is_none()
             }
         }
     }

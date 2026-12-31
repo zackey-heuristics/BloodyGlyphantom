@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2, 3, 4]
+      "enum": [1, 2, 3, 4, 5]
     },
     "baseRevision": {
       "type": "string",
@@ -39,6 +39,11 @@
                 "properties": {
                   "enabled": { "type": "boolean" },
                   "input": { "type": "string" },
+                  "alsoInputs": {
+                    "$comment": "Replaces all further words; an empty list leaves only input.",
+                    "type": "array",
+                    "items": { "$ref": "project.schema.json#/$defs/alsoInput" }
+                  },
                   "output": { "$ref": "project.schema.json#/$defs/output" }
                 },
                 "additionalProperties": true
@@ -105,32 +110,56 @@
       }
     }
   },
-  "if": {
-    "properties": {
-      "schemaVersion": { "enum": [1, 2, 3] }
-    },
-    "required": ["schemaVersion"]
-  },
-  "then": {
-    "properties": {
-      "operations": {
-        "items": {
-          "properties": {
-            "rule": {
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "enum": [1, 2, 3] }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "operations": {
+            "items": {
               "properties": {
-                "output": { "$ref": "project.schema.json#/$defs/outputBeforeV4" }
+                "rule": {
+                  "properties": {
+                    "output": { "$ref": "project.schema.json#/$defs/outputBeforeV4" }
+                  }
+                },
+                "set": {
+                  "properties": {
+                    "output": { "$ref": "project.schema.json#/$defs/outputBeforeV4" }
+                  }
+                }
               }
-            },
-            "set": {
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "enum": [1, 2, 3, 4] }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "operations": {
+            "items": {
               "properties": {
-                "output": { "$ref": "project.schema.json#/$defs/outputBeforeV4" }
+                "rule": { "not": { "required": ["alsoInputs"] } },
+                "set": { "not": { "required": ["alsoInputs"] } }
               }
             }
           }
         }
       }
     }
-  },
+  ],
   "propertyNames": {
     "not": {
       "enum": [
