@@ -632,11 +632,11 @@ test "the startup screen types its lines in order, leaves time to read them, end
         ms += 10
     }
     assert all_shown_at > 0 && all_shown_at <= SPLASH_SETTLED_MS
-    assert splash_frame_at(all_shown_at + 1000).alpha == 1.0
+    assert all_shown_at + 1000 <= SPLASH_APPROACH_MS
     let settled = splash_frame_at(SPLASH_SETTLED_MS)
-    assert settled.logo_alpha == 1.0 && settled.logo_dy == 0.0 && settled.streak == 1.0
-    assert !settled.drop_shown && !settled.eyes_closed && settled.hint_alpha == 1.0
-    assert splash_frame_at(SPLASH_DURATION_MS).alpha == 0.0
+    assert settled.logo_alpha == 1.0 && settled.logo_dy == 0.0 && settled.approach == 0.0
+    assert !settled.eyes_closed && settled.hint_alpha == 1.0
+    assert splash_frame_at(SPLASH_COVERED_MS).approach == 1.0
 
     provide {
         std.sys.Host,
@@ -653,8 +653,11 @@ test "the startup screen types its lines in order, leaves time to read them, end
         assert s.splash_ms == 0
         advance_startup_splash(mut s, 92_500_000_000)
         assert s.splash_ms == 2500 && s.splash_active
+        // The main screen comes while the ghost still covers everything, and then the ghost goes
+        advance_startup_splash(mut s, 90_000_000_000 + SPLASH_COVERED_MS.to_u64() * 1_000_000)
+        assert !s.splash_active && s.splash_veil == 1.0
         advance_startup_splash(mut s, 90_000_000_000 + SPLASH_DURATION_MS.to_u64() * 1_000_000)
-        assert !s.splash_active
+        assert !s.splash_active && s.splash_veil == 0.0
 
         // Clicking the logo skips it at any moment
         for at in [0i64, 900, 2600, SPLASH_SETTLED_MS] {

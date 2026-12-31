@@ -6,8 +6,12 @@ pub const MAX_UNDO_HISTORY: u64 = 50
 /// Size of the top-left icon in points. Its bitmap has twice as many pixels for high-density screens.
 pub const BRAND_MARK_PT: f32 = 32.0
 pub const BRAND_MARK_PX: u32 = 64
-/// How long the startup screen stays, including its closing fade.
-pub const SPLASH_DURATION_MS: i64 = 6000
+/// When the ghost leaves the logo on the startup screen and comes towards the viewer.
+pub const SPLASH_APPROACH_MS: i64 = 5500
+/// When it covers the window. From here on the main screen is behind it.
+pub const SPLASH_COVERED_MS: i64 = 7100
+/// When the last of it is gone and only the main screen is left.
+pub const SPLASH_DURATION_MS: i64 = 7500
 /// A moment when the startup screen has finished moving and shows everything.
 pub const SPLASH_SETTLED_MS: i64 = 4600
 /// Shown under the logo at startup, the same in every language.
@@ -1052,6 +1056,7 @@ pub struct GuiState {
     pub splash_active: bool
     pub splash_ms: i64       // Time since the startup screen appeared
     pub splash_start_ns: u64 // 0 until the logo is ready to be shown
+    pub splash_veil: f32     // What is left of the ghost in front of the main screen, 1..0
     pub mark_blink_turn: u64 // Even while the eyes of the top-left ghost are open, odd while closed
     pub shot_tour_active: bool
     pub viewport_w: f32
@@ -1588,6 +1593,7 @@ pub fn init_gui_state(
         splash_active: false,
         splash_ms: 0,
         splash_start_ns: 0,
+        splash_veil: 0.0,
         mark_blink_turn: 0,
         shot_tour_active: false,
         viewport_w: 1280.0,
@@ -7328,6 +7334,7 @@ priv fn apply_msg(
         },
         .FinishStartupSplash => {
             s.splash_active = false
+            s.splash_veil = 0.0
         },
         .AdvanceMarkBlink => {
             s.mark_blink_turn += 1
@@ -9582,7 +9589,7 @@ priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.every("disk_watch", std.time.millis(1500), .CheckExternalDisk)
         // Not at once: chips that move while the mouse button is down would make the click miss
         if s.words.left && s.words.open { sh.every("close_word", std.time.millis(180), .CloseWord) }
-        if s.splash_active {
+        if s.splash_active || s.splash_veil > 0.0 {
             sh.every("splash_frame", std.time.millis(16), .NoOp)
             // The run loop ends the startup screen; this only covers a host without a clock.
             sh.every("startup_splash", std.time.millis(SPLASH_DURATION_MS + 2000), .FinishStartupSplash)
@@ -9632,18 +9639,15 @@ priv fn draw_unsaved_prompt(
 
 /// What the startup screen looks like at one moment. Everything follows from the elapsed time.
 pub struct SplashFrame {
+    pub ms: i64
     pub logo_alpha: f32
     pub logo_dy: f32
-    pub drop_size: f32  // How far the blood has welled up in the B's drop-shaped hole, 0..1
-    pub drop_fall: f32  // 0 in the hole, 1 on the line below the logo
-    pub drop_shown: bool
-    pub streak: f32     // 0 where the drop landed, 1 as the short line in the middle
     pub typed: [u64; 3] // Characters shown of each line
     pub typing_line: u64
     pub caret: bool
     pub eyes_closed: bool
     pub hint_alpha: f32
-    pub alpha: f32
+    pub approach: f32   // 0 while the ghost is in the logo, 1 when it covers the window
 }
 
 /// Progress of `ms` through a span, 0 before it and 1 after it.
@@ -9677,29 +9681,28 @@ pub fn splash_frame_at(ms: i64) -> SplashFrame {
     for b in blinks {
         if ms >= b && ms < b + 130 { eyes_closed = true }
     }
-    let fall = splash_ramp(ms, 700, 380)
     SplashFrame {
+        ms,
         logo_alpha: ease_out(splash_ramp(ms, 0, 500)),
         logo_dy: 10.0 * (1.0 - ease_out(splash_ramp(ms, 0, 500))),
-        drop_size: ease_out(splash_ramp(ms, 350, 300)),
-        drop_fall: fall * fall,
-        drop_shown: ms > 350 && ms < 1080,
-        streak: splash_ramp(ms, 1080, 420),
         typed,
         typing_line,
         caret: ms >= starts[0] && (still_typing || (ms / 300) % 2 == 0),
         eyes_closed,
         hint_alpha: splash_ramp(ms, 600, 400),
-        alpha: 1.0 - splash_ramp(ms, SPLASH_DURATION_MS - 300, 300),
+        approach: splash_ramp(ms, SPLASH_APPROACH_MS, SPLASH_COVERED_MS - SPLASH_APPROACH_MS),
     }
 }
 
-/// Moves the startup screen to `now_ns` and closes it when its time is up.
+/// Moves the startup screen to `now_ns`, and on to the main screen when its time is up.
 pub fn advance_startup_splash(mut s: GuiState, now_ns: u64) {
-    if !s.splash_active || now_ns == 0 { return }
+    if (!s.splash_active && s.splash_veil <= 0.0) || now_ns == 0 { return }
     if s.splash_start_ns == 0 { s.splash_start_ns = now_ns }
     s.splash_ms = (std.num.max<u64>(now_ns, s.splash_start_ns) - s.splash_start_ns).to_i64() / 1_000_000
-    if s.splash_ms >= SPLASH_DURATION_MS { s.splash_active = false }
+    if s.splash_ms >= SPLASH_COVERED_MS {
+        s.splash_active = false
+        s.splash_veil = 1.0 - ease_in_out(splash_ramp(s.splash_ms, SPLASH_COVERED_MS, SPLASH_DURATION_MS - SPLASH_COVERED_MS))
+    }
 }
 
 /// Closes the ghost's eyes on a drawn logo. `k` is points per logo unit, `left` and `top` are where
@@ -9720,12 +9723,157 @@ priv fn paint_closed_eyes(mut c: ui.canvas.Ctx, k: f32, left: f32, top: f32, pap
     }
 }
 
-/// The logo, the drop of blood that falls out of its B, and the line the drop turns into.
+/// A drop of blood `ms` after it began: how big it is, where its round part and its tip are, and how
+/// far it has fallen. It wells up in the B's drop-shaped hole, runs over the lower edge, hangs there
+/// and lets go. Places are in logo units from the top of the logo, the fall is in points.
+priv fn splash_drip_at(ms: i64) -> (f32, f32, f32, f32) {
+    let run = splash_ramp(ms, 300, 750)
+    let fallen_s = std.num.max<f32>((ms - 1050).to_f32() / 1000.0, 0.0)
+    let round = 92.0 + 30.0 * ease_in_out(run)
+    // The tip follows later than the round part, so the drop is drawn out before it lets go
+    let tip = 78.0 + 32.0 * run * run * run - std.num.min<f32>(fallen_s * 30.0, 14.0)
+    (ease_out(splash_ramp(ms, 0, 300)), round, tip, 700.0 * fallen_s * fallen_s)
+}
+
+/// Where the ghost is on its way from the logo to the viewer. `x` and `y` are the point between its
+/// eyes, `k` is points per logo unit.
+struct SplashGhost {
+    x: f32
+    y: f32
+    k: f32
+    tilt: f32
+    flutter: f32 // How much its hem waves, 0..1
+    wave: f32    // Where that wave is, in radians
+    eyes: f32    // 1 open, 0 closed
+    rim: f32     // Width of its outline in logo units
+}
+
+/// The ghost at `u` (0..1) between its place in the logo and covering a window `reach` points around
+/// the point `goal`.
+priv fn splash_ghost_at(ms: i64, u: f32, home: ui.canvas.Pt, home_k: f32, goal: ui.canvas.Pt, reach: f32) -> SplashGhost {
+    // Something that comes closer steadily grows by the same factor in the same time. In the end only
+    // the gap between its eyes, 5.6 logo units wide, is still in the window
+    let most = reach / (2.6 * home_k)
+    let slow: f32 = 0.3
+    let eased = if u < slow { u * u / (2.0 * slow) } else { u - slow / 2.0 }
+    let grown = eased / (1.0 - slow / 2.0)
+    let way = ease_in_out(std.num.min<f32>(u / 0.62, 1.0))
+    let out = ease_out(std.num.min<f32>(u / 0.2, 1.0))
+    let calm = out * (1.0 - way)
+    let blink = std.num.clamp<f32>((u - 0.34) / 0.1, 0.0, 1.0)
+    SplashGhost {
+        x: home.x + (goal.x - home.x) * way,
+        y: home.y + (goal.y - home.y) * way - 26.0 * calm,
+        k: home_k * std.f32.exp(grown * std.f32.ln(std.num.max<f32>(most, 1.0))),
+        tilt: 0.16 * std.f32.sin(u * 14.0) * calm,
+        flutter: out,
+        wave: ms.to_f32() / 105.0,
+        eyes: 1.0 - 0.92 * std.f32.sin(blink * 3.1415927),
+        rim: 2.4 * out,
+    }
+}
+
+/// A point of the ghost, given in logo units from the point between its eyes.
+priv fn ghost_point(g: SplashGhost, x: f32, y: f32) -> ui.canvas.Pt {
+    let c = std.f32.cos(g.tilt)
+    let n = std.f32.sin(g.tilt)
+    ui.canvas.Pt.new(g.x + (x * c - y * n) * g.k, g.y + (x * n + y * c) * g.k)
+}
+
+/// The right side of the ghost's head from the top down, as half its width and the height there.
+priv fn ghost_head() -> Vec<(f32, f32)> {
+    let side: Vec<(f32, f32)> = []
+    for i in 0..49 {
+        let t = i.to_f32() / 48.0
+        let r = 1.0 - t
+        side.push((
+            3.0 * r * r * t * 11.0 + 3.0 * r * t * t * 19.0 + t * t * t * 19.0,
+            -20.0 * (r * r * r + 3.0 * r * r * t) - 36.0 * r * t * t,
+        ))
+    }
+    side
+}
+
+/// The five corners of the ghost's waving hem, from right to left.
+priv fn ghost_hem(g: SplashGhost) -> Vec<ui.canvas.Pt> {
+    let corners: [[f32; 2]; 5] = [[19.0, 24.0], [9.5, 17.0], [0.0, 24.0], [-9.5, 17.0], [-19.0, 24.0]]
+    let hem: Vec<ui.canvas.Pt> = []
+    for i in 0..5 {
+        let at = g.wave + i.to_f32() * 1.4
+        hem.push(ghost_point(g, corners[i][0] + g.flutter * std.f32.sin(at * 0.8), corners[i][1] + 2.2 * g.flutter * std.f32.sin(at)))
+    }
+    hem
+}
+
+/// The outline of the ghost, closed.
+priv fn ghost_outline(g: SplashGhost) -> Vec<ui.canvas.Pt> {
+    let head = ghost_head()
+    let pts: Vec<ui.canvas.Pt> = []
+    for i in 0..head.len() {
+        let (w, y) = head[head.len() - 1 - i]
+        pts.push(ghost_point(g, -w, y))
+    }
+    for (w, y) in head { pts.push(ghost_point(g, w, y)) }
+    for p in ghost_hem(g) { pts.push(p) }
+    pts.push(pts[0])
+    pts
+}
+
+/// Fills a shape that is as wide to the left of `mid` as to the right, given from the top down as half
+/// its width and the height there. Every triangle costs the graphics card the whole rectangle around
+/// it, so the shape is cut into flat strips: close up, a fan would paint the window a hundred times.
+priv fn fill_strips(mut c: ui.canvas.Ctx, g: SplashGhost, mid: f32, side: view Vec<(f32, f32)>, ink: ui.Color) {
+    for i in 1..side.len() {
+        let (w0, y0) = side[i - 1]
+        let (w1, y1) = side[i]
+        let (a, b) = (ghost_point(g, mid - w0, y0), ghost_point(g, mid + w0, y0))
+        let (d, e) = (ghost_point(g, mid - w1, y1), ghost_point(g, mid + w1, y1))
+        // Only the outline is smoothed. Edges between triangles must not show
+        let top = w0 < 0.001
+        let bottom = w1 < 0.001
+        if !top {
+            c.tri_solid(a, b, e, ink, ui.engine.TRI_SHARP_AB | (if bottom { 0u32 } else { ui.engine.TRI_SHARP_CA }))
+        }
+        if !bottom {
+            c.tri_solid(a, e, d, ink, ui.engine.TRI_SHARP_BC | (if top { 0u32 } else { ui.engine.TRI_SHARP_AB }))
+        }
+    }
+}
+
+priv fn paint_ghost_body(mut c: ui.canvas.Ctx, g: SplashGhost, ink: ui.Color) {
+    let head = ghost_head()
+    fill_strips(mut c, g, 0.0, head, ink)
+    let (ab, bc, ca) = (ui.engine.TRI_SHARP_AB, ui.engine.TRI_SHARP_BC, ui.engine.TRI_SHARP_CA)
+    let hem = ghost_hem(g)
+    let (left, mid, right) = (ghost_point(g, -19.0, 0.0), ghost_point(g, 0.0, 0.0), ghost_point(g, 19.0, 0.0))
+    c.tri_solid(right, hem[0], hem[1], ink, ca)
+    c.tri_solid(mid, right, hem[1], ink, ab | bc | ca)
+    c.tri_solid(mid, hem[1], hem[2], ink, ab | ca)
+    c.tri_solid(mid, hem[2], hem[3], ink, ab | ca)
+    c.tri_solid(mid, hem[3], left, ink, ab | bc | ca)
+    c.tri_solid(left, hem[3], hem[4], ink, ab)
+}
+
+/// One eye of the ghost, `mid` logo units beside the point between them.
+priv fn paint_ghost_eye(mut c: ui.canvas.Ctx, g: SplashGhost, mid: f32, ink: ui.Color) {
+    let side: Vec<(f32, f32)> = []
+    for i in 0..61 {
+        let a = i.to_f32() * 3.1415927 / 60.0
+        side.push((4.2 * std.f32.sin(a), -7.5 * g.eyes * std.f32.cos(a)))
+    }
+    fill_strips(mut c, g, mid, side, ink)
+}
+
+/// The logo, the blood that drips out of its B, and the ghost that comes out of it. `below` is how far
+/// the window reaches below the top of the logo, `goal` where the ghost is heading from there.
 priv fn draw_splash_art(
     f: SplashFrame,
     wm_id: ui.ImageId,
     wm_w: f32,
     wm_h: f32,
+    below: f32,
+    goal: ui.canvas.Pt,
+    reach: f32,
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
 ) {
@@ -9735,52 +9883,82 @@ priv fn draw_splash_art(
         color: .Some(th.crimson),
         opacity: f.logo_alpha,
     })
-    let line_y = wm_h + 23.0
-    let art_h = wm_h + 27.0
-    v.stack("splash_art", ui.Box { w: .Fixed { pt: wm_w }, h: .Fixed { pt: art_h } }) { mut v =>
+    let front_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let size = ui.Size { w: wm_w, h: wm_h }
+    // The logo's own units: its viewBox is "-9 -12 1300 153"
+    let k = wm_w / 1300.0
+    let has_logo = !wm_id.is_none()
+    v.stack("splash_art", ui.Box { w: .Fixed { pt: wm_w }, h: .Fixed { pt: wm_h } }) { mut v =>
         v.col("logo", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: f.logo_dy, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-            if !wm_id.is_none() {
-                v.image_styled("splash_wordmark", ui.Size { w: wm_w, h: wm_h }, wm_id, logo_st)
+            if has_logo {
+                v.image_styled("splash_wordmark", size, wm_id, logo_st)
                 v.describe_image("BloodyGlyphantom")
             } else {
                 v.text("splash_wordmark_fallback", "BloodyGlyphantom", fallback_logo_st)
             }
         }
-        let has_logo = !wm_id.is_none()
-        v.canvas("blood", ui.Size { w: wm_w, h: art_h }) { mut c, _t =>
-            // The logo's own units: its viewBox is "-9 -12 1300 153"
-            let k = wm_w / 1300.0
-            let drop_x = 60.0 * k
-            let hole_y = 92.0 * k
+        let home = ui.canvas.Pt.new(60.0 * k, 47.0 * k)
+        let g = splash_ghost_at(f.ms, f.approach, home, k, goal, reach)
+        // The ghost is 14 logo units or more to every side once it is in the middle
+        let covered = f.approach > 0.62 && 14.0 * g.k > reach
+        // Falls behind the text, which is declared later
+        v.canvas("blood", size) { mut c, _t =>
+            if covered { return }
             if has_logo && f.eyes_closed {
                 paint_closed_eyes(mut c, k, 9.0, 12.0, th.surface, th.crimson)
             }
-            if has_logo && f.drop_shown {
-                let y = hole_y + (line_y - hole_y) * f.drop_fall
-                // Round below and narrowing to a tip, drawn as overlapping dots
-                for i in 0..9 {
-                    let u = i.to_f32() / 8.0
-                    let r = (9.4 - 8.2 * u) * k * f.drop_size
-                    let dot_y = y - 14.0 * u * k * f.drop_size
+            let drips: [(i64, f32); 4] = [(350, 1.0), (2000, 0.76), (3450, 0.9), (4700, 0.7)]
+            for (start, scale) in drips {
+                if !has_logo || f.ms <= start { continue }
+                let (size, round, tip, fallen) = splash_drip_at(f.ms - start)
+                if round * k + fallen > below + 20.0 { continue }
+                // Round below and narrowing to a tip
+                let r = 9.4 * size * scale
+                let tail = (round - tip) * size * scale
+                for i in 0..14 {
+                    let u = i.to_f32() / 14.0
                     c.line(
-                        ui.canvas.Pt.new(drop_x, dot_y),
-                        ui.canvas.Pt.new(drop_x, dot_y + 0.01),
-                        ui.canvas.StrokeStyle { width: 2.0 * r, ink: th.crimson, caps: ui.CAP_ROUND },
+                        ui.canvas.Pt.new(60.0 * k, (round - tail * u) * k + fallen),
+                        ui.canvas.Pt.new(60.0 * k, (round - tail * (u + 1.0 / 14.0)) * k + fallen),
+                        ui.canvas.StrokeStyle { width: 2.0 * (r - 0.88 * r * u) * k, ink: th.crimson, caps: ui.CAP_ROUND },
                     )
                 }
             }
-            if f.streak > 0.0 {
-                let mid = wm_w / 2.0
-                let from_x = if has_logo { drop_x } else { mid }
-                let head = from_x + (mid + 22.75 - from_x) * ease_out(f.streak)
-                let tail = from_x + (mid - 22.75 - from_x) * ease_in_out(f.streak)
-                c.line(
-                    ui.canvas.Pt.new(tail, line_y),
-                    ui.canvas.Pt.new(head, line_y),
-                    ui.canvas.StrokeStyle { width: 2.5 + 2.5 * (1.0 - f.streak), ink: th.crimson, caps: ui.CAP_ROUND },
-                )
-            }
         }
+        if f.approach > 0.0 {
+            v.canvas_styled("left_behind", size, front_st) { mut c, _t =>
+                // The B it leaves has no ghost in it any more. A little larger than the hole, to hide its edge
+                if has_logo && !covered {
+                    let gone = SplashGhost { x: home.x, y: home.y, k: k * 1.1, tilt: 0.0, flutter: 0.0, wave: 0.0, eyes: 1.0, rim: 0.0 }
+                    paint_ghost_body(mut c, gone, th.crimson)
+                }
+            }
+            v.canvas_styled("ghost_rim", size, front_st) { mut c, _t =>
+                if covered { return }
+                let line = ghost_outline(g)
+                for i in 1..line.len() {
+                    c.line(line[i - 1], line[i], ui.canvas.StrokeStyle { width: 2.0 * g.rim * g.k, ink: th.crimson, caps: ui.CAP_ROUND })
+                }
+            }
+            // One canvas holds 128 triangles, and close up the curves need most of them
+            v.canvas_styled("ghost", size, front_st) { mut c, _t =>
+                paint_ghost_body(mut c, g, ui.Color.mix_srgb(th.surface, th.bg, f.approach))
+            }
+            v.canvas_styled("left_eye", size, front_st) { mut c, _t => paint_ghost_eye(mut c, g, -7.0, th.crimson) }
+            v.canvas_styled("right_eye", size, front_st) { mut c, _t => paint_ghost_eye(mut c, g, 7.0, th.crimson) }
+        }
+    }
+}
+
+/// What is left of the ghost in front of the main screen.
+priv fn draw_splash_veil(s: view GuiState, mut v: ui.View<Msg>, th: GuiBrandTheme) {
+    let front_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let (w, h) = (s.viewport_w + 100.0, s.viewport_h + 100.0)
+    let ink = th.bg.with_alpha(s.splash_veil)
+    v.canvas_styled("splash_veil", ui.Size { w: BRAND_MARK_PT, h: BRAND_MARK_PT }, front_st) { mut c, _t =>
+        let (a, b) = (ui.canvas.Pt.new(-100.0, -100.0), ui.canvas.Pt.new(w, h))
+        c.tri_solid(a, ui.canvas.Pt.new(w, -100.0), b, ink, ui.engine.TRI_SHARP_CA)
+        c.tri_solid(a, b, ui.canvas.Pt.new(-100.0, h), ink, ui.engine.TRI_SHARP_AB)
     }
 }
 
@@ -9834,7 +10012,6 @@ priv fn draw_startup_splash(
         border_w: 1.0,
         radius: 18.0,
         pad: ui.Insets { left: 48.0, top: 52.0, right: 48.0, bottom: 44.0, specified: true },
-        opacity: f.alpha,
     })
     let sub_st = v.style(ui.Style {
         font: ui.Font.aligned(12.0, 0u8, .Center),
@@ -9842,13 +10019,20 @@ priv fn draw_startup_splash(
         opacity: f.hint_alpha,
     })
 
+    // Heights are fixed so that the ghost knows where in the window it starts
+    let card_h = 52.0 + wm_h + 26.0 + 61.0 + 26.0 + 18.0 + 44.0
+    let logo_top = splash_top_pad + std.num.max<f32>(s.viewport_h - splash_top_pad - 24.0 - card_h, 0.0) / 2.0 + 52.0
+    let below = s.viewport_h - logo_top
+    let goal = ui.canvas.Pt.new(wm_w / 2.0, s.viewport_h / 2.0 - logo_top)
+    let reach = std.num.max<f32>(s.viewport_w, s.viewport_h) / 2.0 + 20.0
+
     v.col("root_splash", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: splash_bg_st }) { mut v =>
         v.on_click(.FinishStartupSplash)
 
-        v.col("splash_card", ui.Box { w: .Fixed { pt: stage_w }, align: .Center, gap: 22.0, style: splash_card_st }) { mut v =>
+        v.col("splash_card", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: card_h }, align: .Center, gap: 26.0, style: splash_card_st }) { mut v =>
             v.on_click(.FinishStartupSplash)
 
-            draw_splash_art(f, active_splash_wordmark_id(s), wm_w, wm_h, mut v, th)
+            draw_splash_art(f, active_splash_wordmark_id(s), wm_w, wm_h, below, goal, reach, mut v, th)
             draw_splash_lines(f, stage_w - 96.0, mut v, th)
 
             let status_txt = if s.preview_computing {
@@ -9954,6 +10138,7 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
                                 paint_closed_eyes(mut c, BRAND_MARK_PT / 112.0, 8.0, 6.0, th.bg, th.crimson)
                             }
                         }
+                        if s.splash_veil > 0.0 { draw_splash_veil(s, mut v, th) }
                     }
                 }
                 // The name of what is being edited matters more than the app name when space is tight.
@@ -13978,7 +14163,7 @@ priv fn run_desktop_gui_with_tasks(
                 }
             }
 
-            if state.splash_active && !shot_tour_active && brand_tex_uploaded {
+            if (state.splash_active || state.splash_veil > 0.0) && !shot_tour_active && brand_tex_uploaded {
                 advance_startup_splash(mut state, runner.now_ns())
                 runner.invalidate(.Main)
             }
