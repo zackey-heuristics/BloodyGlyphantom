@@ -1044,3 +1044,97 @@ test "a project that cannot be opened at startup leaves a usable sample and says
         assert s.preview_word == s.project.rules[0].input
     }
 }
+
+test "an image word can be tried before its image is chosen, and each image mode shows how it changes" {
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-sample")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let proj_dir = tmp.join("no_image_yet")?
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .Ja) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let img_path = std.path.join(proj_dir, "assets/plan.png")
+        let real_png = std.sys.Fs.read(img_path)?
+        std.sys.Fs.remove(img_path)?
+
+        let s = init_gui_state(.Some(proj_path), .Some(.Ja))
+        let cmds = ui.Cmds.new<Msg>()
+        gui_update(mut s, .ViewportChanged { w: 1240.0, h: 800.0 }, mut cmds)
+        s.guided_step = 1
+        gui_update(mut s, .SelectRule { index: 0 }, mut cmds)
+        let _ = refresh_compiled_preview(mut s)
+        gui_update(mut s, .SetRuleOutputKind { kind_idx: 2 }, mut cmds)
+
+        for case in [(0u64, 2u64), (1u64, 3u64), (2u64, 3u64), (3u64, 2u64)] {
+            let (mode, count) = case
+            gui_update(mut s, .SetRuleImageCompositionMode { mode_idx: mode }, mut cmds)
+            let (main, _) = refresh_compiled_preview(mut s)
+            assert main.is_some()
+            assert s.compile_error_msg.is_empty()
+            assert s.stand_in_image_paths.contains("assets/plan.png")
+            // The preview works, but the missing image still counts as something to fix
+            let listed = false
+            for d in s.diagnostics {
+                if d.code == "IMAGE_ASSET_NOT_FOUND" && d.severity == .Error && d.rule_id == s.project.rules[0].id { listed = true }
+            }
+            assert listed
+
+            let taken = move s.pending_step_shots
+            s.pending_step_shots = .None
+            let .Some(shots) = taken else { assert false; return }
+            assert shots.owner == image_step_owner(s.project.rules[0])
+            assert shots.bitmaps.len() == count
+            assert image_steps_for_rule(s.project.rules[0], .Ja).len() == count
+            for i in 0..count {
+                assert shots.bitmaps[i].width > 0 && shots.bitmaps[i].height > 0
+                if i > 0 { assert shots.bitmaps[i] != shots.bitmaps[i - 1] }
+            }
+            if mode == 2 {
+                // Patterns are framed alike, not cut off at the edge of the part that carries them
+                assert shots.bitmaps[0].width == shots.bitmaps[2].width
+                assert shots.bitmaps[1].height == shots.bitmaps[2].height
+            }
+            // Nothing changed, so nothing is rendered again
+            assert take_pending_preview_job(mut s).is_none()
+        }
+
+        // The picture is placed completely inside a stroke: without it, that whole area is ink
+        let r = s.project.rules[0].clone()
+        let .Image { composition: .Some(.Reveal { segments, center_em, width_em, .. }), .. } = r.output else { assert false; return }
+        let .Some(base) = s.cached_base_ttf_bytes else { assert false; return }
+        let area = bglyph.platform.ZoomCropViewport.new(center_em[0].val(), center_em[1].val(), width_em.val(), width_em.val())
+        let inside = match bglyph.verify_font.render_segments_zoom_any_rgba(base, segments, 1024, true, 0xFFFFFF, 0x000000, .Some(area)) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert inside.width > 0
+        let light: u64 = 0
+        for p in 0..(inside.width.to_u64() * inside.height.to_u64()) {
+            if inside.rgba[p * 4] > 200 { light += 1 }
+        }
+        assert light == 0
+
+        // Exporting still needs the real image
+        let export = execute_export_job(mut s.sync_worker_ctx.compile_cache, ExportJob {
+            project_dir: s.project_dir.clone(),
+            project: s.project.clone(),
+            lang: .Ja,
+            out_dir: tmp.join("out")?,
+            passphrases: bglyph.attachments.PassphraseMap.empty(),
+        })
+        assert !export.ok
+
+        // Once the file exists the sample is gone
+        std.sys.Fs.write_atomic(img_path, real_png)?
+        gui_update(mut s, .SetRuleThreshold { val: 120.0 }, mut cmds)
+        let _ = refresh_compiled_preview(mut s)
+        assert s.stand_in_image_paths.is_empty()
+        assert s.compile_error_msg.is_empty()
+        for d in s.diagnostics { assert d.code != "IMAGE_ASSET_NOT_FOUND" }
+    }
+}

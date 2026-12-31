@@ -602,6 +602,48 @@ pub struct LoadedProposalItem {
     pub selected_ops: Vec<bool>
 }
 
+/// Which part of the typed text a picture of the strip shows.
+@derive(Copy, Eq)
+pub enum ImageStepView {
+    /// The text as laid out, at normal size.
+    Whole,
+    /// A square of `side` em around a point.
+    Around { cx: f64, cy: f64, side: f64 }
+    /// The overlay pattern with room around it. `from_part` is the first part that is typed.
+    OverlayPattern { from_part: u64 }
+}
+
+/// One picture of the strip that shows how an image word changes while it is typed.
+pub struct ImageStep {
+    pub segments: Vec<str>
+    pub caption: str
+    /// Sign drawn between the previous picture and this one.
+    pub joint: str
+    pub look: ImageStepView
+}
+
+/// Rendered strip. `owner` names the word and image mode it belongs to, `key` the exact build.
+/// A picture that could not be rendered has zero size.
+pub struct ImageStepShots {
+    pub key: str
+    pub owner: str
+    pub bitmaps: Vec<bglyph.platform.RenderedBitmap>
+}
+
+@derive(Copy)
+pub struct ImageStepTexture {
+    pub id: ui.ImageId
+    pub w: u32
+    pub h: u32
+}
+
+pub struct ImageStepJob {
+    pub key: str
+    pub owner: str
+    pub rule_id: str
+    pub steps: Vec<ImageStep>
+}
+
 pub struct PreviewJob {
     pub project_epoch: u64
     pub rules_generation: u64
@@ -621,6 +663,7 @@ pub struct PreviewJob {
     pub zoom_viewport: Option<bglyph.platform.ZoomCropViewport>
     pub zoom_em_px: u32
     pub want_bitmap: bool
+    pub image_steps: Option<ImageStepJob>
 }
 
 pub struct PreviewResult {
@@ -640,6 +683,7 @@ pub struct PreviewResult {
     pub main_bitmap: Option<bglyph.platform.RenderedBitmap>
     pub base_bitmap: Option<bglyph.platform.RenderedBitmap>
     pub zoom_bitmap: Option<bglyph.platform.RenderedBitmap>
+    pub image_step_shots: Option<ImageStepShots>
 }
 
 pub struct ExportJob {
@@ -817,6 +861,7 @@ pub struct PreviewWorkerCtx {
     pub cached_error_msg: str
     pub cached_diagnostics: Vec<bglyph.model.Diagnostic>
     pub cached_ttf_bytes: Option<Vec<u8>>
+    pub cached_rule_plans: Vec<bglyph.compiler.PlannedLogicalRuleSummary>
 }
 
 pub fn PreviewWorkerCtx.new_with_cfg(move shaper_cfg: bglyph.verify_font.ShaperEnvConfig) -> PreviewWorkerCtx {
@@ -833,6 +878,7 @@ pub fn PreviewWorkerCtx.new_with_cfg(move shaper_cfg: bglyph.verify_font.ShaperE
         cached_error_msg: "",
         cached_diagnostics: [],
         cached_ttf_bytes: .None,
+        cached_rule_plans: [],
     }
 }
 
@@ -1017,6 +1063,14 @@ pub struct GuiState {
     pub pending_clear_main_image: bool
     pub pending_clear_base_image: bool
     pub pending_clear_zoom_image: bool
+    /// Build key of the strip last asked for, and of the strip last received.
+    pub requested_steps_key: str
+    pub applied_steps_key: str
+    pub pending_step_shots: Option<ImageStepShots>
+    pub step_owner: str
+    pub step_textures: Vec<ImageStepTexture>
+    /// Image paths that the current preview shows with the sample picture because the file is missing.
+    pub stand_in_image_paths: Vec<str>
 
     pub preview_img_id: ui.ImageId
     pub preview_img_w: u32
@@ -1414,6 +1468,12 @@ pub fn init_gui_state(
         pending_clear_main_image: false,
         pending_clear_base_image: false,
         pending_clear_zoom_image: false,
+        requested_steps_key: "",
+        applied_steps_key: "",
+        pending_step_shots: .None,
+        step_owner: "",
+        step_textures: [],
+        stand_in_image_paths: [],
         preview_img_id: ui.ImageId.none(),
         preview_img_w: 0,
         preview_img_h: 0,
@@ -1801,14 +1861,132 @@ priv fn active_preview_segments(s: view GuiState, eff_proj: view bglyph.model.Pr
     (3u64, [s.preview_word.clone()])
 }
 
+priv fn image_step_owner(r: view bglyph.model.Rule) -> str {
+    let mode = match r.output {
+        .Image { composition: .None, .. } => "std",
+        .Image { composition: .Some(.Slices { .. }), .. } => "slices",
+        .Image { composition: .Some(.Overlay { .. }), .. } => "overlay",
+        .Image { composition: .Some(.Reveal { .. }), .. } => "reveal",
+        _ => "",
+    }
+    "${r.id}:$mode"
+}
+
+priv fn step_caption_upto(typed: str, lang: bglyph.i18n.Lang) -> str {
+    let w = truncate_display(typed, 14)
+    if lang == .Ja { "「$w」まで" } else { "up to '$w'" }
+}
+
+/// The moments worth showing for an image word: before and after the last character, each added part,
+/// each overlay pattern alone and then together, or normal size and enlarged.
+pub fn image_steps_for_rule(r: view bglyph.model.Rule, lang: bglyph.i18n.Lang) -> Vec<ImageStep> {
+    let steps: Vec<ImageStep> = []
+    if !r.enabled || r.input.is_empty() {
+        return steps
+    }
+    let .Image { composition, .. } = r.output else { return steps }
+    match composition {
+        .None => {
+            let clusters = bglyph.compiler.split_atomic_clusters(r.input.clone())
+            if clusters.len() >= 2 {
+                let before = std.text.join(clusters[0..clusters.len() - 1].to_vec(), "")
+                steps.push(ImageStep { segments: [before.clone()], caption: step_caption_upto(before, lang), joint: "", look: .Whole })
+            }
+            steps.push(ImageStep { segments: [r.input.clone()], caption: step_caption_upto(r.input.clone(), lang), joint: "→", look: .Whole })
+        },
+        .Some(.Slices { segments, .. }) => {
+            let n = segments.len()
+            let last_shown: u64 = 0
+            for k in 1..(n + 1) {
+                // Three pictures at most: the first two stages and the finished one
+                if n > 3 && k > 2 && k < n { continue }
+                let part = segments[0..k].to_vec()
+                steps.push(ImageStep {
+                    segments: part.clone(),
+                    caption: step_caption_upto(std.text.join(part, ""), lang),
+                    joint: if k == last_shown + 1 { "→" } else { "⋯" },
+                    look: .Whole,
+                })
+                last_shown = k
+            }
+        },
+        .Some(.Overlay { segments, .. }) => {
+            if segments[0].is_empty() || segments[1].is_empty() {
+                return steps
+            }
+            for k in 0..2u64 {
+                let one: Vec<str> = [segments[k].clone()]
+                steps.push(ImageStep {
+                    segments: one,
+                    caption: if lang == .Ja { "「${truncate_display(segments[k].clone(), 14)}」だけ" } else { "'${truncate_display(segments[k].clone(), 14)}' alone" },
+                    joint: "+",
+                    look: .OverlayPattern { from_part: k },
+                })
+            }
+            steps.push(ImageStep {
+                segments: [segments[0].clone(), segments[1].clone()],
+                caption: if lang == .Ja { "続けて打つ" } else { "Together" },
+                joint: "=",
+                look: .OverlayPattern { from_part: 0 },
+            })
+        },
+        .Some(.Reveal { segments, center_em, width_em, .. }) => {
+            let side = std.f64.clamp(width_em.val() * 1.7, 0.03, 1.8)
+            steps.push(ImageStep {
+                segments: segments.clone(),
+                caption: if lang == .Ja { "ふつうの大きさ" } else { "Normal size" },
+                joint: "",
+                look: .Whole,
+            })
+            steps.push(ImageStep {
+                segments: segments.clone(),
+                caption: if lang == .Ja { "拡大すると" } else { "Enlarged" },
+                joint: "→",
+                look: .Around { cx: center_em[0].val(), cy: center_em[1].val(), side },
+            })
+        },
+    }
+    steps
+}
+
+/// The strip to render for the selected word, or `.None` when it is not on screen or already up to date.
+priv fn wanted_image_steps(s: view GuiState, eff_proj: view bglyph.model.Project) -> Option<ImageStepJob> {
+    if s.top_view_mode == 1 || (s.top_view_mode == 0 && s.guided_step != 1) {
+        return .None
+    }
+    let .Some(r) = eff_proj.rules.get_view(s.selected_rule_idx) else { return .None }
+    let .Image { .. } = r.output else { return .None }
+    let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
+    let owner = image_step_owner(r)
+    let key = "${s.project_epoch}:${s.rules_generation}:$bg_rgb:$fg_rgb:${s.lang == .Ja}:$owner"
+    if key == s.applied_steps_key {
+        return .None
+    }
+    let steps = image_steps_for_rule(r, s.lang)
+    if steps.is_empty() {
+        return .None
+    }
+    .Some(ImageStepJob { key, owner, rule_id: r.id.clone(), steps: move steps })
+}
+
 /// Captures a coalesced `PreviewJob` if the project/rules generation or visible preview parameters changed.
 /// Returns `.None` when nothing new needs to be compiled or rendered.
 pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
     let vis = is_preview_visible(s)
     let need_compile = s.enqueued_compile_epoch != s.project_epoch || s.enqueued_compile_gen != s.rules_generation
     let need_render = vis && s.preview_dirty
-    if !need_compile && !need_render {
+    let eff_proj = effective_project_for_build(s)
+    let image_steps = wanted_image_steps(s, eff_proj)
+    let need_steps = if image_steps is .Some(st) { st.key != s.requested_steps_key } else { false }
+    if !need_compile && !need_render && !need_steps {
         return .None
+    }
+    if image_steps is .Some(st) {
+        s.requested_steps_key = st.key.clone()
+    }
+    if !need_compile && !need_render {
+        // Same build, new strip: a fresh id keeps the result from being dropped as already applied.
+        s.preview_request_id += 1
     }
 
     s.enqueued_compile_epoch = s.project_epoch
@@ -1825,7 +2003,6 @@ pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
     }
     s.preview_computing = true
 
-    let eff_proj = effective_project_for_build(s)
     let (eff_run_mode, eff_segs) = active_preview_segments(s, eff_proj)
     let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
     let zoom_vp: Option<bglyph.platform.ZoomCropViewport> = if s.preview_zoom_enabled && s.preview_mode == 0 {
@@ -1860,7 +2037,38 @@ pub fn take_pending_preview_job(mut s: GuiState) -> Option<PreviewJob> {
         zoom_viewport: zoom_vp,
         zoom_em_px: eff_zoom_px,
         want_bitmap: vis,
+        image_steps: move image_steps,
     })
+}
+
+/// Area to render for a picture of the strip, or `.None` for the whole text. The two overlay patterns
+/// reach beyond the parts that carry them, so they need the position the compiler gave them.
+priv fn image_step_viewport(
+    ctx: view PreviewWorkerCtx,
+    rule_id: str,
+    look: ImageStepView,
+) -> Option<bglyph.platform.ZoomCropViewport> {
+    match look {
+        .Whole => .None,
+        .Around { cx, cy, side } => .Some(bglyph.platform.ZoomCropViewport.new(cx, cy, side, side)),
+        .OverlayPattern { from_part } => {
+            let upem = (bglyph.compiler.cached_units_per_em(ctx.compile_cache) ?? return .None).to_f64()
+            for plan in ctx.cached_rule_plans {
+                if plan.rule_id != rule_id { continue }
+                let b = plan.overlay_bounds_units ?? return .None
+                let before: i32 = 0
+                for k in 0..std.num.min<u64>(from_part, plan.segments.len()) {
+                    before += plan.segments[k].effective_advance_units
+                }
+                let w = (b[2] - b[0]).to_f64() / upem
+                let h = (b[3] - b[1]).to_f64() / upem
+                let cx = ((b[0] + b[2]).to_f64() / 2.0 - before.to_f64()) / upem
+                let cy = (b[1] + b[3]).to_f64() / 2.0 / upem
+                return .Some(bglyph.platform.ZoomCropViewport.new(cx, cy, w * 1.04, h * 1.04))
+            }
+            .None
+        },
+    }
 }
 
 /// Executes `PreviewJob` off the UI thread (zero WOFF2 builds, in-memory base TTF reuse, & cached image/QR outlines).
@@ -1893,10 +2101,12 @@ pub fn execute_preview_job(
                 ctx.cached_error_msg = ""
                 ctx.cached_diagnostics = compiled.diagnostics
                 ctx.cached_ttf_bytes = .Some(compiled.ttf_bytes)
+                ctx.cached_rule_plans = compiled.rule_plans
             },
             .Err(diags) => {
                 ctx.cached_compile_ok = false
                 ctx.cached_ttf_bytes = .None
+                ctx.cached_rule_plans = []
                 ctx.cached_diagnostics = diags.clone()
                 ctx.cached_error_msg = if diags.len() > 0 {
                     "[${diags[0].code}] ${diags[0].message}"
@@ -2041,6 +2251,34 @@ pub fn execute_preview_job(
         }
     }
 
+    let step_shots: Option<ImageStepShots> = .None
+    if job.image_steps is .Some(sj) {
+        let bitmaps: Vec<bglyph.platform.RenderedBitmap> = []
+        if ctx.cached_compile_ok && ctx.cached_ttf_bytes is .Some(ttf) {
+            for st in sj.steps {
+                let area = image_step_viewport(ctx, sj.rule_id, st.look)
+                let em_px: u32 = if area is .Some(z) {
+                    // Sized to be drawn 1:1 on a 2x display, so fine overlay patterns stay crisp
+                    let fit = std.f64.min(200.0 / z.width_em.val(), 160.0 / z.height_em.val())
+                    std.num.clamp<u32>(std.f64.floor(fit).to_u32(), 32, 2560)
+                } else {
+                    96
+                }
+                bitmaps.push(bglyph.verify_font.render_segments_zoom_any_rgba_with_cfg(
+                    ctx.shaper_cfg,
+                    ttf,
+                    st.segments,
+                    em_px,
+                    true,
+                    job.preview_bg_rgb,
+                    job.preview_fg_rgb,
+                    area,
+                ).ok() ?? bglyph.platform.RenderedBitmap { width: 0, height: 0, rgba: [] })
+            }
+        }
+        step_shots = .Some(ImageStepShots { key: sj.key.clone(), owner: sj.owner.clone(), bitmaps: move bitmaps })
+    }
+
     let out_light_base: Option<bglyph.compiler.LightBaseSummary> = if send_base_payload {
         bglyph.compiler.cached_light_base_summary(ctx.compile_cache)
     } else {
@@ -2069,6 +2307,7 @@ pub fn execute_preview_job(
         main_bitmap: move main_bmp,
         base_bitmap: move base_bmp,
         zoom_bitmap: move zoom_bmp,
+        image_step_shots: move step_shots,
     }
 }
 
@@ -2109,6 +2348,23 @@ pub fn apply_preview_result(mut s: GuiState, move res: PreviewResult) -> bool {
         rebuild_rule_diag_map(mut s)
     } else {
         refresh_light_validation_in_state(mut s)
+    }
+
+    s.stand_in_image_paths = []
+    if res.compile_ok {
+        for d in s.diagnostics {
+            if d.code != "IMAGE_ASSET_NOT_FOUND" { continue }
+            for r in s.project.rules {
+                if r.id == d.rule_id {
+                    if r.output is .Image { path, .. } { s.stand_in_image_paths.push(path.clone()) }
+                }
+            }
+        }
+    }
+    let next_steps = move res.image_step_shots
+    if move next_steps is .Some(shots) {
+        s.applied_steps_key = shots.key.clone()
+        s.pending_step_shots = .Some(move shots)
     }
 
     if res.compile_ok {
@@ -5410,7 +5666,7 @@ pub fn gui_update(
                         .Url { value: uv, extra_json: [] }
                     },
                     2 => {
-                        let ip = draft.image_path ?? "assets/plan.png"
+                        let ip = draft.image_path ?? DEFAULT_IMAGE_PATH
                         let ith = draft.image_threshold ?? 144u8
                         let icomp = draft.image_composition
                         .Image { path: ip, threshold: ith, composition: icomp, extra_json: [] }
@@ -8571,6 +8827,7 @@ priv fn gui_diag_message(s: view GuiState, diag: view bglyph.model.Diagnostic) -
         "SEGMENT_INTERNAL_RUN_SPLIT_WARNING" => "gui.diag.part_mixed",
         "OVERLAY_OVERHANG_NOTICE" => "gui.diag.overlay_wide",
         "REVEAL_SMALL_STENCIL_HINT" => "gui.diag.reveal_small",
+        "IMAGE_ASSET_NOT_FOUND" => "gui.diag.image_missing",
         _ => return diag.message.clone(),
     }
     for r in s.project.rules {
@@ -8590,6 +8847,9 @@ priv fn friendly_diag_title(code: str, lang: bglyph.i18n.Lang) -> str {
     }
     if code == "SEGMENT_CONFLICT" || code == "DUPLICATE_SEGMENT_IN_RULE" {
         return if lang == .Ja { "区切った部分がほかと重複しています" } else { "A split part is used twice" }
+    }
+    if code == "IMAGE_ASSET_NOT_FOUND" {
+        return if lang == .Ja { "画像がありません" } else { "Image not found" }
     }
     if code == "INCOMPATIBLE_BASE_COLOR_TABLE" {
         return if lang == .Ja { "この元フォントでは使えない表示方法です" } else { "Not supported by this base font" }
@@ -9728,6 +9988,79 @@ priv fn build_near_miss_presets_for_rule(
     presets
 }
 
+/// Path given to a word that was just switched to "Image", before a picture is chosen.
+const DEFAULT_IMAGE_PATH: str = "assets/plan.png"
+
+/// Shows what the reader sees at each stage of typing the word, drawn with the font being built.
+/// Sits under the main preview on wide windows, and next to the settings when the preview is on another tab.
+priv fn draw_image_steps(
+    s: view GuiState,
+    r: view bglyph.model.Rule,
+    mut v: ui.View<Msg>,
+    th: GuiBrandTheme,
+    muted_st: ui.StyleId,
+    hd_st: ui.StyleId,
+    inner_w: f32,
+) {
+    let steps = image_steps_for_rule(r, s.lang)
+    if steps.is_empty() {
+        return
+    }
+    let n = steps.len()
+    let (bg_rgb, _fg_rgb) = active_preview_bg_fg(s)
+    let stage_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg_rgb, 1.0)),
+        border: .Some(th.stage_border),
+        border_w: 1.0,
+        radius: 9.0,
+    })
+    let joint_w: f32 = 16.0
+    let gap: f32 = 6.0
+    let joints = (n - 1).to_f32()
+    let avail = std.num.min<f32>(inner_w, 620.0)
+    let card_w = std.num.min<f32>((avail - joints * (joint_w + gap * 2.0)) / n.to_f32(), 220.0)
+    let stage_h: f32 = 92.0
+    let ready = s.step_owner == image_step_owner(r) && s.step_textures.len() == n
+
+    // One scale for every normal-size picture, so the stages can be compared
+    let scale: f32 = 0.5
+    if ready {
+        for i in 0..n {
+            let t = s.step_textures[i]
+            if steps[i].look == .Whole && t.w > 0 && t.h > 0 {
+                scale = std.num.min<f32>(scale, (card_w - 16.0) / t.w.to_f32())
+                scale = std.num.min<f32>(scale, (stage_h - 12.0) / t.h.to_f32())
+            }
+        }
+    }
+
+    v.text("img_steps_hd", bglyph.i18n.tr(s.lang, "gui.comp.steps_hd"), hd_st)
+    v.row("img_steps", ui.Box { align: .Start, gap }) { mut v =>
+        for i in 0..n {
+            if i > 0 {
+                v.col("joint_$i", ui.Box { w: .Fixed { pt: joint_w }, h: .Fixed { pt: stage_h }, align: .Center, justify: .Center }) { mut v =>
+                    v.text_box("t", steps[i].joint, .Hug, .Hug, muted_st)
+                }
+            }
+            v.col("step_$i", ui.Box { w: .Fixed { pt: card_w }, align: .Center, gap: 5.0 }) { mut v =>
+                v.col("stage", ui.Box { w: .Fixed { pt: card_w }, h: .Fixed { pt: stage_h }, align: .Center, justify: .Center, style: stage_st }) { mut v =>
+                    if ready && !s.step_textures[i].id.is_none() {
+                        let t = s.step_textures[i]
+                        let k = if steps[i].look != .Whole {
+                            std.num.min<f32>(0.5, std.num.min<f32>((stage_h - 10.0) / t.h.to_f32(), (card_w - 10.0) / t.w.to_f32()))
+                        } else {
+                            scale
+                        }
+                        v.image("img", ui.Size { w: t.w.to_f32() * k, h: t.h.to_f32() * k }, t.id)
+                        v.describe_label(steps[i].caption)
+                    }
+                }
+                v.text_box("cap", steps[i].caption, .Hug, .Hug, muted_st)
+            }
+        }
+    }
+}
+
 /// Basic image settings: how the picture appears, where the word is split, and its placement.
 /// Rarely needed numbers live in `draw_rule_advanced_settings`.
 priv fn draw_image_composition_editor(
@@ -9804,6 +10137,9 @@ priv fn draw_image_composition_editor(
         _ => "gui.comp.desc_reveal",
     }
     v.text("comp_mode_desc", bglyph.i18n.tr(lang, mode_desc), muted_st)
+    if s.viewport_w < WIDE_LAYOUT_MIN_W {
+        draw_image_steps(s, r, mut v, th, muted_st, sec_bold_st, inner_w)
+    }
 
     let .Some(comp) = comp_opt else { return }
     let cur_segs: Vec<str> = match comp {
@@ -10168,6 +10504,18 @@ priv fn draw_preview_body(
             v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
         }
     }
+    if s.preview_mode == 0 && r_opt is .Some(r) {
+        if r.output is .Image { path, .. } {
+            if s.stand_in_image_paths.contains(path) {
+                v.text("pv_stand_in", bglyph.i18n.tr(lang, "gui.image.sample_tag"), muted_st)
+            }
+            // The magnifier below already shows a hidden picture enlarged
+            let shown_below = is_reveal_rule && s.preview_zoom_enabled
+            if s.viewport_w >= WIDE_LAYOUT_MIN_W && !shown_below {
+                draw_image_steps(s, r, mut v, th, muted_st, sec_st, inner_w)
+            }
+        }
+    }
 
     if s.preview_compare_base && !s.base_preview_img_id.is_none() && s.base_preview_img_w > 0 && s.base_preview_img_h > 0 {
         v.text("base_cmp_lbl", if lang == .Ja { "元のフォントのまま" } else { "Original font" }, muted_st)
@@ -10444,6 +10792,9 @@ priv fn draw_editor_column(
         // Show the blocking problem next to the inputs, not at the end of the form.
         for di in 0..s.diagnostics.len() {
             let .Some(diag) = s.diagnostics.get_view(di) else { continue }
+            if diag.code == "IMAGE_ASSET_NOT_FOUND" && s.compile_error_msg.is_empty() {
+                continue // explained next to the image field
+            }
             if diag.severity == .Error && !r.id.is_empty() && diag.rule_id == r.id {
                 kit_callout(mut v, "r_inline_err_$di", .Danger, friendly_diag_title(diag.code.clone(), lang), diag.message, th)
                 break
@@ -10507,6 +10858,15 @@ priv fn draw_editor_column(
                 v.row("img_pick_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     v.field("rule_img_f", bglyph.i18n.tr(lang, "gui.editor.img_path"), path, val_spec, { move txt => .SetRuleImagePath { text: move txt } })
                     outline_button(mut v, "btn_pick_img", bglyph.i18n.tr(lang, "gui.editor.pick_asset"), th, 40.0, 14.0, .PickRuleImageDialog)
+                }
+                if s.stand_in_image_paths.contains(path) {
+                    v.col("img_stand_in", ui.Box { style: hint_box_st }) { mut v =>
+                        v.text("t", if path == DEFAULT_IMAGE_PATH {
+                            bglyph.i18n.tr(lang, "gui.image.sample_default")
+                        } else {
+                            bglyph.i18n.fmt(lang, "gui.image.sample_missing", [path.clone()])
+                        }, muted_st)
+                    }
                 }
                 labeled_slider(
                     mut v,
@@ -12075,6 +12435,29 @@ priv fn upload_pending_textures_on_ui_thread(
             }
         }
         s.preview_img_id = new_id
+        uploaded = true
+    }
+
+    let next_steps = move s.pending_step_shots
+    s.pending_step_shots = .None
+    if move next_steps is .Some(shots) {
+        let old = std.mem.take(mut s.step_textures)
+        let fresh: Vec<ImageStepTexture> = []
+        let _ = runner.with_window(.Main) { mut win =>
+            for t in old {
+                if !t.id.is_none() { win.release_image(t.id) }
+            }
+            for b in shots.bitmaps {
+                let id = if b.width == 0 || b.height == 0 {
+                    ui.ImageId.none()
+                } else {
+                    win.upload_image(b.rgba, b.width.to_u64(), b.height.to_u64())
+                }
+                fresh.push(ImageStepTexture { id, w: b.width, h: b.height })
+            }
+        }
+        s.step_textures = move fresh
+        s.step_owner = shots.owner.clone()
         uploaded = true
     }
 

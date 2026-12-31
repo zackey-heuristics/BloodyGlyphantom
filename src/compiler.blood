@@ -177,6 +177,10 @@ pub struct CompileCache {
     priv qr_cache: Map<str, bglyph.contour.GlyphOutline>
     priv image_cache: Map<str, bglyph.image_glyph.ImageGlyphResult>
     priv mask_cache: Map<str, bglyph.image_glyph.BinaryImageMask>
+    /// Live preview only: drawn in place of an image file that does not exist.
+    priv missing_image_stand_in: Option<Vec<u8>>
+    /// `IMAGE_ASSET_NOT_FOUND` errors of the images that `missing_image_stand_in` replaced.
+    priv stand_in_diags: Vec<bglyph.model.Diagnostic>
 }
 
 pub fn new_compile_cache() -> CompileCache {
@@ -185,7 +189,13 @@ pub fn new_compile_cache() -> CompileCache {
         qr_cache: Map.new(),
         image_cache: Map.new(),
         mask_cache: Map.new(),
+        missing_image_stand_in: .None,
+        stand_in_diags: [],
     }
+}
+
+pub fn cached_units_per_em(cache: view CompileCache) -> Option<u16> {
+    if cache.base_entry is .Some(ent) { .Some(ent.parsed.upem) } else { .None }
 }
 
 pub fn cached_base_digest_hex(cache: view CompileCache) -> str {
@@ -563,8 +573,8 @@ pub fn suggest_composition_segments(input: str, mode: str) -> Vec<str> {
 }
 
 /// Scans the base-font TrueType outlines of preceding segments `segments[0 .. N-1]` (using pure-Blood
-/// `glyf_raster` at 128 px/em) to locate the thickest interior dark stroke region (preferring wide horizontal
-/// bars or solid glyph interiors) and returns `(suggested_center_em, suggested_width_em)`.
+/// `glyf_raster` at 128 px/em) for the largest square that lies completely inside a stroke, preferring the
+/// middle of long horizontal bars, and returns `(suggested_center_em, suggested_width_em)`.
 pub fn suggest_reveal_stroke_center(
     base_ttf_bytes: [u8],
     cmap: view Map<u32, u16>,
@@ -644,49 +654,46 @@ pub fn suggest_reveal_stroke_center(
         dark_grid.push(bmp.rgba[p * 4] < 64u8)
     }
 
-    let best_score: i32 = 0
+    // Largest all-dark square ending at each pixel. A picture no taller than it is wide fits inside it
+    // completely, also where strokes cross. Equal sizes prefer the middle of the longer stroke.
+    let squares: Vec<i32> = Vec.filled((w * h).to_u64(), 0)
+    let best_size: i32 = 0
+    let best_span: i32 = -1
     let best_x: i32 = 0
     let best_y: i32 = 0
-    let best_hspan: i32 = 0
-
-    for y in 2..(h - 2) {
-        for x in 2..(w - 2) {
-            if !dark_grid[(y * w + x).to_u64()] { continue }
-            // Measure vertical half-thickness
-            let vu: i32 = 0
-            while y - vu - 1 >= 0 && dark_grid[((y - vu - 1) * w + x).to_u64()] && vu < 48 { vu += 1 }
-            let vd: i32 = 0
-            while y + vd + 1 < h && dark_grid[((y + vd + 1) * w + x).to_u64()] && vd < 48 { vd += 1 }
-            let v_rad = std.num.min<i32>(vu, vd)
-            if v_rad < 1 { continue }
-
-            // Measure horizontal half-width along this stroke
-            let hl: i32 = 0
-            while x - hl - 1 >= 0 && dark_grid[(y * w + (x - hl - 1)).to_u64()] && hl < 64 { hl += 1 }
-            let hr: i32 = 0
-            while x + hr + 1 < w && dark_grid[(y * w + (x + hr + 1)).to_u64()] && hr < 64 { hr += 1 }
-            let h_rad = std.num.min<i32>(hl, hr)
-            if h_rad < 2 { continue }
-
-            // Favor thick strokes with wide symmetric horizontal span
-            let score = v_rad * 16 + std.num.min<i32>(h_rad, 32) * 3
-            if score > best_score {
-                best_score = score
+    for y in 1..h {
+        for x in 1..w {
+            let at = (y * w + x).to_u64()
+            if !dark_grid[at] { continue }
+            let up = (at.to_i64() - w.to_i64()).to_u64()
+            let size = std.num.min<i32>(squares[at - 1], std.num.min<i32>(squares[up], squares[up - 1])) + 1
+            squares[at] = size
+            if size < best_size || size < 3 { continue }
+            let mx = x - size / 2
+            let my = y - size / 2
+            let left: i32 = 0
+            while mx - left - 1 >= 0 && left < 64 && dark_grid[(my * w + mx - left - 1).to_u64()] { left += 1 }
+            let right: i32 = 0
+            while mx + right + 1 < w && right < 64 && dark_grid[(my * w + mx + right + 1).to_u64()] { right += 1 }
+            let span = std.num.min<i32>(left, right)
+            if size > best_size || span > best_span {
+                best_size = size
+                best_span = span
                 best_x = x
                 best_y = y
-                best_hspan = h_rad * 2
             }
         }
     }
 
-    if best_score <= 0 {
+    if best_size <= 0 {
         return .None
     }
 
-    let cx_em = ((best_x.to_f64() + 0.5) - pad_px) / font_px.to_f64()
-    let cy_em = (baseline_y - (best_y.to_f64() + 0.5)) / font_px.to_f64()
-    let raw_w_em = (best_hspan.to_f64() * 0.65) / font_px.to_f64()
-    let sug_w_em = std.f64.max(0.046875, std.f64.min(0.75, std.f64.round(raw_w_em * 256.0) / 256.0))
+    let half = best_size.to_f64() / 2.0
+    let cx_em = (best_x.to_f64() + 1.0 - half - pad_px) / font_px.to_f64()
+    let cy_em = (baseline_y - (best_y.to_f64() + 1.0 - half)) / font_px.to_f64()
+    let raw_w_em = best_size.to_f64() * 0.9 / font_px.to_f64()
+    let sug_w_em = std.f64.min(0.75, std.f64.round(raw_w_em * 256.0) / 256.0)
     let round_cx = std.f64.round(cx_em * 1024.0) / 1024.0
     let round_cy = std.f64.round(cy_em * 1024.0) / 1024.0
     .Some(([round_cx, round_cy], sug_w_em))
@@ -1552,6 +1559,37 @@ priv fn register_and_allocate_unit(
     target_gids
 }
 
+/// Reads the image file of a rule. A missing file is an error; when the live preview supplied a
+/// stand-in picture, that picture is returned and the error is kept aside so the preview still builds.
+priv fn read_rule_image(
+    mut cache: CompileCache,
+    project_dir: str,
+    path: str,
+    rule_id: str,
+    field_base: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let img_full = bglyph.model.resolve_asset_path(project_dir, path.clone())
+    if (try std.sys.Fs.exists(img_full)).ok() ?? false {
+        return (try std.sys.Fs.read(img_full)).ok()
+    }
+    let missing = bglyph.model.Diagnostic {
+        severity: .Error,
+        code: "IMAGE_ASSET_NOT_FOUND",
+        rule_id: rule_id.clone(),
+        field: "$field_base.output.path",
+        message: bglyph.i18n.fmt(lang, "diag.image_missing", [path.clone(), rule_id.clone()]),
+        suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+    }
+    if cache.missing_image_stand_in is .Some(png) {
+        cache.stand_in_diags.push(missing)
+        return .Some(png.clone())
+    }
+    diags.push(missing)
+    .None
+}
+
 priv fn load_cached_or_fresh_image_glyph(
     mut cache: CompileCache,
     use_cache: bool,
@@ -2106,18 +2144,7 @@ priv fn plan_rules_unified(
                                 mut rule_appended_ids, lang, mut diags,
                             )
                         } else {
-                            let img_full = bglyph.model.resolve_asset_path(project_dir, path.clone())
-                            let exists = (try std.sys.Fs.exists(img_full)).ok() ?? false
-                            if !exists {
-                                diags.push(bglyph.model.Diagnostic {
-                                    severity: .Error,
-                                    code: "IMAGE_ASSET_NOT_FOUND",
-                                    rule_id: rule.id.clone(),
-                                    field: "$field_base.output.path",
-                                    message: bglyph.i18n.fmt(lang, "diag.image_missing", [path.clone(), rule.id.clone()]),
-                                    suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-                                })
-                            } else if (try std.sys.Fs.read(img_full)).ok() is .Some(img_bytes) {
+                            if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
                                 match load_cached_or_fresh_image_glyph(mut cache, use_cache, img_bytes, threshold, upem, ascent, descent) {
                                     .Ok(res) => {
                                         if res.empty_after_threshold {
@@ -2278,18 +2305,7 @@ priv fn plan_rules_unified(
                                         )
                                     }
                                 } else {
-                                    let img_full = bglyph.model.resolve_asset_path(project_dir, path.clone())
-                                    let exists = (try std.sys.Fs.exists(img_full)).ok() ?? false
-                                    if !exists {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Error,
-                                            code: "IMAGE_ASSET_NOT_FOUND",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.path",
-                                            message: bglyph.i18n.fmt(lang, "diag.image_missing", [path.clone(), rule.id.clone()]),
-                                            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-                                        })
-                                    } else if (try std.sys.Fs.read(img_full)).ok() is .Some(img_bytes) {
+                                    if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
                                         match load_cached_or_fresh_image_glyph(mut cache, use_cache, img_bytes, threshold, upem, ascent, descent) {
                                             .Ok(res) => {
                                                 if res.empty_after_threshold {
@@ -2447,18 +2463,7 @@ priv fn plan_rules_unified(
                                         )
                                     }
                                 } else {
-                                    let img_full = bglyph.model.resolve_asset_path(project_dir, path.clone())
-                                    let exists = (try std.sys.Fs.exists(img_full)).ok() ?? false
-                                    if !exists {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Error,
-                                            code: "IMAGE_ASSET_NOT_FOUND",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.path",
-                                            message: bglyph.i18n.fmt(lang, "diag.image_missing", [path.clone(), rule.id.clone()]),
-                                            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-                                        })
-                                    } else if (try std.sys.Fs.read(img_full)).ok() is .Some(img_bytes) {
+                                    if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
                                         match load_cached_or_fresh_binary_mask(mut cache, use_cache, img_bytes, threshold, bglyph.image_glyph.DEFAULT_MAX_GRID_DIM) {
                                             .Ok(mask) => {
                                                 if mask.dark_pixels == 0 {
@@ -2740,18 +2745,7 @@ priv fn plan_rules_unified(
                                         mut rule_appended_ids, lang, mut diags,
                                     )
                                 } else {
-                                    let img_full = bglyph.model.resolve_asset_path(project_dir, path.clone())
-                                    let exists = (try std.sys.Fs.exists(img_full)).ok() ?? false
-                                    if !exists {
-                                        diags.push(bglyph.model.Diagnostic {
-                                            severity: .Error,
-                                            code: "IMAGE_ASSET_NOT_FOUND",
-                                            rule_id: rule.id.clone(),
-                                            field: "$field_base.output.path",
-                                            message: bglyph.i18n.fmt(lang, "diag.image_missing", [path.clone(), rule.id.clone()]),
-                                            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-                                        })
-                                    } else if (try std.sys.Fs.read(img_full)).ok() is .Some(img_bytes) {
+                                    if read_rule_image(mut cache, project_dir, path, rule.id, field_base, lang, mut diags) is .Some(img_bytes) {
                                         match load_cached_or_fresh_binary_mask(mut cache, use_cache, img_bytes, threshold, 128u32) {
                                             .Ok(mask) => {
                                                 if mask.dark_pixels == 0 {
@@ -4053,12 +4047,14 @@ pub fn compile_project_ttf_cached(
     proj: view bglyph.model.Project,
     lang: bglyph.i18n.Lang,
 ) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
-    compile_project_ttf_cached_inner(mut cache, project_dir, proj, lang, false)
+    compile_project_ttf_cached_inner(mut cache, project_dir, proj, lang, false, false)
 }
 
 /// Live-preview variant of `compile_project_ttf_cached`: when `trust_cached_base` is `true`
 /// (same `project_epoch` and same resolved `font.base` path), reuses the already-parsed base font
 /// and `LightBaseSummary` directly from memory without re-reading or re-hashing the 5 MB base `.ttf`.
+/// Image files that do not exist are drawn with a sample picture, so a word can be tried before its image
+/// is chosen. The result then still lists `IMAGE_ASSET_NOT_FOUND` as an error, and exporting stays blocked.
 pub fn compile_project_ttf_preview_cached(
     mut cache: CompileCache,
     project_dir: str,
@@ -4066,7 +4062,7 @@ pub fn compile_project_ttf_preview_cached(
     lang: bglyph.i18n.Lang,
     trust_cached_base: bool,
 ) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
-    compile_project_ttf_cached_inner(mut cache, project_dir, proj, lang, trust_cached_base)
+    compile_project_ttf_cached_inner(mut cache, project_dir, proj, lang, trust_cached_base, true)
 }
 
 priv fn compile_project_ttf_cached_inner(
@@ -4075,6 +4071,7 @@ priv fn compile_project_ttf_cached_inner(
     proj: view bglyph.model.Project,
     lang: bglyph.i18n.Lang,
     trust_cached_base: bool,
+    stand_in_for_missing_images: bool,
 ) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
     if proj.font.family.trim().is_empty() {
@@ -4187,6 +4184,12 @@ priv fn compile_project_ttf_cached_inner(
         qr_cache: std.mem.take(mut cache.qr_cache),
         image_cache: std.mem.take(mut cache.image_cache),
         mask_cache: std.mem.take(mut cache.mask_cache),
+        missing_image_stand_in: if stand_in_for_missing_images {
+            (try bglyph.image_glyph.generate_preview_sample_png()).ok()
+        } else {
+            .None
+        },
+        stand_in_diags: [],
     }
     let cmap_view: Option<view Map<u32, u16>> = .Some(base_ent.parsed.cmap)
     let plan = plan_rules_unified(
@@ -4209,8 +4212,10 @@ priv fn compile_project_ttf_cached_inner(
     cache.qr_cache = temp_cache.qr_cache
     cache.image_cache = temp_cache.image_cache
     cache.mask_cache = temp_cache.mask_cache
+    let stand_in_diags = temp_cache.stand_in_diags
 
     if bglyph.model.has_errors(diags) {
+        for d in stand_in_diags { diags.push(d.clone()) }
         return .Err(diags)
     }
 
@@ -4225,6 +4230,7 @@ priv fn compile_project_ttf_cached_inner(
         },
     }
 
+    for d in stand_in_diags { diags.push(d.clone()) }
     .Ok(CompiledTtf {
         ttf_bytes: move ttf_bytes,
         base_metadata: move meta_clone,

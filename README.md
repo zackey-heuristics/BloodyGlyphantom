@@ -266,7 +266,7 @@ Projects without `output.composition` remain `schemaVersion: 1` (or `2` when usi
 
 ### 2. Authoring in the Desktop GUI (`bglyph gui`)
 
-1. In **2. Words**, choose **Image** and pick a file, then choose **How the image appears**: **As is**, **Split**, **Overlay** or **Hidden in text**.
+1. In **2. Words**, choose **Image** and pick a file, then choose **How the image appears**: **As is**, **Split**, **Overlay** or **Hidden in text**. Until you pick a file, the preview uses a sample picture so you can see how each option behaves; exporting needs your own image.
 2. **Where to split the word:** Click between characters to add or remove a split, or click **Suggest** to see a split based on script boundaries. Nothing changes until you click **Use This**.
 3. **Adjust it:**
    - **Split (`slices`):** Set the width of each part, or click **Make Equal**.

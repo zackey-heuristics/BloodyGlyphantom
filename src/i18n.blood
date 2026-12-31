@@ -816,6 +816,31 @@ pub fn catalog() -> Vec<Entry> {
             ja: "「{0}」の模様は言葉より幅が広いので、前後の文字と端が重なることがあります。",
         },
         Entry {
+            key: "gui.diag.image_missing",
+            en: "The image for '{0}' has not been found. Pick one with 'Choose Image...'.",
+            ja: "「{0}」に使う画像がありません。「画像を選ぶ...」で選んでください。",
+        },
+        Entry {
+            key: "gui.image.sample_default",
+            en: "No image chosen yet, so a sample picture is shown. Pick your own with 'Choose Image...' before exporting.",
+            ja: "画像がまだ選ばれていないので、見本の絵で表示しています。書き出す前に「画像を選ぶ...」で自分の画像に替えてください。",
+        },
+        Entry {
+            key: "gui.image.sample_missing",
+            en: "'{0}' was not found, so a sample picture is shown. Pick the image again before exporting.",
+            ja: "「{0}」が見つからないので、見本の絵で表示しています。書き出す前に画像を選び直してください。",
+        },
+        Entry {
+            key: "gui.image.sample_tag",
+            en: "The picture is a sample.",
+            ja: "絵は見本です。",
+        },
+        Entry {
+            key: "gui.comp.steps_hd",
+            en: "How it changes",
+            ja: "見え方の変化",
+        },
+        Entry {
             key: "gui.diag.reveal_small",
             en: "The picture in '{0}' is very small. Zoom in to check that it is readable.",
             ja: "「{0}」の絵はとても小さく入ります。拡大して、絵とわかるか確かめてください。",

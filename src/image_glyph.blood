@@ -192,6 +192,76 @@ priv fn fill_rect_rgba(mut px: [u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, 
     }
 }
 
+/// Generates the stand-in picture (`96x64`, a town hall) that the live preview shows for an image word
+/// whose file has not been chosen yet. Its parts use different grays, so moving the threshold visibly
+/// blackens more of it: outlines and roof, then windows, door, sun, hills, and finally the walls.
+pub fn generate_preview_sample_png() -> Vec<u8> fails { ImageGlyphError } {
+    let w: u32 = 96
+    let h: u32 = 64
+    let pixels: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 255)
+    let buf = pixels.slice_mut(0, (w * h * 4).to_u64())
+    let ink: u8 = 20
+    let window: u8 = 70
+    let door: u8 = 110
+    let sun: u8 = 165
+    let hill: u8 = 195
+    let wall: u8 = 225
+
+    // Sun and hills
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x.to_i32() - 82
+            let dy = y.to_i32() - 12
+            if dx * dx + dy * dy <= 49 {
+                fill_rect_rgba(mut buf, w, h, x, y, x + 1, y + 1, sun, sun, sun, 255)
+            }
+        }
+    }
+    for x in 0..w {
+        let from_left = if x < 48 { x } else { 95 - x }
+        let top = 34 + from_left / 3
+        fill_rect_rgba(mut buf, w, h, x, top, x + 1, 58, hill, hill, hill, 255)
+    }
+
+    // Main building: outline, wall, two rows of windows, door
+    fill_rect_rgba(mut buf, w, h, 12, 30, 84, 58, ink, ink, ink, 255)
+    fill_rect_rgba(mut buf, w, h, 14, 32, 82, 58, wall, wall, wall, 255)
+    for i in 0..3u32 {
+        for side in [18 + i * 7, 60 + i * 7] {
+            fill_rect_rgba(mut buf, w, h, side, 35, side + 4, 42, window, window, window, 255)
+            fill_rect_rgba(mut buf, w, h, side, 46, side + 4, 53, window, window, window, 255)
+        }
+    }
+
+    // Clock tower with a pointed roof
+    fill_rect_rgba(mut buf, w, h, 39, 15, 57, 58, ink, ink, ink, 255)
+    fill_rect_rgba(mut buf, w, h, 41, 17, 55, 58, wall, wall, wall, 255)
+    for y in 3..15u32 {
+        let half = y - 2
+        fill_rect_rgba(mut buf, w, h, 48 - half, y, 48 + half, y + 1, ink, ink, ink, 255)
+    }
+    for y in 19..32u32 {
+        for x in 41..55u32 {
+            let dx = x.to_i32() * 2 - 95
+            let dy = y.to_i32() * 2 - 50
+            let d2 = dx * dx + dy * dy
+            if d2 <= 144 && d2 >= 64 {
+                fill_rect_rgba(mut buf, w, h, x, y, x + 1, y + 1, ink, ink, ink, 255)
+            }
+        }
+    }
+    fill_rect_rgba(mut buf, w, h, 44, 42, 52, 58, ink, ink, ink, 255)
+    fill_rect_rgba(mut buf, w, h, 46, 44, 50, 58, door, door, door, 255)
+
+    // Ground
+    fill_rect_rgba(mut buf, w, h, 2, 58, 94, 61, ink, ink, ink, 255)
+
+    let img = image.Image { w, h, pixels: move pixels }
+    image.png_encode(img) catch {
+        _ => fail ImageGlyphError.DecodeFailed,
+    }
+}
+
 /// Generates an original architectural floor-plan PNG (`96x64`) depicting Basement B2 and Door #7
 /// for `bglyph init` sample projects and regression tests.
 pub fn generate_sample_plan_png() -> Vec<u8> fails { ImageGlyphError } {
