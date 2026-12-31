@@ -6,8 +6,6 @@
   </picture>
 </p>
 
-# BloodyGlyphantom（ブラッディグリファントム / `bglyph`）
-
 [English README (README.md)](./README.md) | [物語・ARG サイト組み込みマニュアル (docs/STORY_EMBEDDING_GUIDE.ja.md)](./docs/STORY_EMBEDDING_GUIDE.ja.md) | [AI エージェント向け提案ガイド (docs/AGENT_GUIDE.md)](./docs/AGENT_GUIDE.md) | [設計・プロファイリング記録 (docs/DESIGN.md)](./docs/DESIGN.md)
 
 **BloodyGlyphantom**（コマンド名 `bglyph`）は、特定の言葉に反応する静的 OpenType フォント（`.ttf` および `.woff2`）を人間と AI が共同制作できるネイティブデスクトップアプリおよび CLI ツールです。実装言語には **[Blood](https://blood-lang.org/)** を採用し、日本語と英語の両方の表示言語で同一の機能を提供します。
