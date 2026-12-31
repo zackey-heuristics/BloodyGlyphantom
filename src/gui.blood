@@ -3,7 +3,16 @@ namespace bglyph.gui
 pub const VISIBLE_RULE_ROWS: u64 = 20
 pub const MAX_VISIBLE_DIAG_CALLOUTS: u64 = 24
 pub const MAX_UNDO_HISTORY: u64 = 50
-pub const SPLASH_DURATION_MS: i64 = 1350
+/// How long the startup screen stays, including its closing fade.
+pub const SPLASH_DURATION_MS: i64 = 6000
+/// A moment when the startup screen has finished moving and shows everything.
+pub const SPLASH_SETTLED_MS: i64 = 4600
+/// Shown under the logo at startup, the same in every language.
+pub const SPLASH_LINES: [str; 3] = [
+    "Every glyph has a secret.",
+    "Create interactive fonts that reveal hidden content through the words you type.",
+    "Written in Blood.",
+]
 /// At or above this window width, Step 2 shows list, editor and live preview side by side.
 pub const WIDE_LAYOUT_MIN_W: f32 = 1020.0
 /// Keystrokes and slider ticks on one control within this gap collapse into a single undo step.
@@ -940,6 +949,8 @@ pub struct GuiState {
     pub guided_step: u64   // 0 = Base Typeface, 1 = Trigger Rules, 2 = Sealed Attachments, 3 = Verify & Export
     pub top_view_mode: u64 // 0 = 4-Step Studio, 1 = Standalone Font Unlocker, 2 = AI Proposals
     pub splash_active: bool
+    pub splash_ms: i64       // Time since the startup screen appeared
+    pub splash_start_ns: u64 // 0 until the logo is ready to be shown
     pub shot_tour_active: bool
     pub viewport_w: f32
     pub viewport_h: f32
@@ -1359,6 +1370,8 @@ pub fn init_gui_state(
         guided_step: 0,
         top_view_mode: 0,
         splash_active: false,
+        splash_ms: 0,
+        splash_start_ns: 0,
         shot_tour_active: false,
         viewport_w: 1280.0,
         viewport_h: 820.0,
@@ -9080,7 +9093,9 @@ priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
     } else {
         sh.every("disk_watch", std.time.millis(1500), .CheckExternalDisk)
         if s.splash_active {
-            sh.every("startup_splash", std.time.millis(SPLASH_DURATION_MS), .FinishStartupSplash)
+            sh.every("splash_frame", std.time.millis(16), .NoOp)
+            // The run loop ends the startup screen; this only covers a host without a clock.
+            sh.every("startup_splash", std.time.millis(SPLASH_DURATION_MS + 2000), .FinishStartupSplash)
         }
     }
 }
@@ -9123,12 +9138,183 @@ priv fn draw_unsaved_prompt(
     }
 }
 
+/// What the startup screen looks like at one moment. Everything follows from the elapsed time.
+pub struct SplashFrame {
+    pub logo_alpha: f32
+    pub logo_dy: f32
+    pub drop_size: f32  // How far the blood has welled up in the B's drop-shaped hole, 0..1
+    pub drop_fall: f32  // 0 in the hole, 1 on the line below the logo
+    pub drop_shown: bool
+    pub streak: f32     // 0 where the drop landed, 1 as the short line in the middle
+    pub typed: [u64; 3] // Characters shown of each line
+    pub typing_line: u64
+    pub caret: bool
+    pub eyes_closed: bool
+    pub hint_alpha: f32
+    pub alpha: f32
+}
+
+/// Progress of `ms` through a span, 0 before it and 1 after it.
+priv fn splash_ramp(ms: i64, start: i64, duration: i64) -> f32 {
+    std.num.clamp<f32>((ms - start).to_f32() / duration.to_f32(), 0.0, 1.0)
+}
+
+priv fn ease_out(u: f32) -> f32 {
+    let r = 1.0 - u
+    1.0 - r * r * r
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    u * u * (3.0 - 2.0 * u)
+}
+
+pub fn splash_frame_at(ms: i64) -> SplashFrame {
+    let starts: [i64; 3] = [1450, 2150, 3900]
+    let per_char: [i64; 3] = [20, 20, 34]
+    let typed: [u64; 3] = [0, 0, 0]
+    let typing_line: u64 = 0
+    for i in 0..3 {
+        if ms >= starts[i] {
+            typed[i] = std.num.min<u64>(((ms - starts[i]) / per_char[i]).to_u64(), SPLASH_LINES[i].len())
+            typing_line = i
+        }
+    }
+    let still_typing = ms >= starts[typing_line] && typed[typing_line] < SPLASH_LINES[typing_line].len()
+    let blinks: [i64; 4] = [1250, 3000, 4850, 5100]
+    let eyes_closed = false
+    for b in blinks {
+        if ms >= b && ms < b + 130 { eyes_closed = true }
+    }
+    let fall = splash_ramp(ms, 700, 380)
+    SplashFrame {
+        logo_alpha: ease_out(splash_ramp(ms, 0, 500)),
+        logo_dy: 10.0 * (1.0 - ease_out(splash_ramp(ms, 0, 500))),
+        drop_size: ease_out(splash_ramp(ms, 350, 300)),
+        drop_fall: fall * fall,
+        drop_shown: ms > 350 && ms < 1080,
+        streak: splash_ramp(ms, 1080, 420),
+        typed,
+        typing_line,
+        caret: ms >= starts[0] && (still_typing || (ms / 300) % 2 == 0),
+        eyes_closed,
+        hint_alpha: splash_ramp(ms, 600, 400),
+        alpha: 1.0 - splash_ramp(ms, SPLASH_DURATION_MS - 300, 300),
+    }
+}
+
+/// Moves the startup screen to `now_ns` and closes it when its time is up.
+pub fn advance_startup_splash(mut s: GuiState, now_ns: u64) {
+    if !s.splash_active || now_ns == 0 { return }
+    if s.splash_start_ns == 0 { s.splash_start_ns = now_ns }
+    s.splash_ms = (std.num.max<u64>(now_ns, s.splash_start_ns) - s.splash_start_ns).to_i64() / 1_000_000
+    if s.splash_ms >= SPLASH_DURATION_MS { s.splash_active = false }
+}
+
+/// The logo, the drop of blood that falls out of its B, and the line the drop turns into.
+priv fn draw_splash_art(
+    f: SplashFrame,
+    wm_id: ui.ImageId,
+    wm_w: f32,
+    wm_h: f32,
+    mut v: ui.View<Msg>,
+    th: GuiBrandTheme,
+) {
+    let logo_st = v.style(ui.Style { opacity: f.logo_alpha })
+    let fallback_logo_st = v.style(ui.Style {
+        font: ui.Font.aligned(32.0, ui.FACE_BOLD, .Center),
+        color: .Some(th.crimson),
+        opacity: f.logo_alpha,
+    })
+    let line_y = wm_h + 23.0
+    let art_h = wm_h + 27.0
+    v.stack("splash_art", ui.Box { w: .Fixed { pt: wm_w }, h: .Fixed { pt: art_h } }) { mut v =>
+        v.col("logo", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: f.logo_dy, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            if !wm_id.is_none() {
+                v.image_styled("splash_wordmark", ui.Size { w: wm_w, h: wm_h }, wm_id, logo_st)
+                v.describe_image("BloodyGlyphantom")
+            } else {
+                v.text("splash_wordmark_fallback", "BloodyGlyphantom", fallback_logo_st)
+            }
+        }
+        let has_logo = !wm_id.is_none()
+        v.canvas("blood", ui.Size { w: wm_w, h: art_h }) { mut c, _t =>
+            // The logo's own units: its viewBox is "-9 -12 1300 153"
+            let k = wm_w / 1300.0
+            let drop_x = 60.0 * k
+            let hole_y = 92.0 * k
+            if has_logo && f.eyes_closed {
+                for ex in [53.0f32, 67.0] {
+                    c.line(
+                        ui.canvas.Pt.new(ex * k, 43.0 * k),
+                        ui.canvas.Pt.new(ex * k, 51.0 * k),
+                        ui.canvas.StrokeStyle { width: 11.0 * k, ink: th.surface, caps: ui.CAP_ROUND },
+                    )
+                    c.line(
+                        ui.canvas.Pt.new((ex - 3.5) * k, 49.0 * k),
+                        ui.canvas.Pt.new((ex + 3.5) * k, 49.0 * k),
+                        ui.canvas.StrokeStyle { width: 2.6 * k, ink: th.crimson, caps: ui.CAP_ROUND },
+                    )
+                }
+            }
+            if has_logo && f.drop_shown {
+                let y = hole_y + (line_y - hole_y) * f.drop_fall
+                // Round below and narrowing to a tip, drawn as overlapping dots
+                for i in 0..9 {
+                    let u = i.to_f32() / 8.0
+                    let r = (9.4 - 8.2 * u) * k * f.drop_size
+                    let dot_y = y - 14.0 * u * k * f.drop_size
+                    c.line(
+                        ui.canvas.Pt.new(drop_x, dot_y),
+                        ui.canvas.Pt.new(drop_x, dot_y + 0.01),
+                        ui.canvas.StrokeStyle { width: 2.0 * r, ink: th.crimson, caps: ui.CAP_ROUND },
+                    )
+                }
+            }
+            if f.streak > 0.0 {
+                let mid = wm_w / 2.0
+                let from_x = if has_logo { drop_x } else { mid }
+                let head = from_x + (mid + 22.75 - from_x) * ease_out(f.streak)
+                let tail = from_x + (mid - 22.75 - from_x) * ease_in_out(f.streak)
+                c.line(
+                    ui.canvas.Pt.new(tail, line_y),
+                    ui.canvas.Pt.new(head, line_y),
+                    ui.canvas.StrokeStyle { width: 2.5 + 2.5 * (1.0 - f.streak), ink: th.crimson, caps: ui.CAP_ROUND },
+                )
+            }
+        }
+    }
+}
+
+/// The tagline, typed one character at a time. Every line keeps its final place from the start.
+priv fn draw_splash_lines(f: SplashFrame, avail_w: f32, mut v: ui.View<Msg>, th: GuiBrandTheme) {
+    let widest = v.measure_text(SPLASH_LINES[1], ui.Font.sized(14.0, ui.FACE_MEDIUM)) + 8.0
+    let size = if widest > avail_w { 14.0 * avail_w / widest } else { 14.0 }
+    let font = ui.Font.sized(size, ui.FACE_MEDIUM)
+    let text_st = v.style(ui.Style { font, color: .Some(th.text) })
+    let caret_st = v.style(ui.Style { bg: .Some(th.crimson), radius: 1.0 })
+    v.col("splash_tagline", ui.Box { w: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+        for i in 0..3 {
+            let line_w = v.measure_text(SPLASH_LINES[i], font) + 6.0
+            v.row("line_$i", ui.Box { w: .Fixed { pt: line_w }, h: .Fixed { pt: 19.0 }, align: .Center, gap: 1.0 }) { mut v =>
+                if f.typed[i] > 0 {
+                    let shown = SPLASH_LINES[i][0..f.typed[i]]
+                    v.text("t", shown, text_st)
+                }
+                if f.caret && f.typing_line == i {
+                    v.rect("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 15.0 }, style: caret_st })
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_startup_splash(
     s: view GuiState,
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
 ) {
     let lang = s.lang
+    let f = splash_frame_at(s.splash_ms)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .FinishStartupSplash)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .FinishStartupSplash)
     v.key(ui.KeyIn.Char { ch: ' ' }, ui.Mods {}, .FinishStartupSplash)
@@ -9149,22 +9335,12 @@ priv fn draw_startup_splash(
         border_w: 1.0,
         radius: 18.0,
         pad: ui.Insets { left: 48.0, top: 52.0, right: 48.0, bottom: 44.0, specified: true },
-    })
-    let accent_bar_st = v.style(ui.Style {
-        bg: .Some(th.crimson),
-        radius: 2.0,
-    })
-    let tagline_st = v.style(ui.Style {
-        font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center),
-        color: .Some(th.text),
+        opacity: f.alpha,
     })
     let sub_st = v.style(ui.Style {
         font: ui.Font.aligned(12.0, 0u8, .Center),
         color: .Some(th.muted),
-    })
-    let fallback_logo_st = v.style(ui.Style {
-        font: ui.Font.aligned(32.0, ui.FACE_BOLD, .Center),
-        color: .Some(th.crimson),
+        opacity: f.hint_alpha,
     })
 
     v.col("root_splash", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: splash_bg_st }) { mut v =>
@@ -9173,16 +9349,8 @@ priv fn draw_startup_splash(
         v.col("splash_card", ui.Box { w: .Fixed { pt: stage_w }, align: .Center, gap: 22.0, style: splash_card_st }) { mut v =>
             v.on_click(.FinishStartupSplash)
 
-            let wm_id = active_splash_wordmark_id(s)
-            if !wm_id.is_none() {
-                v.image("splash_wordmark", ui.Size { w: wm_w, h: wm_h }, wm_id)
-                v.describe_image("BloodyGlyphantom")
-            } else {
-                v.text("splash_wordmark_fallback", "BloodyGlyphantom", fallback_logo_st)
-            }
-
-            v.rect("splash_crimson_rule", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 2.5 }, style: accent_bar_st })
-            v.text("splash_tagline", bglyph.i18n.tr(lang, "gui.splash.tagline"), tagline_st)
+            draw_splash_art(f, active_splash_wordmark_id(s), wm_w, wm_h, mut v, th)
+            draw_splash_lines(f, stage_w - 96.0, mut v, th)
 
             let status_txt = if s.preview_computing {
                 bglyph.i18n.tr(lang, "gui.splash.loading")
@@ -12652,6 +12820,7 @@ priv fn run_desktop_gui_with_tasks(
     if shot_tour_active {
         let _ = try std.sys.Fs.make_dir_all(shot_dir.clone())
         state.splash_active = true
+        state.splash_ms = SPLASH_SETTLED_MS
         state.light_mode = true
         state.preview_dark_bg = false
     } else {
@@ -12749,6 +12918,11 @@ priv fn run_desktop_gui_with_tasks(
                 if bglyph.platform.set_process_app_icon_png(app_icon_big_png, app_icon_small_png) {
                     app_icon_applied = true
                 }
+            }
+
+            if state.splash_active && !shot_tour_active && brand_tex_uploaded {
+                advance_startup_splash(mut state, runner.now_ns())
+                runner.invalidate(.Main)
             }
 
             let state_changed = pump_async_worker_mailbox(mut state, mailbox, wake_sink, win_h)

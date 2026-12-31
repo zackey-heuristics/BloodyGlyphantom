@@ -615,6 +615,76 @@ test "rasterizes brand mark RGBA, full wordmark Dark/Light RGBA, and PNG app ico
     assert png32.len() > 100 && png32[0] == 0x89 && png32[1] == 0x50 && png32[2] == 0x4E && png32[3] == 0x47
 }
 
+test "the startup screen types its lines in order, leaves time to read them, ends by itself and can be skipped at any moment" {
+    // Nothing typed at first, everything typed once it has settled, and it never goes backwards
+    assert splash_frame_at(0).typed[0] == 0
+    let before = splash_frame_at(0)
+    let all_shown_at: i64 = -1
+    let ms: i64 = 0
+    while ms <= SPLASH_DURATION_MS {
+        let f = splash_frame_at(ms)
+        for i in 0..3 {
+            assert f.typed[i] >= before.typed[i] && f.typed[i] <= SPLASH_LINES[i].len()
+            if i > 0 && f.typed[i] > 0 { assert f.typed[i - 1] == SPLASH_LINES[i - 1].len() }
+        }
+        if all_shown_at < 0 && f.typed[2] == SPLASH_LINES[2].len() { all_shown_at = ms }
+        before = f
+        ms += 10
+    }
+    assert all_shown_at > 0 && all_shown_at <= SPLASH_SETTLED_MS
+    assert splash_frame_at(all_shown_at + 1000).alpha == 1.0
+    let settled = splash_frame_at(SPLASH_SETTLED_MS)
+    assert settled.logo_alpha == 1.0 && settled.logo_dy == 0.0 && settled.streak == 1.0
+    assert !settled.drop_shown && !settled.eyes_closed && settled.hint_alpha == 1.0
+    assert splash_frame_at(SPLASH_DURATION_MS).alpha == 0.0
+
+    provide {
+        std.sys.Host,
+        bglyph.platform.PlatformSys,
+        ui.WindowHost,
+    } {
+        let s = init_gui_state(.None, .Some(.Ja))
+        s.splash_active = true
+        // A host without a clock does not start it
+        advance_startup_splash(mut s, 0)
+        assert s.splash_start_ns == 0 && s.splash_active
+        // Time counts from the first frame, not from when the program was launched
+        advance_startup_splash(mut s, 90_000_000_000)
+        assert s.splash_ms == 0
+        advance_startup_splash(mut s, 92_500_000_000)
+        assert s.splash_ms == 2500 && s.splash_active
+        advance_startup_splash(mut s, 90_000_000_000 + SPLASH_DURATION_MS.to_u64() * 1_000_000)
+        assert !s.splash_active
+
+        // Clicking the logo skips it at any moment
+        for at in [0i64, 900, 2600, SPLASH_SETTLED_MS] {
+            s.splash_active = true
+            s.splash_ms = at
+            let scene = ui.Scene.open<Msg>(128, 1240.0, 800.0)
+            scene.prefer(.Instant)
+            let fake_shell = ui.FakeShell {}
+            let _ = scene.step_with(s, mut fake_shell, ui.OutlineText {}, gui_draw)
+            let .Some(art) = scene.rect_of(ui.key("root_splash").child("splash_card").child("splash_art")) else {
+                assert false
+                return
+            }
+            for press in [true, false] {
+                let (x, y) = (art.x + art.w / 2.0, art.y + art.h / 2.0)
+                scene.input_with(
+                    mut s,
+                    if press { .Down { x, y } } else { .Up { x, y } },
+                    gui_draw,
+                    { mut st, move m, move c =>
+                        gui_update(mut st, move m, mut c)
+                        c
+                    },
+                )
+            }
+            assert !s.splash_active
+        }
+    }
+}
+
 test "Pattern 06 4-step guided flow, Dark/Light theme switching without font rebuilds, and startup full-logo splash screen" {
     provide {
         std.sys.Host,

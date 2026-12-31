@@ -1541,11 +1541,6 @@ pub fn catalog() -> Vec<Entry> {
             ja: "書き出し済みフォント内の添付 '{0}' の保護モード（'{2}'）がプロジェクト設定（'{1}'）と一致しません。",
         },
         Entry {
-            key: "gui.splash.tagline",
-            en: "Reactive OpenType Font & Sealed Archive Studio",
-            ja: "特定の言葉に反応する OpenType フォント＆保護添付スタジオ",
-        },
-        Entry {
             key: "gui.splash.loading",
             en: "Preparing typeface shaper & live preview... (Click or press Space to skip)",
             ja: "ベース書体と組版プレビューを準備中...（クリックまたは Space でスキップ）",
