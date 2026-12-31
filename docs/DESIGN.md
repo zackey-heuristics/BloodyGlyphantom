@@ -122,6 +122,15 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 
 - **Non-destructive GID append & single-pass `GSUB` (`Lookup A` Type 4 Ligature → `Lookup B` Type 1 Single → `Lookup C` Type 2/1 Expansion):** Preserves all base font GIDs `0..origNumGlyphs - 1`, `cmap`, `GPOS`, `GDEF`, `vmtx`/`vhea`, and existing `GSUB` lookups (via `LookupType 7` 32-bit extension wrappers), guaranteeing longest-match-first priority and zero recursive re-firing.
 - **Seamless QR & Image Contours:** 4-module quiet zone projected onto shared pre-rounded integer font coordinates (`grid_x`, `grid_y`) with horizontal + vertical rectangle merging, eliminating subpixel seam gaps.
+- **Several fonts in one (`src/font_mix.blood`, schema v6):**
+  - **By group (`font.parts`):** the mixed font is made first and then takes the place of the base font, so planning, drawing, preview, and `verify` see one ordinary font. Wanted glyphs are appended as plain outlines in the units of the base font, composites resolved and hints dropped. `cmap` is written anew (formats 4 and 12, format 14 kept). Because the new glyph IDs do not occur in the base font's `GSUB`/`GPOS`, its ligatures and kerning leave them alone.
+  - **Unused outlines:** a base glyph that no character, variation sequence, `GSUB` output, or used composite leads to any more loses its outline but keeps its number. If a table cannot be read for certain, nothing is removed.
+  - **By word (`outputFont`):** the planner gets a small font in base units with just the characters of that output, taken from the project's font where the other one lacks them. The base font itself does not change.
+  - **Cache:** the mixed font is kept with the digests of its sources and settings, and other fonts stay parsed, so editing words does not mix again. A project without either setting takes the same path as before.
+- **Licenses of the fonts (`src/font_license.blood`, schema v6 when something was decided):**
+  - **Facts and decisions apart:** what the fonts and the files around them say (`LicenseFacts`) is read by the preview worker; what was decided is in `font.licenses`. The screens combine the two, so choosing or undoing needs no disk access and no new build. The export reads the facts itself.
+  - **Not somebody else's license:** a file for a whole folder is ignored if its copyright notices share no telling word with that of the font. In the folder of the base font, a file that names nobody counts for the base font only. Beside a font that is being imported, `LICENSE` and `LICENSE.txt` have to name the font.
+  - **Export:** a chosen file is refused if it is a link, lies outside the project, or has another ending than a text, so that a project from somebody else cannot slip a private file into the export folder. Equal licenses are written once.
 - **Chromium/Blink `UScriptCode` Han-vs-Kana Segmentation (`KANJI_KANA_BLINK_RUN_HINT`):** Surfaced automatically during `validate` so authors targeting Chromium web browsers alongside Safari/Core Text can choose single-script triggers.
 
 ---

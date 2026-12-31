@@ -6,6 +6,8 @@ pub struct RulePatch {
     pub input: Option<str>
     /// All words after the first; an empty list leaves only the first.
     pub also_inputs: Option<Vec<bglyph.model.AlsoInput>>
+    /// An empty text goes back to the project's font.
+    pub output_font: Option<str> = .None
     pub output: Option<bglyph.model.RuleOutput>
 }
 
@@ -287,19 +289,24 @@ priv fn parse_change_op(
             } else {
                 .None
             }
-            if en_opt.is_none() && in_opt.is_none() && also_opt.is_none() && out_opt.is_none() {
+            let font_opt: Option<str> = if set_v.get_view("outputFont") is .Some(fv) {
+                .Some(bglyph.model.parse_output_font(fv, "$field.set.outputFont", id.clone(), req_schema_version, lang)? ?? "")
+            } else {
+                .None
+            }
+            if en_opt.is_none() && in_opt.is_none() && also_opt.is_none() && out_opt.is_none() && font_opt.is_none() {
                 return .Err(bglyph.model.Diagnostic {
                     severity: .Error,
                     code: "EMPTY_UPDATE_SET",
                     rule_id: id,
                     field: "$field.set",
-                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "must specify at least one of enabled, input, alsoInputs, or output"]),
+                    message: bglyph.i18n.fmt(lang, "err.json_parse", ["$field.set", "must specify at least one of enabled, input, alsoInputs, output, or outputFont"]),
                     suggestion: "",
                 })
             }
             .Ok(ChangeOp.Update {
                 id,
-                patch: RulePatch { enabled: en_opt, input: in_opt, also_inputs: also_opt, output: out_opt },
+                patch: RulePatch { enabled: en_opt, input: in_opt, also_inputs: also_opt, output: out_opt, output_font: font_opt },
             })
         },
         "remove" => {
@@ -762,6 +769,11 @@ priv fn apply_single_op_step(
                 input: if patch.input is .Some(inp) { inp.clone() } else { old_rule.input.clone() },
                 also_inputs: if patch.also_inputs is .Some(words) { words.clone() } else { old_rule.also_inputs.clone() },
                 output: if patch.output is .Some(outp) { outp.clone() } else { old_rule.output.clone() },
+                output_font: if patch.output_font is .Some(path) {
+                    if path.is_empty() { .None } else { .Some(path.clone()) }
+                } else {
+                    old_rule.output_font.clone()
+                },
                 extra_json: old_rule.extra_json.clone(),
             }
             if patch.also_inputs.is_none() && updated.output.drawing_mode_str() != old_rule.output.drawing_mode_str() {
@@ -1198,6 +1210,9 @@ pub fn write_change_op_json_for_schema(
                         w.key("output")
                         bglyph.model.write_rule_output_json(mut w, outp)
                     }
+                    if patch.output_font is .Some(path) {
+                        w.field_str("outputFont", path)
+                    }
                 }
             },
             .Remove { id } => {
@@ -1249,6 +1264,7 @@ pub fn write_change_op_json_for_schema(
 
 /// Oldest `schemaVersion` that can store the patch.
 priv fn rule_patch_schema_version(patch: view RulePatch) -> u64 {
+    if patch.output_font.is_some() { return 6 }
     if patch.also_inputs.is_some() { return 5 }
     if patch.output is .Some(o) { bglyph.model.rule_output_schema_version(o) } else { 1 }
 }

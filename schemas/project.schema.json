@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2, 3, 4, 5]
+      "enum": [1, 2, 3, 4, 5, 6]
     },
     "font": {
       "type": "object",
@@ -20,6 +20,17 @@
         "base": {
           "type": "string",
           "minLength": 1
+        },
+        "parts": {
+          "$comment": "Fonts that replace the base font for a group of characters. Each group may appear once.",
+          "type": "array",
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/fontPart" }
+        },
+        "licenses": {
+          "$comment": "Decisions about the licenses of fonts. Each font may appear once.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/fontLicense" }
         }
       },
       "additionalProperties": true
@@ -41,6 +52,23 @@
     {
       "if": {
         "properties": {
+          "schemaVersion": { "enum": [1, 2, 3, 4, 5] }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "font": { "not": { "anyOf": [{ "required": ["parts"] }, { "required": ["licenses"] }] } },
+          "rules": {
+            "type": "array",
+            "items": { "not": { "required": ["outputFont"] } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
           "schemaVersion": { "enum": [1, 2, 3, 4] }
         },
         "required": ["schemaVersion"]
@@ -57,7 +85,7 @@
     {
       "if": {
         "properties": {
-          "schemaVersion": { "enum": [2, 3, 4, 5] }
+          "schemaVersion": { "enum": [2, 3, 4, 5, 6] }
         },
         "required": ["schemaVersion"]
       },
@@ -160,8 +188,39 @@
         },
         "output": {
           "$ref": "#/$defs/output"
+        },
+        "outputFont": {
+          "$comment": "The font this rule draws its text or URL with. Images and QR codes do not use it.",
+          "type": ["string", "null"]
         }
       },
+      "additionalProperties": true
+    },
+    "fontPart": {
+      "$comment": "missing stands for every character the base font lacks and no other part supplies. scale and shiftEm change the size and move the characters up (positive) or down.",
+      "type": "object",
+      "required": ["characters", "font"],
+      "properties": {
+        "characters": { "enum": ["latin", "kana", "kanji", "symbols", "missing"] },
+        "font": { "type": "string", "minLength": 1 },
+        "scale": { "type": "number", "minimum": 0.5, "maximum": 2, "default": 1 },
+        "shiftEm": { "type": "number", "minimum": -0.5, "maximum": 0.5, "default": 0 }
+      },
+      "additionalProperties": true
+    },
+    "fontLicense": {
+      "$comment": "Either the file to hand on with the exported font, or that this font needs none.",
+      "type": "object",
+      "required": ["font"],
+      "properties": {
+        "font": { "type": "string" },
+        "file": { "type": "string", "pattern": "(^|/)([^./]+|[^/]*\\.([tT][xX][tT]|[mM][dD]|[pP][dD][fF]))$" },
+        "notNeeded": { "type": "boolean" }
+      },
+      "oneOf": [
+        { "required": ["file"], "properties": { "notNeeded": { "const": false } } },
+        { "required": ["notNeeded"], "properties": { "notNeeded": { "const": true }, "file": false } }
+      ],
       "additionalProperties": true
     },
     "alsoInput": {

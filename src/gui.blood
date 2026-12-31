@@ -448,6 +448,21 @@ pub enum Msg {
     // Project & rule list actions
     SetFamily { text: str }
     PickBaseFontDialog
+    /// Chooses the font of a group of characters; without one, for a group that has none yet.
+    PickFontPartDialog { group: Option<bglyph.model.CharGroup> }
+    RemoveFontPart { group: bglyph.model.CharGroup }
+    ToggleFontPart { group: bglyph.model.CharGroup }
+    /// Two entries swap their groups when `to` is taken.
+    SetFontPartGroup { from: bglyph.model.CharGroup, to: bglyph.model.CharGroup }
+    SetFontPartScale { group: bglyph.model.CharGroup, percent: f32 }
+    SetFontPartShift { group: bglyph.model.CharGroup, percent: f32 }
+    PickOutputFontDialog
+    PickFontLicenseDialog { font: str }
+    /// Goes back to what is found without a decision.
+    ClearFontLicense { font: str }
+    SetFontLicenseNotNeeded { font: str, on: bool }
+    JumpToFontLicense { font: str }
+    ClearOutputFont
     SetSearchQuery { text: str }
     SelectRule { index: u64 }
     ScrollRulesWheel { dy: f32, precise: bool }
@@ -679,6 +694,8 @@ pub struct ImageStepJob {
     pub rule_id: str
     pub word_index: u64
     pub steps: Vec<ImageStep>
+    /// Whether words react.
+    pub liga: bool
 }
 
 pub struct PreviewJob {
@@ -714,6 +731,7 @@ pub struct PreviewResult {
     pub compile_error_msg: str
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub light_base: Option<bglyph.compiler.LightBaseSummary>
+    pub license_facts: bglyph.font_license.LicenseFacts
     pub compiled_ttf_bytes: Option<Vec<u8>>
     pub base_ttf_bytes: Option<Vec<u8>>
     pub shaped_gid_summary: str
@@ -1123,7 +1141,8 @@ pub struct GuiState {
     pub rule_diag_map: Map<str, bglyph.model.Severity>
     pub light_base: Option<bglyph.compiler.LightBaseSummary>
     pub light_base_path_key: str
-    pub base_license_summary: str
+    /// What the fonts and the files beside them say about their licenses.
+    pub license_facts: bglyph.font_license.LicenseFacts
     pub status_banner: str
     pub status_is_error: bool
 
@@ -1184,6 +1203,8 @@ pub struct GuiState {
     pub pending_clear_main_image: bool
     pub pending_clear_base_image: bool
     pub pending_clear_zoom_image: bool
+    /// Group of characters whose settings are open in step 1.
+    pub open_font_part: Option<bglyph.model.CharGroup>
     /// Build key of the strip last asked for, and of the strip last received.
     pub requested_steps_key: str
     pub applied_steps_key: str
@@ -1492,7 +1513,7 @@ priv fn rebuild_filtered_rules(mut s: GuiState) {
     clamp_rule_scroll(mut s)
 }
 
-priv fn ensure_light_base_loaded(mut s: GuiState) needs { std.sys.Fs } {
+priv fn ensure_light_base_loaded(mut s: GuiState) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let base_full = bglyph.model.resolve_asset_path(s.project_dir.clone(), s.project.font.base.clone())
     if s.light_base_path_key != base_full {
         s.light_base_path_key = base_full
@@ -1502,14 +1523,10 @@ priv fn ensure_light_base_loaded(mut s: GuiState) needs { std.sys.Fs } {
             s.lang,
         )
         s.light_base = lb_opt
-        if s.light_base is .Some(lb) {
-            s.base_license_summary = if lb.metadata.license_description.is_empty() {
-                bglyph.i18n.tr(s.lang, "cli.license.unknown")
-            } else {
-                "${lb.metadata.family}: ${lb.metadata.license_description}"
-            }
+        s.license_facts = if s.light_base is .Some(lb) {
+            bglyph.compiler.license_facts(s.project_dir, s.project, lb.metadata, lb.extra_fonts)
         } else {
-            s.base_license_summary = bglyph.i18n.tr(s.lang, "cli.license.unknown")
+            bglyph.font_license.LicenseFacts {}
         }
     }
 }
@@ -1517,7 +1534,9 @@ priv fn ensure_light_base_loaded(mut s: GuiState) needs { std.sys.Fs } {
 /// Zero-disk-I/O UI-thread rule & glyph coverage validation using cached `LightBaseSummary`.
 pub fn refresh_light_validation_in_state(mut s: GuiState) {
     let eff = effective_project_for_build(s)
-    let lb_view: Option<view bglyph.compiler.LightBaseSummary> = if s.light_base is .Some(lb) {
+    // While newly combined fonts are being read, which characters there are is not known
+    let known = if s.light_base is .Some(lb) { lb.fits(eff.font) } else { false }
+    let lb_view: Option<view bglyph.compiler.LightBaseSummary> = if s.light_base is .Some(lb) && known {
         .Some(lb)
     } else {
         .None
@@ -1525,34 +1544,16 @@ pub fn refresh_light_validation_in_state(mut s: GuiState) {
     s.diagnostics = bglyph.compiler.validate_project_light(eff, lb_view, s.lang)
     s.perf_stats.light_validations += 1
     rebuild_rule_diag_map(mut s)
-    if s.light_base is .Some(lb2) {
-        s.base_license_summary = if lb2.metadata.license_description.is_empty() {
-            bglyph.i18n.tr(s.lang, "cli.license.unknown")
-        } else {
-            "${lb2.metadata.family}: ${lb2.metadata.license_description}"
-        }
-    } else {
-        s.base_license_summary = bglyph.i18n.tr(s.lang, "cli.license.unknown")
-    }
 }
 
 /// Full disk-backed validation (invoked on explicit "Validate" button click or initial project load).
-pub fn refresh_validation_in_state(mut s: GuiState) needs { std.sys.Fs } {
+pub fn refresh_validation_in_state(mut s: GuiState) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     s.light_base_path_key = ""
     ensure_light_base_loaded(mut s)
     let eff = effective_project_for_build(s)
     let rep = bglyph.compiler.validate_project(s.project_dir.clone(), eff, s.lang)
     s.diagnostics = rep.diagnostics
     rebuild_rule_diag_map(mut s)
-    if rep.base_metadata is .Some(meta) {
-        s.base_license_summary = if meta.license_description.is_empty() {
-            bglyph.i18n.tr(s.lang, "cli.license.unknown")
-        } else {
-            "${meta.family}: ${meta.license_description}"
-        }
-    } else {
-        s.base_license_summary = bglyph.i18n.tr(s.lang, "cli.license.unknown")
-    }
 }
 
 pub fn init_gui_state(
@@ -1654,7 +1655,7 @@ pub fn init_gui_state(
         rule_diag_map: Map.new(),
         light_base: .None,
         light_base_path_key: "",
-        base_license_summary: "",
+        license_facts: bglyph.font_license.LicenseFacts {},
         status_banner: "",
         status_is_error: false,
         proposals: [],
@@ -1706,6 +1707,7 @@ pub fn init_gui_state(
         pending_clear_main_image: false,
         pending_clear_base_image: false,
         pending_clear_zoom_image: false,
+        open_font_part: .None,
         requested_steps_key: "",
         applied_steps_key: "",
         pending_step_shots: .None,
@@ -2188,8 +2190,79 @@ pub fn image_steps_for_rule(r: view bglyph.model.Rule, lang: bglyph.i18n.Lang) -
     steps
 }
 
+/// Characters that show what a group looks like.
+pub fn group_sample(group: bglyph.model.CharGroup) -> str {
+    match group {
+        .Latin => "Abc 123",
+        .Kana => "あいアイ",
+        .Kanji => "漢字東京",
+        .Symbols => "「！」…",
+        .Missing => "",
+    }
+}
+
+/// The samples of step 1: the base font with the groups left to it, each added font, and all together.
+pub fn font_samples(s: view GuiState) -> Vec<str> {
+    let parts = s.project.font.parts.view_of()
+    let left = ""
+    for pair in [("あ", bglyph.model.CharGroup.Kana), ("漢", bglyph.model.CharGroup.Kanji), ("A1", bglyph.model.CharGroup.Latin), ("！", bglyph.model.CharGroup.Symbols)] {
+        if !has_font_part(parts, pair.1) { left.push(pair.0) }
+    }
+    let out: Vec<str> = [left]
+    for p in parts {
+        let text = group_sample(p.characters)
+        if p.characters == .Missing {
+            if part_note(s, p) is .Some(n) { text = n.example.clone() }
+        }
+        out.push(move text)
+    }
+    let together = if s.lang == .Ja { "7月3日（金）、Gate 7 に集合！" } else { "Meet at Gate 7! 7月3日に集合" }
+    // What the base font lacks is in no ordinary sentence
+    for i in 0..parts.len() {
+        if parts[i].characters == .Missing { together.push(" ${out[i + 1]}") }
+    }
+    out.push(move together)
+    out
+}
+
+priv fn has_font_part(parts: [bglyph.model.FontPart], group: bglyph.model.CharGroup) -> bool {
+    for p in parts {
+        if p.characters == group { return true }
+    }
+    false
+}
+
+/// What the background build found out about an added font, once it has.
+priv fn part_note(s: view GuiState, p: view bglyph.model.FontPart) -> Option<bglyph.compiler.FontPartNote> {
+    let .Some(lb) = s.light_base else { return .None }
+    for n in lb.part_notes {
+        if n.characters == p.characters && n.font == p.font { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn font_sample_owner(samples: view Vec<str>) -> str {
+    "fonts:${std.text.join(samples, "|")}"
+}
+
+priv fn wanted_font_samples(s: view GuiState) -> Option<ImageStepJob> {
+    if s.project.font.parts.is_empty() { return .None }
+    let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
+    let samples = font_samples(s)
+    let owner = font_sample_owner(samples)
+    let key = "${s.project_epoch}:${s.rules_generation}:$bg_rgb:$fg_rgb:$owner"
+    if key == s.applied_steps_key { return .None }
+    let steps: Vec<ImageStep> = []
+    for text in samples {
+        steps.push(ImageStep { segments: [text.clone()], caption: "", joint: "", look: .Whole })
+    }
+    .Some(ImageStepJob { key, owner, rule_id: "", word_index: 0, steps: move steps, liga: false })
+}
+
 /// The strip to render for the selected word, or `.None` when it is not on screen or already up to date.
+/// Step 1 shows samples of the combined fonts instead.
 priv fn wanted_image_steps(s: view GuiState, eff_proj: view bglyph.model.Project) -> Option<ImageStepJob> {
+    if s.top_view_mode == 0 && s.guided_step == 0 { return wanted_font_samples(s) }
     if s.top_view_mode == 1 || (s.top_view_mode == 0 && s.guided_step != 1) {
         return .None
     }
@@ -2205,7 +2278,7 @@ priv fn wanted_image_steps(s: view GuiState, eff_proj: view bglyph.model.Project
     if steps.is_empty() {
         return .None
     }
-    .Some(ImageStepJob { key, owner, rule_id: rule.id.clone(), word_index, steps: move steps })
+    .Some(ImageStepJob { key, owner, rule_id: rule.id.clone(), word_index, steps: move steps, liga: true })
 }
 
 /// Captures a coalesced `PreviewJob` if the project/rules generation or visible preview parameters changed.
@@ -2512,7 +2585,7 @@ pub fn execute_preview_job(
                     ttf,
                     st.segments,
                     em_px,
-                    true,
+                    sj.liga,
                     job.preview_bg_rgb,
                     job.preview_fg_rgb,
                     area,
@@ -2544,6 +2617,7 @@ pub fn execute_preview_job(
         compile_error_msg: ctx.cached_error_msg.clone(),
         diagnostics: ctx.cached_diagnostics.clone(),
         light_base: move out_light_base,
+        license_facts: bglyph.compiler.cached_license_facts(ctx.compile_cache, job.project_dir, job.effective_project),
         compiled_ttf_bytes: ctx.cached_ttf_bytes.clone(),
         base_ttf_bytes: move out_base_bytes,
         shaped_gid_summary: gid_summary,
@@ -2576,13 +2650,10 @@ pub fn apply_preview_result(mut s: GuiState, move res: PreviewResult) -> bool {
     s.cached_font_gen = res.rules_generation
     s.preview_computing = false
 
+    s.license_facts = move res.license_facts
     let next_lb = move res.light_base
     if move next_lb is .Some(lb) {
-        s.base_license_summary = if lb.metadata.license_description.is_empty() {
-            bglyph.i18n.tr(s.lang, "cli.license.unknown")
-        } else {
-            "${lb.metadata.family}: ${lb.metadata.license_description}"
-        }
+        // Whether the base font is there shows in step 1, so an unfinished mix must not hide it
         s.light_base = .Some(move lb)
     }
 
@@ -5402,8 +5473,8 @@ priv fn leave_sample_folder(mut s: GuiState) -> bool needs { std.sys.Env, std.sy
     false
 }
 
-/// Copies an outside file into `assets/` of the project and returns its path from there. A different
-/// file that already has the name is kept, and the new one gets a number.
+/// Copies an outside file into `assets/` of the project and returns its path from there. The name may
+/// start with a folder. A different file that already has the name is kept, and the new one gets a number.
 priv fn take_into_assets(
     project_dir: str,
     chosen: str,
@@ -5413,15 +5484,15 @@ priv fn take_into_assets(
     let .Some(bytes) = (try std.sys.Fs.read(chosen.clone())).ok() else {
         return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [chosen.clone(), "read failed"]))
     }
-    let assets_dir = bglyph.model.host_join(project_dir, "assets")
-    if (try std.sys.Fs.make_dir_all(assets_dir.clone())).is_err() {
-        return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [assets_dir, "mkdir failed"]))
+    let folder = bglyph.model.host_parent(bglyph.model.resolve_asset_path(project_dir, "assets/$wanted_name"))
+    if (try std.sys.Fs.make_dir_all(folder.clone())).is_err() {
+        return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [folder, "mkdir failed"]))
     }
     let (stem, ext) = split_stem_and_ext(wanted_name.clone())
     let name = wanted_name
     let n: u64 = 1
     loop {
-        let dst = bglyph.model.host_join(assets_dir, name)
+        let dst = bglyph.model.resolve_asset_path(project_dir, "assets/$name")
         if !((try std.sys.Fs.exists(dst.clone())).ok() ?? false) {
             if (try std.sys.Fs.copy_file(chosen, dst.clone())).is_err() {
                 return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [dst, "copy failed"]))
@@ -5462,14 +5533,148 @@ pub fn import_rule_image_in_state(mut s: GuiState, chosen: str) -> Option<str> n
     project_path_of_chosen_file(mut s, chosen, .None)
 }
 
-pub fn import_base_font_in_state(mut s: GuiState, chosen: str) needs { std.sys.Env, std.sys.Fs } {
-    let .Some(rel) = project_path_of_chosen_file(mut s, chosen, .Some("base.ttf")) else { return }
+pub fn import_base_font_in_state(mut s: GuiState, chosen: str) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    let .Some(rel) = project_path_of_chosen_file(mut s, chosen.clone(), .Some("base.ttf")) else { return }
     push_undo_snapshot(mut s)
+    if bglyph.compiler.read_font_note(chosen.clone(), file_basename_any_sep(chosen.clone()), s.lang) is .Ok(note) {
+        keep_font_license(s.project_dir, chosen, rel, note)
+    }
     s.project.font.base = rel
     s.project_epoch += 1
     s.light_base_path_key = ""
     ensure_light_base_loaded(mut s)
     mark_project_edited_fast(mut s, false)
+}
+
+/// Copies the license that lies beside a font from elsewhere, so that it stays with the font.
+priv fn keep_font_license(project_dir: str, chosen: str, rel: str, note: view bglyph.font_license.FontNote) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let kept = bglyph.model.resolve_asset_path(project_dir, rel)
+    let to = bglyph.model.host_parent(kept)
+    if bglyph.model.host_parent(chosen.clone()) == to { return }
+    for f in bglyph.font_license.files_beside_new_font(chosen, note) {
+        let dst = bglyph.model.host_join(to, "${bglyph.font_license.font_file_stem(rel)}-${f.name}")
+        if (try std.sys.Fs.exists(dst.clone())).ok() ?? false { continue }
+        let _ = try std.sys.Fs.copy_file(f.path, dst)
+    }
+}
+
+/// Stores what was decided about the license of a font: a file, that none is needed (`.Some(.None)`), or
+/// nothing.
+priv fn decide_font_license(mut s: GuiState, font: str, decision: Option<Option<str>>) {
+    push_undo_snapshot(mut s)
+    let kept: Vec<bglyph.model.FontLicense> = []
+    for l in s.project.font.licenses {
+        if l.font != font { kept.push(l.clone()) }
+    }
+    if decision is .Some(file) { kept.push(bglyph.model.FontLicense { font: font.clone(), file: file.clone() }) }
+    s.project.font.licenses = kept
+    s.unsaved = true
+    s.trial_proposal_active = false
+}
+
+/// Takes the chosen file as the license of a font.
+pub fn choose_font_license_in_state(mut s: GuiState, font: str, chosen: str) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    let name = file_basename_any_sep(chosen.clone())
+    let size = if (try std.sys.Fs.stat(chosen.clone())).ok() is .Some(m) { m.len } else { 0u64 }
+    let refusal = if !bglyph.model.is_license_file_name(name) {
+        "gui.lic.bad_ending"
+    } else if size > bglyph.font_license.MAX_FILE_BYTES {
+        "gui.lic.too_big"
+    } else {
+        ""
+    }
+    if !refusal.is_empty() {
+        s.status_banner = bglyph.i18n.fmt(s.lang, refusal, [name])
+        s.status_is_error = true
+        return
+    }
+    let .Some(rel) = project_path_of_chosen_file(mut s, chosen, .Some("licenses/$name")) else { return }
+    let missing: Vec<str> = []
+    for m in s.license_facts.missing {
+        if m != rel { missing.push(m.clone()) }
+    }
+    if !bglyph.font_license.is_usable_choice(s.project_dir, rel) { missing.push(rel.clone()) }
+    s.license_facts.missing = missing
+    decide_font_license(mut s, font, .Some(.Some(rel)))
+}
+
+/// Brings a chosen font into the project and returns its path from there. `.None` after telling in the
+/// status line why it cannot be used.
+priv fn import_extra_font(mut s: GuiState, chosen: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    let note = match bglyph.compiler.read_font_note(chosen.clone(), file_basename_any_sep(chosen.clone()), s.lang) {
+        .Ok(n) => n,
+        .Err(why) => {
+            s.status_banner = why
+            s.status_is_error = true
+            return .None
+        },
+    }
+    let .Some(rel) = project_path_of_chosen_file(mut s, chosen.clone(), .None) else { return .None }
+    keep_font_license(s.project_dir, chosen, rel, note)
+    // The license shows at once, not only when the fonts have been combined
+    if s.light_base is .Some(lb) {
+        let others: Vec<bglyph.font_license.FontNote> = []
+        for i in 0..s.license_facts.fonts.len() {
+            let known = s.license_facts.fonts[i].note.clone()
+            if i > 0 && known.path != rel { others.push(known) }
+        }
+        note.path = rel.clone()
+        others.push(note)
+        s.license_facts = bglyph.compiler.license_facts(s.project_dir, s.project, lb.metadata, others)
+    }
+    if s.status_is_error {
+        s.status_banner = ""
+        s.status_is_error = false
+    }
+    .Some(rel)
+}
+
+/// Takes `group` from the chosen font. Without a group, the first one that has no font yet.
+pub fn import_font_part_in_state(mut s: GuiState, group: Option<bglyph.model.CharGroup>, chosen: str) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    let wanted = group
+    if wanted.is_none() {
+        for g in bglyph.model.CHAR_GROUPS {
+            if !has_font_part(s.project.font.parts, g) {
+                wanted = .Some(g)
+                break
+            }
+        }
+    }
+    let .Some(g) = wanted else { return }
+    let .Some(rel) = import_extra_font(mut s, chosen) else { return }
+    push_undo_snapshot(mut s)
+    if font_part_index(s, g) is .Some(ix) {
+        s.project.font.parts[ix].font = rel
+    } else {
+        s.project.font.parts.push(bglyph.model.FontPart { characters: g, font: rel })
+        s.open_font_part = .Some(g)
+    }
+    s.project_epoch += 1
+    mark_project_edited_fast(mut s, false)
+}
+
+/// Draws the output of the selected rule in the chosen font.
+pub fn import_output_font_in_state(mut s: GuiState, chosen: str) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    if s.selected_rule_idx >= s.project.rules.len() { return }
+    let .Some(rel) = import_extra_font(mut s, chosen) else { return }
+    push_undo_snapshot(mut s)
+    s.project.rules[s.selected_rule_idx].output_font = .Some(rel)
+    s.project_epoch += 1
+    mark_project_edited_fast(mut s, false)
+}
+
+/// A setting of an added font from a slider in whole percent. The usual value is not stored.
+priv fn part_setting(percent: f32, lowest: f64, highest: f64, usual: f64) -> Option<bglyph.model.FiniteF64> {
+    if !std.f32.is_finite(percent) { return .None }
+    let v = std.f64.clamp(std.f64.round(percent.to_f64()) / 100.0, lowest, highest)
+    if v == usual { .None } else { .Some(bglyph.model.FiniteF64.from_f64(v)) }
+}
+
+priv fn font_part_index(s: view GuiState, group: bglyph.model.CharGroup) -> Option<u64> {
+    for i in 0..s.project.font.parts.len() {
+        if s.project.font.parts[i].characters == group { return .Some(i) }
+    }
+    .None
 }
 
 /// The folder an "open" dialog shows first. A project that was never saved has none worth showing, so
@@ -5487,12 +5692,18 @@ pub fn save_dialog_dir(s: view GuiState) -> Option<str> needs { std.sys.Env, std
     if (try std.sys.Fs.exists(docs.clone())).ok() ?? false { .Some(docs) } else { .Some(home) }
 }
 
-/// Copies the base font, its licence, the pictures and the hidden files of a project to another folder,
+/// Copies the fonts, their licences, the pictures and the hidden files of a project to another folder,
 /// at the same relative paths. Files that are there already stay.
 priv fn carry_project_files(proj: view bglyph.model.Project, from_dir: str, to_dir: str) needs { std.sys.Fs } {
     let rel_assets_to_copy: Vec<str> = []
     if bglyph.model.is_safe_relative_path(proj.font.base) {
         rel_assets_to_copy.push(proj.font.base.clone())
+    }
+    let fonts: Vec<str> = [proj.font.base.clone()]
+    for path in bglyph.model.extra_font_paths(proj, false) {
+        if !bglyph.model.is_safe_relative_path(path) { continue }
+        rel_assets_to_copy.push(path.clone())
+        fonts.push(path.clone())
     }
     for r in proj.rules {
         if r.output is .Image { path, .. } {
@@ -5505,6 +5716,9 @@ priv fn carry_project_files(proj: view bglyph.model.Project, from_dir: str, to_d
         if bglyph.model.is_safe_relative_path(att.path.clone()) {
             rel_assets_to_copy.push(att.path.clone())
         }
+    }
+    for l in proj.font.licenses {
+        if l.file is .Some(path) && bglyph.model.is_safe_relative_path(path) { rel_assets_to_copy.push(path.clone()) }
     }
 
     for rel in rel_assets_to_copy {
@@ -5521,18 +5735,19 @@ priv fn carry_project_files(proj: view bglyph.model.Project, from_dir: str, to_d
         }
     }
 
-    // Also copy sibling OFL/LICENSE next to font.base if present
-    let cur_base_full = bglyph.model.resolve_asset_path(from_dir.clone(), proj.font.base.clone())
-    let cur_base_dir = bglyph.model.host_parent(cur_base_full)
-    let new_base_full = bglyph.model.resolve_asset_path(to_dir.clone(), proj.font.base.clone())
-    let new_base_dir = bglyph.model.host_parent(new_base_full)
-    if !cur_base_dir.is_empty() && !new_base_dir.is_empty() {
-        for lic_cand in ["OFL.txt", "LICENSE.txt", "FONT_LICENSE.txt"] {
-            let lsrc = bglyph.model.host_join(cur_base_dir, lic_cand)
-            let ldst = bglyph.model.host_join(new_base_dir, lic_cand)
-            if ((try std.sys.Fs.exists(lsrc.clone())).ok() ?? false) && !((try std.sys.Fs.exists(ldst.clone())).ok() ?? false) {
-                let _ = try std.sys.Fs.make_dir_all(new_base_dir)
-                let _ = try std.sys.Fs.copy_file(lsrc, ldst)
+    // Also copy the licences beside the fonts
+    for font in fonts {
+        let cur_dir = bglyph.model.host_parent(bglyph.model.resolve_asset_path(from_dir, font.clone()))
+        let new_dir = bglyph.model.host_parent(bglyph.model.resolve_asset_path(to_dir, font.clone()))
+        if cur_dir.is_empty() || new_dir.is_empty() { continue }
+        for lic_cand in bglyph.font_license.FILE_NAMES {
+            for name in [lic_cand.clone(), "${bglyph.font_license.font_file_stem(font)}-$lic_cand"] {
+                let lsrc = bglyph.model.host_join(cur_dir, name)
+                let ldst = bglyph.model.host_join(new_dir, name)
+                if ((try std.sys.Fs.exists(lsrc.clone())).ok() ?? false) && !((try std.sys.Fs.exists(ldst.clone())).ok() ?? false) {
+                    let _ = try std.sys.Fs.make_dir_all(new_dir)
+                    let _ = try std.sys.Fs.copy_file(lsrc, ldst)
+                }
             }
         }
     }
@@ -5661,6 +5876,7 @@ pub fn save_project_as_in_state(mut s: GuiState, dest_path: str) needs { std.sys
     let dest_dir = bglyph.model.project_dir_of(dest_path.clone())
     let flavor = std.path.host_flavor()
     let same_dir = std.path.normalize_in(flavor, dest_dir.clone()) == std.path.normalize_in(flavor, s.project_dir.clone())
+    bglyph.model.drop_unused_licenses(mut s.project)
 
     if !same_dir {
         carry_project_files(s.project, s.project_dir.clone(), dest_dir.clone())
@@ -5816,6 +6032,7 @@ priv fn save_current_project_in_state(mut s: GuiState) needs { std.sys.Env, std.
     } else {
         .Some(s.loaded_disk_revision.clone())
     }
+    bglyph.model.drop_unused_licenses(mut s.project)
     match bglyph.collab.save_project_locked(pp.clone(), s.project, exp_opt, s.lang) {
         .Ok(new_rev) => {
             s.loaded_disk_revision = new_rev
@@ -6282,6 +6499,83 @@ priv fn apply_msg(
                 false,
             )
             if picked is .Some(chosen) { import_base_font_in_state(mut s, chosen) }
+        },
+        .PickFontPartDialog { group } => {
+            let picked = bglyph.platform.pick_open_path("Select Static TrueType Font (.ttf)", open_dialog_dir(s), ["ttf"], false)
+            if picked is .Some(chosen) { import_font_part_in_state(mut s, group, chosen) }
+        },
+        .RemoveFontPart { group } => {
+            if font_part_index(s, group) is .Some(ix) {
+                push_undo_snapshot(mut s)
+                let _ = try s.project.font.parts.remove(ix)
+                s.open_font_part = .None
+                mark_project_edited_fast(mut s, false)
+            }
+        },
+        .ToggleFontPart { group } => {
+            s.open_font_part = if s.open_font_part == .Some(group) { .None } else { .Some(group) }
+        },
+        .SetFontPartGroup { from, to } => {
+            if from != to && font_part_index(s, from) is .Some(ix) {
+                push_undo_snapshot(mut s)
+                if font_part_index(s, to) is .Some(other) { s.project.font.parts[other].characters = from }
+                s.project.font.parts[ix].characters = to
+                s.open_font_part = .Some(to)
+                mark_project_edited_fast(mut s, false)
+            }
+        },
+        .SetFontPartScale { group, percent } => {
+            if font_part_index(s, group) is .Some(ix) {
+                let next: Option<bglyph.model.FiniteF64> = part_setting(percent, bglyph.model.MIN_PART_SCALE, bglyph.model.MAX_PART_SCALE, 1.0)
+                if s.project.font.parts[ix].scale != next {
+                    push_undo_snapshot_grouped(mut s, "part_scale:${group.as_str()}")
+                    s.project.font.parts[ix].scale = next
+                    mark_project_edited_fast(mut s, false)
+                }
+            }
+        },
+        .SetFontPartShift { group, percent } => {
+            if font_part_index(s, group) is .Some(ix) {
+                let next: Option<bglyph.model.FiniteF64> = part_setting(percent, -bglyph.model.MAX_PART_SHIFT_EM, bglyph.model.MAX_PART_SHIFT_EM, 0.0)
+                if s.project.font.parts[ix].shift_em != next {
+                    push_undo_snapshot_grouped(mut s, "part_shift:${group.as_str()}")
+                    s.project.font.parts[ix].shift_em = next
+                    mark_project_edited_fast(mut s, false)
+                }
+            }
+        },
+        .PickOutputFontDialog => {
+            let picked = bglyph.platform.pick_open_path("Select Static TrueType Font (.ttf)", open_dialog_dir(s), ["ttf"], false)
+            if picked is .Some(chosen) { import_output_font_in_state(mut s, chosen) }
+        },
+        .PickFontLicenseDialog { font } => {
+            let title = if s.lang == .Ja { "ライセンスファイルを選ぶ（.txt、.md、.pdf）" } else { "Choose the License File (.txt, .md, .pdf)" }
+            if bglyph.platform.pick_open_path(title, open_dialog_dir(s), [], false) is .Some(chosen) { choose_font_license_in_state(mut s, font, chosen) }
+        },
+        .ClearFontLicense { font } => decide_font_license(mut s, font, .None),
+        .SetFontLicenseNotNeeded { font, on } => decide_font_license(mut s, font, if on { .Some(.None) } else { .None }),
+        .JumpToFontLicense { font } => {
+            let in_step1 = s.project.font.base == font
+            for p in s.project.font.parts {
+                if p.font == font { in_step1 = true }
+            }
+            if in_step1 {
+                apply_msg(mut s, .SetGuidedStep { step: 0 }, mut cmds)
+            } else {
+                for r in s.project.rules {
+                    if r.enabled && r.own_font() == .Some(font.clone()) {
+                        apply_msg(mut s, .JumpToWord { rule_id: r.id.clone(), word: 0 }, mut cmds)
+                        break
+                    }
+                }
+            }
+        },
+        .ClearOutputFont => {
+            if s.selected_rule_idx < s.project.rules.len() && s.project.rules[s.selected_rule_idx].output_font.is_some() {
+                push_undo_snapshot(mut s)
+                s.project.rules[s.selected_rule_idx].output_font = .None
+                mark_project_edited_fast(mut s, false)
+            }
         },
         .SetSearchQuery { text } => {
             if s.search_query != text {
@@ -9390,25 +9684,70 @@ priv fn summarize_rule_output_short(
     "→ ${truncate_display(raw, max_units)}"
 }
 
-priv fn short_license_label(summary: str, lang: bglyph.i18n.Lang) -> str {
-    let lower = std.text.ascii_lower_str(summary)
-    if lower.contains("open font license") || lower.contains("sil ofl") {
-        if lang == .Ja {
-            "SIL Open Font License 1.1（書き出し時に自動で添えます）"
-        } else {
-            "SIL Open Font License 1.1 (auto-inherited & bundled)"
+/// Where the license of a font comes from, with the choices there are when none was found.
+priv fn draw_font_license(s: view GuiState, mut v: ui.View<Msg>, font: str, width: f32, th: GuiBrandTheme, muted_st: ui.StyleId) {
+    let lang = s.lang
+    let .Some(source) = bglyph.font_license.source_of(s.project.font, s.license_facts, font) else { return }
+    let ok_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+        color: .Some(th.ok),
+    })
+    let warn_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(th.warn),
+    })
+    let name_room = std.num.clamp<f32>((width - (if lang == .Ja { 355.0 } else { 330.0 })) / 7.0, 10.0, 40.0).to_u64()
+    v.col("license", ui.Box { gap: 8.0 }) { mut v =>
+        match source {
+            .Beside { .. } | .FullOfl => {
+                let (line, from) = if source is .Beside { names } {
+                    (bglyph.i18n.fmt(lang, "gui.lic.added", [std.text.join(names, ", ")]), "gui.lic.from_beside")
+                } else {
+                    (bglyph.i18n.tr(lang, "gui.lic.ofl"), "gui.lic.from_font")
+                }
+                if width >= 440.0 {
+                    v.row("found", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("line", line, ok_st)
+                        v.text("from", bglyph.i18n.tr(lang, from), muted_st)
+                    }
+                } else {
+                    v.text("line", line, ok_st)
+                }
+            },
+            .Chosen { path } => {
+                v.row("chosen", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("line", bglyph.i18n.fmt(lang, "gui.lic.added", [truncate_display(file_basename_any_sep(path), name_room)]), ok_st)
+                    draw_license_file_buttons(mut v, font, lang, th)
+                }
+            },
+            .ChosenMissing { path } => {
+                v.row("chosen", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.text("line", bglyph.i18n.fmt(lang, "gui.lic.lost", [truncate_display(file_basename_any_sep(path), name_room)]), warn_st)
+                    draw_license_file_buttons(mut v, font, lang, th)
+                }
+            },
+            .NotNeeded => draw_license_not_needed(mut v, font, true, lang, th),
+            .Unknown => {
+                v.text("line", bglyph.i18n.tr(lang, "gui.lic.none"), warn_st)
+                v.row("choose", ui.Box { w: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                    outline_button(mut v, "pick", bglyph.i18n.tr(lang, "gui.lic.pick"), th, 30.0, 12.0, .PickFontLicenseDialog { font: font.clone() })
+                    draw_license_not_needed(mut v, font, false, lang, th)
+                }
+            },
         }
-    } else if lower.contains("apache") {
-        if lang == .Ja {
-            "Apache License 2.0（書き出し時に自動で添えます）"
-        } else {
-            "Apache License 2.0 (auto-inherited)"
-        }
-    } else if lower.contains("mit") {
-        "MIT License"
-    } else {
-        truncate_chars(summary, 52)
     }
+}
+
+priv fn draw_license_file_buttons(mut v: ui.View<Msg>, font: str, lang: bglyph.i18n.Lang, th: GuiBrandTheme) {
+    v.row("tools", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        outline_button(mut v, "other", bglyph.i18n.tr(lang, "gui.lic.other"), th, 28.0, 10.0, .PickFontLicenseDialog { font: font.clone() })
+        outline_button(mut v, "remove", bglyph.i18n.tr(lang, "gui.lic.remove"), th, 28.0, 10.0, .ClearFontLicense { font: font.clone() })
+    }
+}
+
+priv fn draw_license_not_needed(mut v: ui.View<Msg>, font: str, on: bool, lang: bglyph.i18n.Lang, th: GuiBrandTheme) {
+    let state: ui.kit.CheckState = if on { .Checked } else { .Unchecked }
+    kit_checkbox(mut v, "not_needed", bglyph.i18n.tr(lang, "gui.lic.not_needed"), state, th, .SetFontLicenseNotNeeded { font: font.clone(), on: !on })
 }
 
 /// Export-screen wording for hints whose shared CLI text is built around rule ids.
@@ -9447,6 +9786,15 @@ priv fn friendly_diag_title(code: str, lang: bglyph.i18n.Lang) -> str {
     }
     if code == "IMAGE_ASSET_NOT_FOUND" {
         return if lang == .Ja { "画像がありません" } else { "Image not found" }
+    }
+    if code == "BASE_FONT_NOT_FOUND" || code == "BASE_FONT_IO_ERROR" {
+        return if lang == .Ja { "フォントが見つかりません" } else { "Font not found" }
+    }
+    if code == "UNSUPPORTED_TTC" || code == "UNSUPPORTED_CFF" || code == "UNSUPPORTED_VARIABLE_FONT" || code == "UNSUPPORTED_WEB_CONTAINER" || code == "CORRUPT_BASE_FONT" {
+        return if lang == .Ja { "このフォントは使えません" } else { "This font cannot be used" }
+    }
+    if code == "FONT_MIX_TOO_MANY_GLYPHS" || code == "FONT_MIX_BAD_GLYPH" || code == "FONT_MIX_FAILED" {
+        return if lang == .Ja { "フォントを組み合わせられません" } else { "These fonts cannot be combined" }
     }
     if code == "OVERLAY_TEXT_TOO_FINE" {
         return if lang == .Ja { "重ねる絵が細かすぎます" } else { "Too fine for an overlay" }
@@ -10407,8 +10755,9 @@ priv fn draw_guided_stepper_bar(
     }
 
     let base_name = truncate_chars(file_basename_any_sep(s.project.font.base.clone()), 24)
+    let more_fonts = s.project.font.parts.len()
     let sub1 = if s.light_base.is_some() {
-        base_name
+        if more_fonts == 0 { base_name } else { "${truncate_chars(base_name, 18)} +$more_fonts" }
     } else if lang == .Ja {
         "未検出: $base_name"
     } else {
@@ -10528,6 +10877,151 @@ priv fn draw_guided_stepper_bar(
     }
 }
 
+/// A count with a comma after every three digits.
+priv fn with_commas(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${1000 + n % 1000}"
+    let digits: view str = rest[1..4]
+    "${with_commas(n / 1000)},$digits"
+}
+
+priv fn group_label(group: bglyph.model.CharGroup, lang: bglyph.i18n.Lang) -> str {
+    bglyph.i18n.tr(lang, match group {
+        .Latin => "gui.fonts.latin",
+        .Kana => "gui.fonts.kana",
+        .Kanji => "gui.fonts.kanji",
+        .Symbols => "gui.fonts.symbols",
+        .Missing => "gui.fonts.missing",
+    })
+}
+
+/// Sample `index` of `font_samples`, at most as large as given. Nothing while it is not ready, or when
+/// no character is left for it.
+priv fn draw_font_sample(s: view GuiState, mut v: ui.View<Msg>, key: str, index: u64, max_w: f32, height: f32) {
+    if s.step_textures.len() != s.project.font.parts.len() + 2 { return }
+    let samples = font_samples(s)
+    if samples[index].is_empty() || s.step_owner != font_sample_owner(samples) { return }
+    let t = s.step_textures[index]
+    if t.id.is_none() || t.w == 0 || t.h == 0 { return }
+    let k = std.num.min<f32>(height / t.h.to_f32(), max_w / t.w.to_f32())
+    v.image(key, ui.Size { w: t.w.to_f32() * k, h: t.h.to_f32() * k }, t.id)
+}
+
+/// The fonts that supply some of the characters, one frame each.
+priv fn draw_font_parts(s: view GuiState, mut v: ui.View<Msg>, th: GuiBrandTheme, lbl_st: ui.StyleId, muted_st: ui.StyleId, inner_w: f32) {
+    let lang = s.lang
+    let parts: view Vec<bglyph.model.FontPart> = s.project.font.parts
+    let roomy = inner_w >= 480.0
+    let part_w = inner_w - 30.0
+    let frame_st = v.style(ui.Style {
+        bg: .Some(th.surface),
+        border: .Some(th.border),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 14.0, top: 11.0, right: 14.0, bottom: 11.0, specified: true },
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        color: .Some(th.text),
+    })
+    let warn_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+        color: .Some(th.warn),
+    })
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }
+    let (stage_bg, _) = active_preview_bg_fg(s)
+    let stage_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(stage_bg, 1.0)),
+        border: .Some(th.stage_border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true },
+    })
+
+    v.col("s1_parts", ui.Box { gap: 10.0 }) { mut v =>
+        v.text("hd", bglyph.i18n.tr(lang, "gui.fonts.heading"), lbl_st)
+        for i in 0..parts.len() {
+            let .Some(p) = parts.get_view(i) else { continue }
+            let group = p.characters
+            let label = group_label(group, lang)
+            let open = s.open_font_part == .Some(group)
+            let size = std.f64.round(p.scale_or_default() * 100.0).to_i64()
+            let shift = std.f64.round(p.shift_or_default() * 100.0).to_i64()
+            let shift_text = if shift > 0 { "+$shift%" } else { "$shift%" }
+            v.col("part_${group.as_str()}", ui.Box { gap: 6.0, style: frame_st }) { mut v =>
+                v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                    v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                        v.text("group", label, lbl_st)
+                        v.text("file", truncate_chars(file_basename_any_sep(p.font.clone()), if roomy { 38 } else { 24 }), name_st)
+                    }
+                    if roomy { draw_font_sample(s, mut v, "sample", i + 1, 150.0, 36.0) }
+                    v.row("tools", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        outline_button(mut v, "change", bglyph.i18n.tr(lang, "gui.fonts.change"), th, 32.0, 12.0, .PickFontPartDialog { group: .Some(group) })
+                        kit_btn(mut v, "remove", "×", ghost, th, .RemoveFontPart { group })
+                        v.describe_label(bglyph.i18n.fmt(lang, "gui.fonts.remove", [label.clone()]))
+                    }
+                }
+                v.row("state", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    let note = part_note(s, p)
+                    let count: Option<u64> = if note is .Some(n) { .Some(n.count) } else { .None }
+                    if count == .Some(0) {
+                        v.text("line", bglyph.i18n.tr(lang, if group == .Missing { "gui.fonts.nothing_missing" } else { "gui.fonts.nothing" }), warn_st)
+                    } else {
+                        let counted = if count is .Some(c) { bglyph.i18n.fmt(lang, "gui.fonts.count", [with_commas(c)]) } else { "" }
+                        v.text("line", "${bglyph.i18n.fmt(lang, "gui.fonts.line", ["$size", shift_text.clone()])}$counted", muted_st)
+                    }
+                    kit_btn(mut v, "adjust", bglyph.i18n.tr(lang, if open { "gui.fonts.close" } else { "gui.fonts.adjust" }), ghost, th, .ToggleFontPart { group })
+                }
+                if open {
+                    v.col("together", ui.Box { h: .Fixed { pt: 58.0 }, justify: .Center, style: stage_st }) { mut v =>
+                        draw_font_sample(s, mut v, "img", parts.len() + 1, part_w - 24.0, 42.0)
+                    }
+                    v.text("group_lbl", bglyph.i18n.tr(lang, "gui.fonts.group_label"), muted_st)
+                    draw_group_choice(mut v, group, part_w, lang, th)
+                    let slider_w = std.num.min<f32>(part_w, 520.0)
+                    labeled_slider(
+                        mut v, "size", bglyph.i18n.tr(lang, "gui.fonts.size"), "$size%", size.to_f32(),
+                        ui.kit.SliderSpec { min: 50.0, max: 200.0, step: 1.0, width: slider_w }, th,
+                        { val => .SetFontPartScale { group, percent: val } },
+                    )
+                    labeled_slider(
+                        mut v, "shift", bglyph.i18n.tr(lang, "gui.fonts.shift"), shift_text, shift.to_f32(),
+                        ui.kit.SliderSpec { min: -50.0, max: 50.0, step: 1.0, width: slider_w }, th,
+                        { val => .SetFontPartShift { group, percent: val } },
+                    )
+                }
+                kit_divider(mut v, "license_div", th)
+                draw_font_license(s, mut v, p.font, part_w, th, muted_st)
+            }
+        }
+        if parts.len() < bglyph.model.CHAR_GROUPS.len() {
+            v.row("add_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                outline_button(mut v, "add", bglyph.i18n.tr(lang, "gui.fonts.add"), th, 34.0, 12.0, .PickFontPartDialog { group: .None })
+                v.text("hint", bglyph.i18n.tr(lang, if roomy { "gui.fonts.add_hint" } else { "gui.fonts.add_hint_short" }), muted_st)
+            }
+        }
+        if !parts.is_empty() { v.text("rights", bglyph.i18n.tr(lang, "gui.fonts.rights"), muted_st) }
+    }
+}
+
+/// Which characters an added font is for. The names need two rows when there is little room.
+priv fn draw_group_choice(mut v: ui.View<Msg>, group: bglyph.model.CharGroup, width: f32, lang: bglyph.i18n.Lang, th: GuiBrandTheme) {
+    let rows: Vec<(u64, u64)> = if width >= 440.0 { [(0, 5)] } else { [(0, 3), (3, 5)] }
+    for r in rows {
+        let keys: Vec<str> = []
+        let labels: Vec<str> = []
+        let choice = 99u64
+        for i in r.0..r.1 {
+            let g = bglyph.model.CHAR_GROUPS[i]
+            if g == group { choice = i - r.0 }
+            keys.push(g.as_str())
+            labels.push(group_label(g, lang))
+        }
+        let first = r.0
+        instant_segments_keyed(mut v, "groups_$first", keys, labels, choice, std.num.min<f32>(width, 560.0), th, { k => .SetFontPartGroup { from: group, to: bglyph.model.CHAR_GROUPS[first + k] } })
+    }
+}
+
 /// Step 1 of Pattern 06: Centered, Spacious Single-Column Base Typeface Card (matching HTML 06).
 priv fn draw_step1_base_typeface(
     s: view GuiState,
@@ -10550,6 +11044,18 @@ priv fn draw_step1_base_typeface(
         font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
         color: .Some(th.text),
     })
+    let combined = !s.project.font.parts.is_empty()
+    // Among other fonts, the base font has a frame like theirs
+    let base_st = v.style(if combined {
+        ui.Style {
+            border: .Some(th.border),
+            border_w: 1.0,
+            radius: 9.0,
+            pad: ui.Insets { left: 14.0, top: 11.0, right: 14.0, bottom: 11.0, specified: true },
+        }
+    } else {
+        ui.Style {}
+    })
     let (specimen_bg, specimen_fg) = active_preview_bg_fg(s)
     let specimen_cap_st = v.style(ui.Style {
         font: ui.Font.sized(12.5, 0u8),
@@ -10570,27 +11076,28 @@ priv fn draw_step1_base_typeface(
 
             // Main Clean White Card
             v.col("s1_card", ui.Box { gap: 18.0, style: card_st }) { mut v =>
-                v.row("s1_file_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                    v.col("s1_file_info", ui.Box { gap: 4.0 }) { mut v =>
-                        v.text("base_lbl", s.project.font.base, file_bold_st)
-                        let lic_1line = short_license_label(s.base_license_summary.clone(), lang)
-                        let sub_info = if lang == .Ja {
-                            "ライセンス: $lic_1line"
-                        } else {
-                            "License: $lic_1line"
+                v.col("s1_base", ui.Box { gap: 9.0, style: base_st }) { mut v =>
+                    v.row("s1_file_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                        v.col("s1_file_info", ui.Box { gap: 4.0 }) { mut v =>
+                            if combined { v.text("base_role", bglyph.i18n.tr(lang, "gui.fonts.base"), lbl_st) }
+                            v.text("base_lbl", s.project.font.base, file_bold_st)
                         }
-                        v.text("s1_lic_short", sub_info, muted_st)
+                        if combined && center_w >= 560.0 { draw_font_sample(s, mut v, "base_sample", 0, 130.0, 36.0) }
+                        outline_button(
+                            mut v,
+                            "pick_base",
+                            bglyph.i18n.tr(lang, "gui.step1.pick_ttf"),
+                            th,
+                            36.0,
+                            14.0,
+                            .PickBaseFontDialog,
+                        )
                     }
-                    outline_button(
-                        mut v,
-                        "pick_base",
-                        bglyph.i18n.tr(lang, "gui.step1.pick_ttf"),
-                        th,
-                        36.0,
-                        14.0,
-                        .PickBaseFontDialog,
-                    )
+                    if combined { kit_divider(mut v, "license_div", th) }
+                    draw_font_license(s, mut v, s.project.font.base, center_w - (if combined { 74.0 } else { 44.0 }), th, muted_st)
                 }
+
+                draw_font_parts(s, mut v, th, lbl_st, muted_st, center_w - 44.0)
 
                 kit_divider(mut v, "s1_div1", th)
 
@@ -10612,6 +11119,7 @@ priv fn draw_step1_base_typeface(
                 if !s.preview_img_id.is_none() && s.preview_img_w > 0 && s.preview_img_h > 0 {
                     v.col("s1_specimen_box", ui.Box { gap: 8.0, style: stage_st }) { mut v =>
                         v.text("s1_spec_cap", if lang == .Ja { "見え方" } else { "How it looks" }, specimen_cap_st)
+                        if combined { draw_font_sample(s, mut v, "mixed_sample", s.project.font.parts.len() + 1, center_w - 84.0, 40.0) }
                         let disp_w = std.num.min<f32>(center_w - 84.0, s.preview_img_w.to_f32() * 0.62)
                         let disp_h = disp_w * (s.preview_img_h.to_f32() / s.preview_img_w.to_f32())
                         v.image("pv_img", ui.Size { w: disp_w, h: disp_h }, s.preview_img_id)
@@ -11181,6 +11689,40 @@ priv fn draw_text_lines_editor(s: view GuiState, mut v: ui.View<Msg>, th: GuiBra
     v.row("text_lines_tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         kit_btn(mut v, "add", bglyph.i18n.tr(lang, "gui.text.add_line"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .AddTextLine)
         v.text("hint", bglyph.i18n.tr(lang, "gui.text.enter_hint"), muted_st)
+    }
+}
+
+/// The font of a text or URL output.
+priv fn draw_output_font(s: view GuiState, r: view bglyph.model.Rule, mut v: ui.View<Msg>, th: GuiBrandTheme, muted_st: ui.StyleId, lang: bglyph.i18n.Lang, inner_w: f32) {
+    let own = r.own_font()
+    let name_room = std.num.clamp<f32>((inner_w - (if lang == .Ja { 230.0 } else { 285.0 })) / 7.6, 12.0, 48.0).to_u64()
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(th.text),
+    })
+    let frame_st = v.style(ui.Style {
+        bg: .Some(th.surface),
+        border: .Some(th.border),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+    })
+    v.col("out_font", ui.Box { gap: 8.0, style: frame_st }) { mut v =>
+        v.row("font", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                let shown = if own is .Some(path) { truncate_chars(file_basename_any_sep(path.clone()), name_room) } else { bglyph.i18n.tr(lang, "gui.outfont.same") }
+                v.text("l", bglyph.i18n.fmt(lang, "gui.outfont.label", [shown]), label_st)
+                v.text("d", bglyph.i18n.tr(lang, if own.is_some() { "gui.outfont.only" } else { "gui.outfont.hint" }), muted_st)
+            }
+            v.row("tools", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                outline_button(mut v, "change", bglyph.i18n.tr(lang, "gui.fonts.change"), th, 30.0, 11.0, .PickOutputFontDialog)
+                if own.is_some() { outline_button(mut v, "reset", bglyph.i18n.tr(lang, "gui.outfont.reset"), th, 30.0, 11.0, .ClearOutputFont) }
+            }
+        }
+        if own is .Some(path) {
+            kit_divider(mut v, "license_div", th)
+            draw_font_license(s, mut v, path, inner_w - 24.0, th, muted_st)
+        }
     }
 }
 
@@ -12303,6 +12845,8 @@ priv fn draw_editor_column(
             },
         }
 
+        if r.output is .Text { .. } || r.output is .Url { .. } { draw_output_font(s, r, mut v, th, muted_st, lang, inner_w) }
+
         // 3. How it appears
         kit_divider(mut v, "comp_div", th)
         draw_composition_editor(s, r, mut v, th, muted_st, inner_w)
@@ -12656,15 +13200,9 @@ priv fn draw_step4_verify_and_export(
                     v.text("c1", if lang == .Ja { "✓ 反応する言葉：$enabled_words 件" } else { "✓ Active words: $enabled_words" }, ok_st)
                 }
 
-                // Line 2: Base Font License
+                // Line 2: the licenses of all fonts
                 if s.light_base.is_some() {
-                    let lic_s = short_license_label(s.base_license_summary.clone(), lang)
-                    let l2 = if lang == .Ja {
-                        "✓ 元のフォントのライセンス：$lic_s"
-                    } else {
-                        "✓ Base font license: $lic_s"
-                    }
-                    v.text("c2", l2, ok_st)
+                    draw_license_lines(s, mut v, th, ok_st, warn_st, muted_st)
                 } else if !base_missing_listed {
                     v.text("c2", if lang == .Ja { "! 元のフォントが見つかりません。ステップ1で選び直してください" } else { "! Base font not found. Choose it again in Step 1" }, err_st)
                 }
@@ -12773,38 +13311,120 @@ priv fn draw_step4_verify_and_export(
                 }
 
                 kit_divider(mut v, "s4_div", th)
-                v.text(
-                    "s4_out_files",
-                    if lang == .Ja {
-                        "できるファイル：$stem.ttf（パソコン用）・$stem.woff2（Web 用）・FONT_LICENSE_NOTICE.txt（ライセンス）"
-                    } else {
-                        "Files: $stem.ttf (desktop), $stem.woff2 (web), FONT_LICENSE_NOTICE.txt (license)"
-                    },
-                    muted_st,
-                )
+                draw_export_files(s, mut v, stem, th, muted_st)
             }
 
-            v.row("s4_footer", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("s4_footer", ui.Box { align: .Start, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                 kit_btn(mut v, "s4_prev_btn", bglyph.i18n.tr(lang, "gui.step4.prev"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .SetGuidedStep { step: 2 })
                 let cta_lbl = if prot_cnt > 0 {
                     bglyph.i18n.tr(lang, "gui.step4.export_cta_locked")
                 } else {
                     bglyph.i18n.tr(lang, "gui.step4.export_cta")
                 }
-                crimson_button(
-                    mut v,
-                    "btn_exp",
-                    cta_lbl,
-                    th,
-                    s.export_in_flight_count > 0 || err_cnt > 0,
-                    42.0,
-                    22.0,
-                    .ExportFontsDialog,
-                )
+                v.col("s4_export", ui.Box { w: .Hug, align: .End, gap: 7.0 }) { mut v =>
+                    crimson_button(
+                        mut v,
+                        "btn_exp",
+                        cta_lbl,
+                        th,
+                        s.export_in_flight_count > 0 || err_cnt > 0,
+                        42.0,
+                        22.0,
+                        .ExportFontsDialog,
+                    )
+                    if err_cnt == 0 && has_open_license(s) { v.text("optional", bglyph.i18n.tr(lang, "gui.step4.lic_optional"), muted_st) }
+                }
             }
             }
         }
     }
+}
+
+/// Whether the license of a font is still to be decided.
+priv fn has_open_license(s: view GuiState) -> bool {
+    for f in s.license_facts.fonts {
+        let source = bglyph.font_license.source_of(s.project.font, s.license_facts, f.note.path) ?? .Unknown
+        if source is .Unknown || source is .ChosenMissing { .. } { return true }
+    }
+    false
+}
+
+/// How many fonts have their license added, and which have none.
+priv fn draw_license_lines(s: view GuiState, mut v: ui.View<Msg>, th: GuiBrandTheme, ok_st: ui.StyleId, warn_st: ui.StyleId, muted_st: ui.StyleId) {
+    let lang = s.lang
+    let seen: Vec<str> = []
+    let added: u64 = 0
+    let skipped: Vec<str> = []
+    let open: Vec<(str, str)> = []
+    for f in s.license_facts.fonts {
+        let path = f.note.path.clone()
+        if seen.contains(path) { continue }
+        seen.push(path.clone())
+        match bglyph.font_license.source_of(s.project.font, s.license_facts, path) ?? .Unknown {
+            .Beside { .. } | .FullOfl | .Chosen { .. } => added += 1,
+            .NotNeeded => skipped.push(file_basename_any_sep(path)),
+            .Unknown => open.push((path.clone(), bglyph.i18n.fmt(lang, "gui.step4.lic_none", [file_basename_any_sep(path)]))),
+            .ChosenMissing { .. } => open.push((path.clone(), bglyph.i18n.fmt(lang, "gui.step4.lic_lost", [file_basename_any_sep(path)]))),
+        }
+    }
+    if added > 0 { v.text("lic_added", bglyph.i18n.fmt(lang, "gui.step4.lic_added", ["$added"]), ok_st) }
+    if !skipped.is_empty() { v.text("lic_skipped", bglyph.i18n.fmt(lang, "gui.step4.lic_skipped", [std.text.join(skipped, ", ")]), muted_st) }
+    for i in 0..open.len() {
+        v.row("lic_open_$i", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.text("m", open[i].1, warn_st)
+            outline_button(mut v, "jump", bglyph.i18n.tr(lang, "gui.step4.jump_edit"), th, 28.0, 10.0, .JumpToFontLicense { font: open[i].0.clone() })
+        }
+    }
+}
+
+/// The files an export writes, with what each is for.
+priv fn draw_export_files(s: view GuiState, mut v: ui.View<Msg>, stem: str, th: GuiBrandTheme, muted_st: ui.StyleId) {
+    let lang = s.lang
+    let head_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(th.text),
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+        color: .Some(th.text),
+    })
+    let files: Vec<(str, str)> = [
+        ("$stem.ttf", bglyph.i18n.tr(lang, "gui.step4.file_ttf")),
+        ("$stem.woff2", bglyph.i18n.tr(lang, "gui.step4.file_woff2")),
+        (bglyph.font_license.NOTICE_NAME, bglyph.i18n.tr(lang, "gui.step4.file_notice")),
+    ]
+    for f in bglyph.font_license.plan_files(s.project_dir, s.project.font, s.license_facts) {
+        let uses: Vec<str> = []
+        for font in f.fonts {
+            for use_name in font_uses(s, font) {
+                if !uses.contains(use_name) { uses.push(use_name.clone()) }
+            }
+        }
+        files.push((f.name.clone(), bglyph.i18n.fmt(lang, "gui.step4.file_license", [std.text.join(uses, if lang == .Ja { "、" } else { ", " })])))
+    }
+    v.col("s4_out_files", ui.Box { gap: 5.0 }) { mut v =>
+        v.text("hd", bglyph.i18n.tr(lang, "gui.step4.files"), head_st)
+        for i in 0..files.len() {
+            v.row("f_$i", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("name", files[i].0, name_st)
+                v.text("use", files[i].1, muted_st)
+            }
+        }
+    }
+}
+
+/// What a font is used for, in the words of the screens.
+priv fn font_uses(s: view GuiState, font: str) -> Vec<str> {
+    let lang = s.lang
+    let out: Vec<str> = []
+    if s.project.font.base == font { out.push(bglyph.i18n.tr(lang, if s.project.font.parts.is_empty() { "gui.step4.use_base" } else { "gui.step4.use_ground" })) }
+    for p in s.project.font.parts {
+        if p.font == font { out.push(group_label(p.characters, lang)) }
+    }
+    for r in s.project.rules {
+        if r.enabled && r.own_font() == .Some(font.clone()) { out.push(if lang == .Ja { "「${truncate_chars(r.input, 12)}」" } else { "'${truncate_chars(r.input, 12)}'" }) }
+    }
+    out
 }
 
 /// Dedicated AI / CLI Proposals Workspace (`top_view_mode == 2`).

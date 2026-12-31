@@ -62,8 +62,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "cli.help.usage",
-            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1 to v4), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
-            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1〜v4）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1 to v6), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
+            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1〜v6）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
         },
         Entry {
             key: "cli.help.attachments",
@@ -122,13 +122,13 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.schema_version",
-            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1, 2, 3, and 4.",
-            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1 / 2 / 3 / 4 に対応しています。",
+            en: "Unsupported schemaVersion '{0}'; this version of BloodyGlyphantom supports schemaVersion 1 to 6.",
+            ja: "未対応の schemaVersion '{0}' です。このバージョンの BloodyGlyphantom は schemaVersion 1〜6 に対応しています。",
         },
         Entry {
             key: "diag.schema_version.fix",
-            en: "Set \"schemaVersion\": 1, 2, 3, or 4, or upgrade BloodyGlyphantom without overwriting the file.",
-            ja: "ファイルを上書きせず、\"schemaVersion\" に 1 / 2 / 3 / 4 を使用するか新しいバージョンを利用してください。",
+            en: "Set \"schemaVersion\" to a value from 1 to 6, or upgrade BloodyGlyphantom without overwriting the file.",
+            ja: "ファイルを上書きせず、\"schemaVersion\" に 1〜6 を使用するか新しいバージョンを利用してください。",
         },
         Entry {
             key: "diag.empty_family",
@@ -162,33 +162,33 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.base_not_found",
-            en: "Base font file '{0}' does not exist.",
-            ja: "ベースフォント '{0}' が見つかりません。",
+            en: "Font file '{0}' does not exist.",
+            ja: "フォント '{0}' が見つかりません。",
         },
         Entry {
             key: "diag.base_not_found.fix",
-            en: "Place a static TrueType (.ttf) file at '{0}' or update font.base.",
-            ja: "静的な単体 TrueType (.ttf) を '{0}' に配置するか、font.base を修正してください。",
+            en: "Place a static TrueType (.ttf) file at '{0}' or update {1}.",
+            ja: "静的な単体 TrueType (.ttf) を '{0}' に配置するか、{1} を修正してください。",
         },
         Entry {
             key: "diag.base_ttc",
-            en: "Base font '{0}' is a TrueType Collection (.ttc), which is not supported in v1.",
-            ja: "ベースフォント '{0}' は TrueType Collection (.ttc) のため対応外です。",
+            en: "Font '{0}' is a TrueType Collection (.ttc), which is not supported.",
+            ja: "フォント '{0}' は TrueType Collection (.ttc) のため対応外です。",
         },
         Entry {
             key: "diag.base_cff",
-            en: "Base font '{0}' uses OpenType-CFF/CFF2 PostScript outlines instead of TrueType glyf/loca tables.",
-            ja: "ベースフォント '{0}' は CFF/CFF2 輪郭のフォントです。glyf/loca を持つ静的 TrueType (.ttf) を使用してください。",
+            en: "Font '{0}' uses OpenType-CFF/CFF2 PostScript outlines instead of TrueType glyf/loca tables.",
+            ja: "フォント '{0}' は CFF/CFF2 輪郭のフォントです。glyf/loca を持つ静的 TrueType (.ttf) を使用してください。",
         },
         Entry {
             key: "diag.base_variable",
-            en: "Base font '{0}' is a variable font (contains fvar/gvar tables), which is not supported in v1.",
-            ja: "ベースフォント '{0}' は可変フォント（fvar/gvar を含む）のため対応外です。",
+            en: "Font '{0}' is a variable font (contains fvar/gvar tables), which is not supported.",
+            ja: "フォント '{0}' は可変フォント（fvar/gvar を含む）のため対応外です。",
         },
         Entry {
             key: "diag.base_web",
-            en: "Base font '{0}' is a WOFF/WOFF2 container rather than a standalone static .ttf.",
-            ja: "ベースフォント '{0}' は WOFF/WOFF2 形式です。元の静的 TrueType (.ttf) を指定してください。",
+            en: "Font '{0}' is a WOFF/WOFF2 container rather than a standalone static .ttf.",
+            ja: "フォント '{0}' は WOFF/WOFF2 形式です。元の静的 TrueType (.ttf) を指定してください。",
         },
         Entry {
             key: "diag.base_format.fix",
@@ -197,8 +197,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "diag.base_corrupt",
-            en: "Base font '{0}' could not be parsed: {1}.",
-            ja: "ベースフォント '{0}' を読み取れませんでした: {1}。",
+            en: "Font '{0}' could not be parsed: {1}.",
+            ja: "フォント '{0}' を読み取れませんでした: {1}。",
         },
         Entry {
             key: "diag.dup_rule_id",
@@ -1846,6 +1846,261 @@ pub fn catalog() -> Vec<Entry> {
             ja: "現在の書体プレビュー＆ライセンス自動継承",
         },
         Entry {
+            key: "gui.fonts.base",
+            en: "Base (every character not chosen below)",
+            ja: "土台（ほかで決めていない文字は全部これ）",
+        },
+        Entry {
+            key: "gui.fonts.heading",
+            en: "Other fonts for some characters",
+            ja: "文字の種類ごとに変える",
+        },
+        Entry {
+            key: "gui.fonts.add",
+            en: "+ Add Font...",
+            ja: "＋ フォントを追加...",
+        },
+        Entry {
+            key: "gui.fonts.add_hint",
+            en: "For letters and digits, kana, kanji, symbols, or what the base lacks",
+            ja: "英字・数字 ／ かな ／ 漢字 ／ 記号 ／ 土台にない文字",
+        },
+        Entry {
+            key: "gui.fonts.add_hint_short",
+            en: "For some characters only",
+            ja: "一部の文字だけ変えられます",
+        },
+        Entry {
+            key: "gui.fonts.change",
+            en: "Change...",
+            ja: "変更...",
+        },
+        Entry {
+            key: "gui.fonts.remove",
+            en: "Stop using another font for: {0}",
+            ja: "{0}のフォントを外す",
+        },
+        Entry {
+            key: "gui.fonts.adjust",
+            en: "Adjust",
+            ja: "調整",
+        },
+        Entry {
+            key: "gui.fonts.close",
+            en: "Close",
+            ja: "閉じる",
+        },
+        Entry {
+            key: "gui.fonts.latin",
+            en: "Letters, digits",
+            ja: "英字・数字",
+        },
+        Entry {
+            key: "gui.fonts.kana",
+            en: "Kana",
+            ja: "かな",
+        },
+        Entry {
+            key: "gui.fonts.kanji",
+            en: "Kanji",
+            ja: "漢字",
+        },
+        Entry {
+            key: "gui.fonts.symbols",
+            en: "Symbols",
+            ja: "記号",
+        },
+        Entry {
+            key: "gui.fonts.missing",
+            en: "Not in base",
+            ja: "土台にない文字",
+        },
+        Entry {
+            key: "gui.fonts.group_label",
+            en: "Characters taken from this font",
+            ja: "このフォントで表示する文字",
+        },
+        Entry {
+            key: "gui.fonts.size",
+            en: "Size",
+            ja: "大きさ",
+        },
+        Entry {
+            key: "gui.fonts.shift",
+            en: "Up or down",
+            ja: "上下の位置",
+        },
+        Entry {
+            key: "gui.fonts.line",
+            en: "Size {0}% · Up or down {1}",
+            ja: "大きさ {0}% ・ 上下 {1}",
+        },
+        Entry {
+            key: "gui.fonts.count",
+            en: " · {0} characters",
+            ja: " ・ {0} 文字",
+        },
+        Entry {
+            key: "gui.fonts.nothing",
+            en: "This font has none of them. The base font shows them as before.",
+            ja: "このフォントにこの種類の文字はありません。土台のフォントで表示します。",
+        },
+        Entry {
+            key: "gui.fonts.nothing_missing",
+            en: "This font adds nothing that the base font lacks.",
+            ja: "土台にない文字は、このフォントにもありません。",
+        },
+        Entry {
+            key: "gui.fonts.rights",
+            en: "To share the font, the licenses of all fonts used must allow combining and redistributing them.",
+            ja: "できたフォントを配るには、使ったフォントすべてのライセンスで、改変と再配布が許されている必要があります。",
+        },
+        Entry {
+            key: "gui.lic.added",
+            en: "✓ License: {0} is added",
+            ja: "✓ ライセンス：{0} を添えます",
+        },
+        Entry {
+            key: "gui.lic.from_beside",
+            en: "found beside the font",
+            ja: "フォントの横にありました",
+        },
+        Entry {
+            key: "gui.lic.ofl",
+            en: "✓ License: the full SIL OFL 1.1 is added",
+            ja: "✓ ライセンス：SIL OFL 1.1 の全文を添えます",
+        },
+        Entry {
+            key: "gui.lic.from_font",
+            en: "going by what the font says",
+            ja: "フォントの中の記載から",
+        },
+        Entry {
+            key: "gui.lic.none",
+            en: "⚠ No license file",
+            ja: "⚠ ライセンスファイルがありません",
+        },
+        Entry {
+            key: "gui.lic.lost",
+            en: "⚠ Chosen file missing or not usable: {0}",
+            ja: "⚠ 選んだファイルがないか、使えません：{0}",
+        },
+        Entry {
+            key: "gui.lic.pick",
+            en: "Choose a file...",
+            ja: "ファイルを選ぶ...",
+        },
+        Entry {
+            key: "gui.lic.other",
+            en: "Other file...",
+            ja: "別のファイル...",
+        },
+        Entry {
+            key: "gui.lic.remove",
+            en: "Remove",
+            ja: "外す",
+        },
+        Entry {
+            key: "gui.lic.not_needed",
+            en: "Not needed (e.g. my own font)",
+            ja: "自作などのため、添付しなくてよい",
+        },
+        Entry {
+            key: "gui.lic.bad_ending",
+            en: "A license can be a .txt, .md or .pdf file, but not {0}",
+            ja: "ライセンスには .txt、.md、.pdf のファイルを選んでください：{0}",
+        },
+        Entry {
+            key: "gui.lic.too_big",
+            en: "A license file can have up to 10 MB: {0}",
+            ja: "ライセンスファイルは 10 MB までです：{0}",
+        },
+        Entry {
+            key: "gui.step4.lic_added",
+            en: "✓ Fonts with their license added: {0}",
+            ja: "✓ ライセンスを添えるフォント：{0} 個",
+        },
+        Entry {
+            key: "gui.step4.lic_none",
+            en: "⚠ No license file for {0}",
+            ja: "⚠ {0} のライセンスファイルがありません",
+        },
+        Entry {
+            key: "gui.step4.lic_lost",
+            en: "⚠ The license file chosen for {0} is missing or not usable",
+            ja: "⚠ {0} に選んだライセンスファイルがないか、使えません",
+        },
+        Entry {
+            key: "gui.step4.lic_optional",
+            en: "You can export without them",
+            ja: "注意が残っていても書き出せます",
+        },
+        Entry {
+            key: "gui.step4.lic_skipped",
+            en: "· No license added: {0} (own font or similar)",
+            ja: "・ 添付しないフォント：{0}（自作など）",
+        },
+        Entry {
+            key: "gui.step4.files",
+            en: "Files you get",
+            ja: "できるファイル",
+        },
+        Entry {
+            key: "gui.step4.file_ttf",
+            en: "for computers",
+            ja: "パソコン用",
+        },
+        Entry {
+            key: "gui.step4.file_woff2",
+            en: "for the web",
+            ja: "Web 用",
+        },
+        Entry {
+            key: "gui.step4.file_notice",
+            en: "list of the fonts used",
+            ja: "使ったフォントの一覧",
+        },
+        Entry {
+            key: "gui.step4.file_license",
+            en: "license: {0}",
+            ja: "ライセンス：{0}",
+        },
+        Entry {
+            key: "gui.step4.use_base",
+            en: "base font",
+            ja: "元のフォント",
+        },
+        Entry {
+            key: "gui.step4.use_ground",
+            en: "base",
+            ja: "土台",
+        },
+        Entry {
+            key: "gui.outfont.label",
+            en: "Typeface: {0}",
+            ja: "書体：{0}",
+        },
+        Entry {
+            key: "gui.outfont.same",
+            en: "same as the base font",
+            ja: "元のフォントと同じ",
+        },
+        Entry {
+            key: "gui.outfont.hint",
+            en: "You can use another font for this output only",
+            ja: "この言葉の出力だけ、別のフォントにできます",
+        },
+        Entry {
+            key: "gui.outfont.only",
+            en: "Used only for what this word turns into",
+            ja: "この言葉の出力だけに使います",
+        },
+        Entry {
+            key: "gui.outfont.reset",
+            en: "Reset",
+            ja: "元に戻す",
+        },
+        Entry {
             key: "gui.step1.next",
             en: "Next: Words →",
             ja: "次へ：反応する言葉 →",
@@ -2039,6 +2294,81 @@ pub fn catalog() -> Vec<Entry> {
             key: "diag.schema_v4_composition.fix",
             en: "Set \"schemaVersion\": 4 in the project/change/proposal JSON.",
             ja: "project / changes / proposal JSON の \"schemaVersion\" を 4 に設定してください。",
+        },
+        Entry {
+            key: "diag.schema_v6_fonts",
+            en: "schemaVersion {0} cannot store {1}, which needs schemaVersion 6.",
+            ja: "schemaVersion {0} では {1} を保存できません。schemaVersion 6 が必要です。",
+        },
+        Entry {
+            key: "diag.schema_v6_fonts.fix",
+            en: "Set \"schemaVersion\": 6 in the project/change/proposal JSON.",
+            ja: "project / changes / proposal JSON の \"schemaVersion\" を 6 に設定してください。",
+        },
+        Entry {
+            key: "diag.font_license_twice",
+            en: "font.licenses has two entries for '{0}'.",
+            ja: "font.licenses に '{0}' の項目が2つあります。",
+        },
+        Entry {
+            key: "diag.font_license_choice",
+            en: "{0} needs either a file or \"notNeeded\": true, and not both.",
+            ja: "{0} には、file か \"notNeeded\": true のどちらか一方だけを書いてください。",
+        },
+        Entry {
+            key: "diag.font_license_ending",
+            en: "'{0}' cannot be handed on as a license. Use a .txt, .md or .pdf file.",
+            ja: "'{0}' はライセンスファイルとして添えられません。.txt、.md、.pdf のどれかにしてください。",
+        },
+        Entry {
+            key: "diag.font_license_unknown",
+            en: "No license was found for the font '{0}', so none is added to the export.",
+            ja: "フォント '{0}' のライセンスが見つからないため、書き出しに添えられません。",
+        },
+        Entry {
+            key: "diag.font_license_not_found",
+            en: "The license file '{0}' chosen for the font '{1}' is missing or cannot be used.",
+            ja: "フォント '{1}' に選んだライセンスファイル '{0}' がないか、使えません。",
+        },
+        Entry {
+            key: "diag.font_license.fix",
+            en: "Name its license file in font.licenses, or set notNeeded for a font that needs none, such as your own.",
+            ja: "font.licenses にライセンスファイルを書くか、自作など添付がいらないフォントなら notNeeded を true にしてください。",
+        },
+        Entry {
+            key: "diag.font_part_twice",
+            en: "font.parts names a font for '{0}' twice; each group of characters can come from one font only.",
+            ja: "font.parts に '{0}' のフォントが2つあります。1種類の文字に使えるフォントは1つです。",
+        },
+        Entry {
+            key: "diag.font_mix_too_many",
+            en: "The combined fonts have {0} glyphs; one font can hold 65,535.",
+            ja: "組み合わせた文字が多すぎて、1つのフォントに入りません（{0} 字形。上限は 65,535）。",
+        },
+        Entry {
+            key: "diag.font_mix_too_many.fix",
+            en: "Take fewer groups of characters from other fonts, starting with \"missing\".",
+            ja: "「元のフォントにない文字」などの組み合わせを減らしてください。",
+        },
+        Entry {
+            key: "diag.font_mix_bad_glyph",
+            en: "A character of '{0}' is too large to fit into the font.",
+            ja: "'{0}' の文字が大きすぎて、フォントに入りません。",
+        },
+        Entry {
+            key: "diag.font_mix_bad_glyph.fix",
+            en: "Lower the size of that font.",
+            ja: "そのフォントの大きさを小さくしてください。",
+        },
+        Entry {
+            key: "diag.font_mix_failed",
+            en: "The fonts could not be combined ('{0}' table).",
+            ja: "フォントを組み合わせられませんでした（'{0}' テーブル）。",
+        },
+        Entry {
+            key: "diag.output_font_lacks",
+            en: "The font chosen for rule '{1}' does not have '{0}'; the project's font supplies them.",
+            ja: "「{0}」は選んだ書体にないため、元のフォントで表示します（ルール '{1}'）。",
         },
         Entry {
             key: "diag.schema_v5_words",

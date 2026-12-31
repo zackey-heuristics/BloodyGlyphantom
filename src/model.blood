@@ -1,7 +1,7 @@
 namespace bglyph.model
 
 /// Newest `schemaVersion` this build reads and writes.
-pub const MAX_SCHEMA_VERSION: u64 = 5
+pub const MAX_SCHEMA_VERSION: u64 = 6
 
 @derive(Copy, Eq, Show)
 pub enum Severity {
@@ -240,6 +240,8 @@ pub struct Rule {
     pub input: str
     pub also_inputs: Vec<AlsoInput> = []
     pub output: RuleOutput
+    /// Font file a text or URL is drawn with instead of the project's font.
+    pub output_font: Option<str> = .None
     pub extra_json: Vec<(str, str)>
 }
 
@@ -283,10 +285,84 @@ pub fn word_of_field(field: str) -> u64 {
     n + 1
 }
 
+/// The font file the rule's output is drawn with, if it has its own. Pictures and QR codes have no letters.
+pub fn Rule.own_font(r: view Rule) -> Option<str> {
+    match r.output {
+        .Text { .. } | .Url { .. } => r.output_font.clone(),
+        .Image { .. } | .Qr { .. } => .None,
+    }
+}
+
+/// The characters one font of a mixed font supplies.
+@derive(Copy, Eq, Show)
+pub enum CharGroup {
+    Latin
+    Kana
+    Kanji
+    Symbols
+    /// Whatever the base font does not have.
+    Missing
+}
+
+pub const CHAR_GROUPS: [CharGroup; 5] = [.Latin, .Kana, .Kanji, .Symbols, .Missing]
+
+pub fn CharGroup.as_str(g: CharGroup) -> str {
+    match g {
+        .Latin => "latin",
+        .Kana => "kana",
+        .Kanji => "kanji",
+        .Symbols => "symbols",
+        .Missing => "missing",
+    }
+}
+
+pub fn CharGroup.parse(s: str) -> Option<CharGroup> {
+    for g in CHAR_GROUPS {
+        if g.as_str() == s { return .Some(g) }
+    }
+    .None
+}
+
+/// Takes one group of characters from another font than the base font.
+@derive(Eq, Show)
+pub struct FontPart {
+    pub characters: CharGroup
+    pub font: str
+    /// Size compared with the base font. Omitted, `1`.
+    pub scale: Option<FiniteF64> = .None
+    /// How far the characters are moved up. Omitted, not at all.
+    pub shift_em: Option<FiniteF64> = .None
+    pub extra_json: Vec<(str, str)> = []
+}
+
+/// What was decided about the license of one font, for which nothing could be found or for which another
+/// file is wanted.
+@derive(Eq, Show)
+pub struct FontLicense {
+    pub font: str
+    /// The file to hand on with the exported font. `.None`: this font needs none.
+    pub file: Option<str> = .None
+    pub extra_json: Vec<(str, str)> = []
+}
+
+pub const MIN_PART_SCALE: f64 = 0.5
+pub const MAX_PART_SCALE: f64 = 2.0
+pub const MAX_PART_SHIFT_EM: f64 = 0.5
+
+pub fn FontPart.scale_or_default(p: view FontPart) -> f64 {
+    if p.scale is .Some(v) { v.val() } else { 1.0 }
+}
+
+pub fn FontPart.shift_or_default(p: view FontPart) -> f64 {
+    if p.shift_em is .Some(v) { v.val() } else { 0.0 }
+}
+
 @derive(Eq, Show)
 pub struct FontConfig {
     pub family: str
     pub base: str
+    pub parts: Vec<FontPart> = []
+    pub licenses: Vec<FontLicense> = []
     pub extra_json: Vec<(str, str)>
 }
 
@@ -1188,10 +1264,165 @@ pub fn parse_rule_value_for_schema(
     } else {
         []
     }
-    let extras = collect_unknown_fields(val, ["id", "enabled", "input", "alsoInputs", "output"])
-    let rule = Rule { id, enabled, input, also_inputs, output, extra_json: move extras }
+    let output_font: Option<str> = if val.get_view("outputFont") is .Some(fv) {
+        parse_output_font(fv, "$idx_label.outputFont", id.clone(), schema_version, lang)?
+    } else {
+        .None
+    }
+    let extras = collect_unknown_fields(val, ["id", "enabled", "input", "alsoInputs", "output", "outputFont"])
+    let rule = Rule { id, enabled, input, also_inputs, output, output_font, extra_json: move extras }
     check_also_inputs(rule, also_field, lang)?
     .Ok(rule)
+}
+
+/// Reads `outputFont`. `null` and an empty text mean the project's font.
+pub fn parse_output_font(
+    val: view std.json.Value,
+    field: str,
+    rule_id: str,
+    schema_version: u64,
+    lang: bglyph.i18n.Lang,
+) -> Result<Option<str>, Diagnostic> {
+    if schema_version < 6 {
+        return .Err(fonts_need_v6(field, rule_id, schema_version, lang))
+    }
+    if val.is_null() { return .Ok(.None) }
+    let .Some(path) = val.as_str() else {
+        return .Err(err_diag("INVALID_SCHEMA", rule_id, field.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [field.clone(), "expected string"])))
+    }
+    .Ok(if path.is_empty() { .None } else { .Some(path) })
+}
+
+priv fn fonts_need_v6(field: str, rule_id: str, schema_version: u64, lang: bglyph.i18n.Lang) -> Diagnostic {
+    Diagnostic {
+        severity: .Error,
+        code: "SCHEMA_FONT_MIX_REQUIRES_V6",
+        rule_id: rule_id.clone(),
+        field: field.clone(),
+        message: bglyph.i18n.fmt(lang, "diag.schema_v6_fonts", ["$schema_version", field.clone()]),
+        suggestion: bglyph.i18n.tr(lang, "diag.schema_v6_fonts.fix"),
+    }
+}
+
+/// Reads `font.parts`.
+priv fn parse_font_parts(val: view std.json.Value, schema_version: u64, lang: bglyph.i18n.Lang) -> Result<Vec<FontPart>, Diagnostic> {
+    let field = "font.parts"
+    if schema_version < 6 {
+        return .Err(fonts_need_v6(field, "", schema_version, lang))
+    }
+    if !val.is_array() {
+        return .Err(err_diag("INVALID_SCHEMA", "", field.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [field, "expected array of objects"])))
+    }
+    let out: Vec<FontPart> = Vec.with_capacity(val.len())
+    for i in 0..val.len() {
+        let .Some(item) = val.at_view(i) else { continue }
+        let label = "$field[$i]"
+        if !item.is_object() {
+            return .Err(err_diag("INVALID_SCHEMA", "", label.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [label, "expected object"])))
+        }
+        check_no_duplicate_object_keys(item, label.clone(), lang)?
+        for key in ["characters", "font"] {
+            if item.get_view(key).is_none() {
+                return .Err(err_diag("MISSING_FIELD", "", "$label.$key", bglyph.i18n.fmt(lang, "err.missing_arg", ["$label.$key"])))
+            }
+        }
+        let wanted: Option<str> = if item.get_view("characters") is .Some(cv) { cv.as_str() } else { .None }
+        let .Some(characters) = CharGroup.parse(wanted ?? "") else {
+            let names: Vec<str> = []
+            for g in CHAR_GROUPS { names.push(g.as_str()) }
+            return .Err(err_diag("INVALID_FONT_PART", "", "$label.characters", bglyph.i18n.fmt(lang, "err.json_parse", ["$label.characters", "expected one of ${std.text.join(names, ", ")}"])))
+        }
+        for p in out {
+            if p.characters == characters {
+                return .Err(err_diag("INVALID_FONT_PART", "", "$label.characters", bglyph.i18n.fmt(lang, "diag.font_part_twice", [characters.as_str()])))
+            }
+        }
+        let path: Option<str> = if item.get_view("font") is .Some(fv) { fv.as_str() } else { .None }
+        let .Some(font) = path else {
+            return .Err(err_diag("INVALID_SCHEMA", "", "$label.font", bglyph.i18n.fmt(lang, "err.json_parse", ["$label.font", "expected string"])))
+        }
+        out.push(FontPart {
+            characters,
+            font,
+            scale: parse_part_number(item, "scale", label, MIN_PART_SCALE, MAX_PART_SCALE, lang)?,
+            shift_em: parse_part_number(item, "shiftEm", label, -MAX_PART_SHIFT_EM, MAX_PART_SHIFT_EM, lang)?,
+            extra_json: collect_unknown_fields(item, ["characters", "font", "scale", "shiftEm"]),
+        })
+    }
+    .Ok(out)
+}
+
+/// Whether a file can be a license: a text, or a file without an ending, such as `LICENSE`.
+pub fn is_license_file_name(path: str) -> bool {
+    let parts = std.text.split(std.text.ascii_lower_str(path), "/")
+    let name = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    if name.is_empty() { return false }
+    !name.contains(".") || name.ends_with(".txt") || name.ends_with(".md") || name.ends_with(".pdf")
+}
+
+/// Reads `font.licenses`.
+priv fn parse_font_licenses(val: view std.json.Value, schema_version: u64, lang: bglyph.i18n.Lang) -> Result<Vec<FontLicense>, Diagnostic> {
+    let field = "font.licenses"
+    if schema_version < 6 {
+        return .Err(fonts_need_v6(field, "", schema_version, lang))
+    }
+    if !val.is_array() {
+        return .Err(err_diag("INVALID_SCHEMA", "", field.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [field, "expected array of objects"])))
+    }
+    let out: Vec<FontLicense> = Vec.with_capacity(val.len())
+    for i in 0..val.len() {
+        let .Some(item) = val.at_view(i) else { continue }
+        let label = "$field[$i]"
+        if !item.is_object() {
+            return .Err(err_diag("INVALID_SCHEMA", "", label.clone(), bglyph.i18n.fmt(lang, "err.json_parse", [label, "expected object"])))
+        }
+        check_no_duplicate_object_keys(item, label.clone(), lang)?
+        if item.get_view("font").is_none() {
+            return .Err(err_diag("MISSING_FIELD", "", "$label.font", bglyph.i18n.fmt(lang, "err.missing_arg", ["$label.font"])))
+        }
+        let path: Option<str> = if item.get_view("font") is .Some(fv) { fv.as_str() } else { .None }
+        let .Some(font) = path else {
+            return .Err(err_diag("INVALID_SCHEMA", "", "$label.font", bglyph.i18n.fmt(lang, "err.json_parse", ["$label.font", "expected string"])))
+        }
+        for one in out {
+            if one.font == font {
+                return .Err(err_diag("INVALID_FONT_LICENSE", "", "$label.font", bglyph.i18n.fmt(lang, "diag.font_license_twice", [font.clone()])))
+            }
+        }
+        let file: Option<str> = if item.get_view("file") is .Some(v) {
+            let .Some(name) = v.as_str() else {
+                return .Err(err_diag("INVALID_SCHEMA", "", "$label.file", bglyph.i18n.fmt(lang, "err.json_parse", ["$label.file", "expected string"])))
+            }
+            if !is_license_file_name(name) {
+                return .Err(err_diag("INVALID_FONT_LICENSE", "", "$label.file", bglyph.i18n.fmt(lang, "diag.font_license_ending", [name])))
+            }
+            .Some(name)
+        } else {
+            .None
+        }
+        let not_needed = if item.get_view("notNeeded") is .Some(v) { v.as_bool() ?? false } else { false }
+        if file.is_some() == not_needed {
+            return .Err(err_diag("INVALID_FONT_LICENSE", "", label.clone(), bglyph.i18n.fmt(lang, "diag.font_license_choice", [label])))
+        }
+        out.push(FontLicense { font, file, extra_json: collect_unknown_fields(item, ["font", "file", "notNeeded"]) })
+    }
+    .Ok(out)
+}
+
+priv fn parse_part_number(
+    item: view std.json.Value,
+    key: str,
+    label: str,
+    lowest: f64,
+    highest: f64,
+    lang: bglyph.i18n.Lang,
+) -> Result<Option<FiniteF64>, Diagnostic> {
+    let .Some(v) = item.get_view(key) else { return .Ok(.None) }
+    let n = v.as_f64() ?? std.f64.NAN
+    if !(n >= lowest && n <= highest) {
+        return .Err(err_diag("INVALID_FONT_PART", "", "$label.$key", bglyph.i18n.fmt(lang, "err.json_parse", ["$label.$key", "expected number from $lowest to $highest"])))
+    }
+    .Ok(.Some(FiniteF64.from_f64(n)))
 }
 
 pub fn parse_rule_value(val: view std.json.Value, idx_label: str, lang: bglyph.i18n.Lang) -> Result<Rule, Diagnostic> {
@@ -1447,7 +1678,9 @@ pub fn parse_project_json_with_max_schema(
             suggestion: "",
         })
     }
-    let font_extras = collect_unknown_fields(font_v, ["family", "base"])
+    let parts: Vec<FontPart> = if font_v.get_view("parts") is .Some(pv) { parse_font_parts(pv, sv_u64, lang)? } else { [] }
+    let licenses: Vec<FontLicense> = if font_v.get_view("licenses") is .Some(lv) { parse_font_licenses(lv, sv_u64, lang)? } else { [] }
+    let font_extras = collect_unknown_fields(font_v, ["family", "base", "parts", "licenses"])
 
     let .Some(rules_v) = root.get_view("rules") else {
         return .Err(Diagnostic {
@@ -1514,7 +1747,7 @@ pub fn parse_project_json_with_max_schema(
     let proj_extras = collect_unknown_fields(root, ["schemaVersion", "font", "rules", "attachments"])
     .Ok(Project {
         schema_version: sv_u64,
-        font: FontConfig { family, base, extra_json: move font_extras },
+        font: FontConfig { family, base, parts, licenses, extra_json: move font_extras },
         rules: move rules,
         attachments: move attachments,
         extra_json: move proj_extras,
@@ -1692,6 +1925,7 @@ pub fn write_rule_json(mut w: std.json.Writer, r: view Rule) {
         }
         w.key("output")
         write_rule_output_json(mut w, r.output)
+        if r.output_font is .Some(path) { w.field_str("outputFont", path) }
         for ex in r.extra_json {
             let _ = try w.field_raw(ex.0, ex.1)
         }
@@ -1712,9 +1946,10 @@ pub fn rule_output_schema_version(o: view RuleOutput) -> u64 {
     if comp is .Overlay { algorithm: .Some(_), .. } { 4 } else { 3 }
 }
 
-/// Oldest `schemaVersion` that can store the rule: `5` when it has several words, otherwise what its
-/// output needs.
+/// Oldest `schemaVersion` that can store the rule: `6` when it has its own font, `5` when it has
+/// several words, otherwise what its output needs.
 pub fn rule_schema_version(r: view Rule) -> u64 {
+    if r.output_font.is_some() { return 6 }
     if r.also_inputs.is_empty() { rule_output_schema_version(r.output) } else { 5 }
 }
 
@@ -1728,12 +1963,12 @@ pub fn rules_schema_version(rules: [Rule]) -> u64 {
 }
 
 /// The `schemaVersion` a project is saved with: never lower than the version it was loaded with, and
-/// raised only as far as its rules (see `rule_schema_version`) and protected attachments
-/// (`2`) need.
+/// raised only as far as its rules (see `rule_schema_version`), a mixed font or a decision about a font's
+/// license (`6`), and protected attachments (`2`) need.
 pub fn effective_project_schema_version(proj: view Project) -> u64 {
     let v = std.num.max<u64>(
         std.num.clamp<u64>(proj.schema_version, 1, MAX_SCHEMA_VERSION),
-        rules_schema_version(proj.rules),
+        if proj.font.parts.is_empty() && proj.font.licenses.is_empty() { rules_schema_version(proj.rules) } else { 6 },
     )
     if v < 2 && project_has_protected_attachments(proj) { 2 } else { v }
 }
@@ -1778,6 +2013,75 @@ pub fn write_attachment_json(mut w: std.json.Writer, a: view ProjectAttachment) 
     write_attachment_json_for_schema(mut w, a, sv)
 }
 
+/// Writes the `font.parts` array.
+pub fn write_font_parts_json(mut w: std.json.Writer, parts: [FontPart]) {
+    w.array { mut w =>
+        for p in parts {
+            w.object { mut w =>
+                w.field_str("characters", p.characters.as_str())
+                w.field_str("font", p.font)
+                if p.scale is .Some(v) {
+                    w.key("scale")
+                    write_clean_json_num(mut w, v)
+                }
+                if p.shift_em is .Some(v) {
+                    w.key("shiftEm")
+                    write_clean_json_num(mut w, v)
+                }
+                for ex in p.extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            }
+        }
+    }
+}
+
+priv fn write_font_licenses_json(mut w: std.json.Writer, licenses: [FontLicense]) {
+    w.array { mut w =>
+        for l in licenses {
+            w.object { mut w =>
+                w.field_str("font", l.font)
+                if l.file is .Some(path) {
+                    w.field_str("file", path)
+                } else {
+                    w.field_bool("notNeeded", true)
+                }
+                for ex in l.extra_json {
+                    let _ = try w.field_raw(ex.0, ex.1)
+                }
+            }
+        }
+    }
+}
+
+/// Forgets decisions about fonts that the project no longer uses.
+pub fn drop_unused_licenses(mut proj: Project) {
+    if proj.font.licenses.is_empty() { return }
+    let used = extra_font_paths(proj, false)
+    used.push(proj.font.base.clone())
+    let kept: Vec<FontLicense> = []
+    for l in proj.font.licenses {
+        if used.contains(l.font) { kept.push(l.clone()) }
+    }
+    proj.font.licenses = kept
+}
+
+/// The font files a project uses besides its base font, each once: those of `font.parts`, then those of
+/// single rules. With `only_enabled`, switched-off rules do not count.
+pub fn extra_font_paths(proj: view Project, only_enabled: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in proj.font.parts {
+        if !out.contains(p.font) { out.push(p.font.clone()) }
+    }
+    for r in proj.rules {
+        if only_enabled && !r.enabled { continue }
+        if r.own_font() is .Some(path) {
+            if !out.contains(path) { out.push(path) }
+        }
+    }
+    out
+}
+
 pub fn encode_project_compact(proj: view Project) -> str {
     let eff_sv = effective_project_schema_version(proj)
     let w = std.json.Writer.new()
@@ -1787,6 +2091,14 @@ pub fn encode_project_compact(proj: view Project) -> str {
         w.object { mut w =>
             w.field_str("family", proj.font.family)
             w.field_str("base", proj.font.base)
+            if !proj.font.parts.is_empty() {
+                w.key("parts")
+                write_font_parts_json(mut w, proj.font.parts)
+            }
+            if !proj.font.licenses.is_empty() {
+                w.key("licenses")
+                write_font_licenses_json(mut w, proj.font.licenses)
+            }
             for ex in proj.font.extra_json {
                 let _ = try w.field_raw(ex.0, ex.1)
             }
@@ -1852,7 +2164,7 @@ priv fn hash_asset_into(mut h: std.hash.Blake3, label: str, rel_path: str, proje
 }
 
 /// Computes a deterministic revision identifier (`rev1_<32-hex>`) covering both canonicalized
-/// `project.json` fields and the exact byte contents of every referenced asset (`font.base` and
+/// `project.json` fields and the exact byte contents of every referenced asset (the fonts and
 /// every rule's `image.path`), detecting in-place asset replacements under the same filename.
 pub fn compute_project_revision(project_dir: str, proj: view Project) -> str needs { std.sys.Fs } {
     let h = std.hash.Blake3.new()
@@ -1862,6 +2174,12 @@ pub fn compute_project_revision(project_dir: str, proj: view Project) -> str nee
     h.update(b"\n")
 
     hash_asset_into(mut h, "font.base", proj.font.base, project_dir)
+    for path in extra_font_paths(proj, false) {
+        hash_asset_into(mut h, "font", path, project_dir)
+    }
+    for l in proj.font.licenses {
+        if l.file is .Some(path) { hash_asset_into(mut h, "license", path, project_dir) }
+    }
     for r in proj.rules {
         if r.output is .Image { path, .. } {
             hash_asset_into(mut h, "rule:${r.id}", path, project_dir)

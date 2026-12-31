@@ -1,0 +1,506 @@
+/// Finds the license that goes along with each font of a project: a file somebody chose, one that lies
+/// beside the font, or the full SIL Open Font License when the font says that it is under it.
+namespace bglyph.font_license
+
+/// What a font says about itself and its license.
+@derive(Eq, Show)
+pub struct FontNote {
+    pub path: str
+    pub family: str
+    pub subfamily: str
+    pub copyright: str
+    pub license_description: str
+    pub license_url: str
+}
+
+pub fn note_of(path: str, meta: view bglyph.ttf_core.FontLicenseMetadata) -> FontNote {
+    FontNote {
+        path: path.clone(),
+        family: meta.family.clone(),
+        subfamily: meta.subfamily.clone(),
+        copyright: meta.copyright.clone(),
+        license_description: meta.license_description.clone(),
+        license_url: meta.license_url.clone(),
+    }
+}
+
+/// A license file that lies beside a font.
+@derive(Eq, Show)
+pub struct FoundFile {
+    /// Its name, without the name of the font that may stand before it.
+    pub name: str
+    pub path: str
+    pub digest_hex: str
+}
+
+@derive(Eq, Show)
+pub struct FontFacts {
+    pub note: FontNote
+    pub beside: Vec<FoundFile>
+    pub says_ofl: bool
+}
+
+/// What the fonts and the files around them say, as opposed to what was decided in `font.licenses`.
+@derive(Eq, Show)
+pub struct LicenseFacts {
+    /// The base font, then the others.
+    pub fonts: Vec<FontFacts> = []
+    /// Chosen files that are not there or cannot go along.
+    pub missing: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum LicenseSource {
+    Chosen { path: str }
+    ChosenMissing { path: str }
+    NotNeeded
+    Beside { names: Vec<str> }
+    FullOfl
+    /// Nothing was found, and nothing was decided.
+    Unknown
+}
+
+pub fn LicenseSource.as_str(s: view LicenseSource) -> str {
+    match s {
+        .Chosen { .. } => "chosen",
+        .ChosenMissing { .. } => "chosenMissing",
+        .NotNeeded => "notNeeded",
+        .Beside { .. } => "beside",
+        .FullOfl => "ofl",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(Eq, Show)
+pub enum FileContents {
+    OnDisk { path: str }
+    /// The full SIL Open Font License with the copyright notice of this font.
+    Ofl { note: FontNote }
+}
+
+/// A license file that is written beside the exported font.
+@derive(Eq, Show)
+pub struct PlannedFile {
+    pub name: str
+    pub contents: FileContents
+    /// The fonts it is for.
+    pub fonts: Vec<str>
+}
+
+/// The file in which the export lists all fonts.
+pub const NOTICE_NAME: str = "FONT_LICENSE_NOTICE.txt"
+
+/// The largest license file that is handed on.
+pub const MAX_FILE_BYTES: u64 = 10485760
+
+/// Names under which fonts come with their license.
+pub const FILE_NAMES: [str; 4] = ["OFL.txt", "LICENSE.txt", "LICENSE", "FONT_LICENSE.txt"]
+
+/// Words of copyright notices that do not tell whose they are.
+const COMMON_WORDS: str = " copyright project authors author reserved rights font fonts name names with http https github google googlefonts typeface license licensed under this software open from "
+
+/// The file name of a font without its folder and ending. A license that belongs to just this font is
+/// kept beside it as `<stem>-OFL.txt` and the like.
+pub fn font_file_stem(rel_path: str) -> str {
+    let name = last_part(rel_path)
+    if !name.ends_with(".ttf") && !name.ends_with(".TTF") { return name }
+    let stem: view str = name[0..(name.len() - 4)]
+    stem.to_owned()
+}
+
+priv fn last_part(rel_path: str) -> str {
+    let parts = std.text.split(rel_path, "/")
+    if parts.is_empty() { rel_path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+/// Lower case, with single spaces between words.
+priv fn squeezed(text: str) -> str {
+    let out = ""
+    let gap = false
+    for ch in std.text.ascii_lower_str(text).chars() {
+        if ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t' {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
+/// Whether a font says that it is under the SIL Open Font License 1.1.
+priv fn says_ofl(note: view FontNote) -> bool {
+    let said = squeezed("${note.license_description} ${note.license_url}")
+    let named = said.contains("open font license") || said.contains("scripts.sil.org/ofl") || said.contains("openfontlicense.org")
+    named && !(said.contains("version 1.0") && !said.contains("1.1"))
+}
+
+priv fn has_year(line: str) -> bool {
+    let digits = ""
+    for ch in line.chars() {
+        let u: u32 = ch
+        if u >= 48 && u <= 57 {
+            digits.push_char(ch)
+        } else {
+            if digits.len() == 4 && (digits.starts_with("19") || digits.starts_with("20")) { return true }
+            digits = ""
+        }
+    }
+    digits.len() == 4 && (digits.starts_with("19") || digits.starts_with("20"))
+}
+
+/// The copyright notices of a license file. Ones without a year are left out: they belong to the wording
+/// of the license itself.
+priv fn copyright_lines(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let low = std.text.ascii_lower_str(line)
+        if (low.contains("copyright") || low.contains("(c)") || low.contains("©")) && has_year(low) { out.push(low) }
+    }
+    squeezed(std.text.join(out, " "))
+}
+
+/// The words that tell whose a copyright notice is.
+priv fn telling_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let count: u64 = 0
+    let only_digits = true
+    let wide = false
+    for ch in "$text ".chars() {
+        let u: u32 = ch
+        let digit = u >= 48 && u <= 57
+        if digit || (u >= 97 && u <= 122) || (u >= 0xC0 && u != 0x3000 && u != 0x3001 && u != 0x3002) {
+            word.push_char(ch)
+            count += 1
+            if !digit { only_digits = false }
+            if u >= 0x3000 { wide = true }
+            continue
+        }
+        if count >= (if wide { 2u64 } else { 4u64 }) && !only_digits && !COMMON_WORDS.contains(" $word ") && !out.contains(word) { out.push(word) }
+        word = ""
+        count = 0
+        only_digits = true
+        wide = false
+    }
+    out
+}
+
+/// Whether a license file is for this font, going by the copyright notices in it. `.None` when they do
+/// not tell.
+fn is_for_font(text: str, note: view FontNote) -> Option<bool> {
+    let owners = copyright_lines(text)
+    if owners.is_empty() { return .None }
+    let family = squeezed(note.family)
+    if !family.is_empty() && owners.contains(family) { return .Some(true) }
+    let own = squeezed(note.copyright)
+    if own.is_empty() { return .None }
+    if owners.contains(own) { return .Some(true) }
+    let known = telling_words(owners)
+    for w in telling_words(own) {
+        if known.contains(w) { return .None }
+    }
+    .Some(false)
+}
+
+priv fn folder_of(project_dir: str, rel_path: str) -> str {
+    let dir = bglyph.model.host_parent(bglyph.model.resolve_asset_path(project_dir, rel_path))
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// Which license files for a whole folder count for a font that they do not name.
+@derive(Copy, Eq, Show)
+enum Trust {
+    All
+    /// Only those that can be nothing but the license of a font.
+    ForFonts
+    None
+}
+
+fn trusted(name: str, trust: Trust) -> bool {
+    match trust {
+        .All => true,
+        .ForFonts => !name.starts_with("LICENSE"),
+        .None => false,
+    }
+}
+
+/// Whether a file can go along with the exported font. A link could lead to a private file outside the project.
+fn is_usable_file(path: str) -> bool needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    (st.kind is std.sys.FileKind.File) && st.len <= MAX_FILE_BYTES && !bglyph.platform.is_symlink_or_reparse(path)
+}
+
+/// The same for a file that was chosen, whose folders inside the project must not be links either.
+pub fn is_usable_choice(project_dir: str, rel_path: str) -> bool needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    if !bglyph.model.is_safe_relative_path(rel_path) { return false }
+    let folder = ""
+    let parts = std.text.split(rel_path, "/")
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() { break }
+        folder = if i == 0 { parts[i].clone() } else { "$folder/${parts[i]}" }
+        if bglyph.platform.is_symlink_or_reparse(bglyph.model.resolve_asset_path(project_dir, folder)) { return false }
+    }
+    is_usable_file(bglyph.model.resolve_asset_path(project_dir, rel_path))
+}
+
+/// The license files beside a font: those with its name in front, or else those for the whole folder.
+/// The latter do not count if they name somebody else, and `trust` says which count without telling.
+fn files_beside(folder: str, note: view FontNote, trust: Trust) -> Vec<FoundFile> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let stem = font_file_stem(note.path)
+    for own in [true, false] {
+        let out: Vec<FoundFile> = []
+        for name in FILE_NAMES {
+            let path = bglyph.model.host_join(folder, if own { "$stem-$name" } else { name.clone() })
+            if !is_usable_file(path) { continue }
+            let .Some(raw) = (try std.sys.Fs.read(path.clone())).ok() else { continue }
+            if !own {
+                let meant: Option<bool> = if (try std.text.from_utf8_slice(raw)).ok() is .Some(text) { is_for_font(text, note) } else { .None }
+                if meant == .Some(false) || (meant.is_none() && !trusted(name, trust)) { continue }
+            }
+            out.push(FoundFile { name: name.clone(), path, digest_hex: std.enc.hex_str(std.hash.blake3(raw)[0..16]) })
+        }
+        if !out.is_empty() { return out }
+    }
+    []
+}
+
+/// The license files beside a font that is about to be copied into a project.
+pub fn files_beside_new_font(full_path: str, note: view FontNote) -> Vec<FoundFile> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let folder = bglyph.model.host_parent(full_path)
+    if folder.is_empty() { return [] }
+    files_beside(folder, note, .ForFonts)
+}
+
+/// Looks at the fonts, of which `notes` has the base font first, and at the files around them.
+pub fn read_facts(project_dir: str, font: view bglyph.model.FontConfig, notes: [FontNote]) -> LicenseFacts needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let facts = LicenseFacts {}
+    let base_folder = folder_of(project_dir, font.base)
+    for i in 0..notes.len() {
+        let folder = folder_of(project_dir, notes[i].path)
+        // In the folder of the base font, a file that does not tell is the base font's
+        let trust: Trust = if i > 0 && folder == base_folder { .None } else { .All }
+        facts.fonts.push(FontFacts {
+            note: notes[i].clone(),
+            beside: files_beside(folder, notes[i], trust),
+            says_ofl: says_ofl(notes[i]),
+        })
+    }
+    for l in font.licenses {
+        let .Some(path) = l.file else { continue }
+        if !is_usable_choice(project_dir, path) { facts.missing.push(path.clone()) }
+    }
+    facts
+}
+
+/// Where the license of a font comes from. `.None` while nothing is known about the font.
+pub fn source_of(font: view bglyph.model.FontConfig, facts: view LicenseFacts, path: str) -> Option<LicenseSource> {
+    for l in font.licenses {
+        if l.font != path { continue }
+        let .Some(file) = l.file else { return .Some(.NotNeeded) }
+        return if facts.missing.contains(file) { .Some(.ChosenMissing { path: file.clone() }) } else { .Some(.Chosen { path: file.clone() }) }
+    }
+    for f in facts.fonts {
+        if f.note.path != path { continue }
+        if !f.beside.is_empty() {
+            let names: Vec<str> = []
+            for one in f.beside { names.push(one.name.clone()) }
+            return .Some(.Beside { names })
+        }
+        return .Some(if f.says_ofl { .FullOfl } else { .Unknown })
+    }
+    .None
+}
+
+/// The files to write beside the exported font. Those of the base font keep their names, and the others
+/// get the name of their font in front.
+pub fn plan_files(project_dir: str, font: view bglyph.model.FontConfig, facts: view LicenseFacts) -> Vec<PlannedFile> {
+    let out: Vec<PlannedFile> = []
+    let keys: Vec<str> = []
+    let done: Vec<str> = []
+    for i in 0..facts.fonts.len() {
+        let .Some(f) = facts.fonts.get_view(i) else { continue }
+        if done.contains(f.note.path) { continue }
+        done.push(f.note.path.clone())
+        let wanted: Vec<(str, str, FileContents)> = []
+        match source_of(font, facts, f.note.path) ?? .Unknown {
+            .Chosen { path } => {
+                let full = bglyph.model.resolve_asset_path(project_dir, path)
+                wanted.push((last_part(path), full.clone(), .OnDisk { path: full }))
+            },
+            .Beside { .. } => for one in f.beside {
+                wanted.push((one.name.clone(), one.digest_hex.clone(), .OnDisk { path: one.path.clone() }))
+            },
+            .FullOfl => wanted.push(("OFL.txt", "ofl:${f.note.copyright}", .Ofl { note: f.note.clone() })),
+            .NotNeeded | .ChosenMissing { .. } | .Unknown => {},
+        }
+        for (name, key, contents) in move wanted {
+            let known: Option<u64> = .None
+            for k in 0..keys.len() {
+                if keys[k] == key { known = .Some(k) }
+            }
+            if known is .Some(k) {
+                out[k].fonts.push(f.note.path.clone())
+                continue
+            }
+            out.push(PlannedFile {
+                name: free_name(name, font_file_stem(f.note.path), i == 0, out),
+                contents: move contents,
+                fonts: [f.note.path.clone()],
+            })
+            keys.push(key)
+        }
+    }
+    out
+}
+
+/// A name for a license file in the export folder that no other file there has.
+priv fn free_name(name: str, stem: str, of_base: bool, taken: [PlannedFile]) -> str {
+    let plain = if name == "LICENSE" && of_base { "BASE_FONT_LICENSE.txt" } else if name.contains(".") { name.clone() } else { "$name.txt" }
+    let long = if plain.starts_with("$stem-") { plain.clone() } else { "$stem-$plain" }
+    if of_base && !is_taken(plain, taken) { return plain }
+    if !is_taken(long, taken) { return long }
+    let n: u64 = 2
+    loop {
+        let next = "$stem-$n-$plain"
+        if !is_taken(next, taken) { return next }
+        n += 1
+    }
+}
+
+priv fn is_taken(name: str, taken: [PlannedFile]) -> bool {
+    // Some systems do not tell capital letters from small ones in file names
+    let low = std.text.ascii_lower_str(name)
+    if low == std.text.ascii_lower_str(NOTICE_NAME) { return true }
+    for t in taken {
+        if std.text.ascii_lower_str(t.name) == low { return true }
+    }
+    false
+}
+
+/// What to tell somebody who is about to hand on the font.
+pub fn license_warnings(font: view bglyph.model.FontConfig, facts: view LicenseFacts, lang: bglyph.i18n.Lang) -> Vec<bglyph.model.Diagnostic> {
+    let out: Vec<bglyph.model.Diagnostic> = []
+    let said: Vec<str> = []
+    for f in facts.fonts {
+        let path = f.note.path.clone()
+        if said.contains(path) { continue }
+        said.push(path.clone())
+        let (code, message) = match source_of(font, facts, path) ?? .Unknown {
+            .Unknown => ("FONT_LICENSE_UNKNOWN", bglyph.i18n.fmt(lang, "diag.font_license_unknown", [path])),
+            .ChosenMissing { path: file } => ("FONT_LICENSE_NOT_FOUND", bglyph.i18n.fmt(lang, "diag.font_license_not_found", [file, path])),
+            .Chosen { .. } | .NotNeeded | .Beside { .. } | .FullOfl => continue,
+        }
+        out.push(bglyph.model.Diagnostic {
+            severity: .Warning,
+            code,
+            rule_id: "",
+            field: "font.licenses",
+            message,
+            suggestion: bglyph.i18n.tr(lang, "diag.font_license.fix"),
+        })
+    }
+    out
+}
+
+/// The full SIL Open Font License for a font.
+pub fn full_ofl(note: view FontNote) -> str {
+    let owner = note.copyright.trim()
+    let first = if owner.is_empty() { "${note.family}: the font has no copyright notice." } else { owner.replace("\r\n", "\n").replace("\r", "\n") }
+    "$first\n\n${OFL_TEXT.replace("\r\n", "\n").trim()}\n"
+}
+
+const OFL_TEXT: str = """
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+"""

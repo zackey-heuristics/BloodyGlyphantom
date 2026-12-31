@@ -1,0 +1,379 @@
+/// One font made of several: fonts for groups of characters, and a font for the output of one word.
+namespace bglyph.gui
+
+const MIXED: str = "{\"schemaVersion\":6,\"font\":{\"family\":\"Mix\",\"base\":\"assets/base.ttf\",\"parts\":[{\"characters\":\"latin\",\"font\":\"assets/latin.ttf\",\"scale\":1.2,\"shiftEm\":-0.05,\"note\":\"x\"},{\"characters\":\"missing\",\"font\":\"assets/rest.ttf\"}]},\"rules\":[{\"id\":\"r\",\"enabled\":true,\"input\":\"AB\",\"outputFont\":\"assets/bold.ttf\",\"output\":{\"type\":\"text\",\"value\":\"CD\"}}]}"
+
+/// A font whose characters are blocks of the given width and height, so that a glyph tells where it is from.
+priv fn block_font(name: str, upem: u16, chars: str, width: i16, height: i16) -> Vec<u8> {
+    let made: Vec<bglyph.ttf_minimal.SyntheticChar> = []
+    for ch in chars.chars() {
+        made.push(bglyph.ttf_minimal.SyntheticChar {
+            codepoint: ch,
+            outline: bglyph.contour.rect_outline(0, 0, width, height, width.to_u16()),
+        })
+    }
+    let up = (upem.to_i32() * 85 / 100).to_i16()
+    let down = (upem.to_i32() * -15 / 100).to_i16()
+    match (try bglyph.ttf_minimal.build_synthetic_ttf(name, "$name-Regular", upem, up, down, made, [], [], [], [])) {
+        .Ok(b) => b,
+        .Err(e) => {
+            assert "$e" == "a font"
+            []
+        },
+    }
+}
+
+priv fn parsed_font(bytes: [u8]) -> Option<bglyph.ttf_core.ParsedBaseFont> {
+    (try bglyph.ttf_core.parse_base_ttf(bytes)).ok()
+}
+
+/// Width and glyph number of a character.
+priv fn glyph_at(f: view bglyph.ttf_core.ParsedBaseFont, one: str) -> (u16, u16) {
+    let gid = 0u16
+    for ch in one.chars() { gid = (try f.cmap.get(ch)).ok() ?? 0u16 }
+    (f.h_advances[gid.to_u64()], gid)
+}
+
+/// Bytes of a glyph's drawing.
+priv fn drawing_len(f: view bglyph.ttf_core.ParsedBaseFont, gid: u16) -> u32 {
+    f.loca_offsets[gid.to_u64() + 1] - f.loca_offsets[gid.to_u64()]
+}
+
+priv fn part(characters: bglyph.model.CharGroup, font: str, scale: f64, shift: f64) -> bglyph.model.FontPart {
+    bglyph.model.FontPart {
+        characters,
+        font: font.clone(),
+        scale: .Some(bglyph.model.FiniteF64.from_f64(scale)),
+        shift_em: .Some(bglyph.model.FiniteF64.from_f64(shift)),
+    }
+}
+
+/// A project folder with small fonts: a base font, one with other shapes for some of its characters and
+/// one more, each beside its own license.
+priv fn font_folder(dir: str) needs { std.sys.Fs } {
+    let assets = bglyph.model.host_join(dir.clone(), "assets")
+    assert (try std.sys.Fs.make_dir_all(assets.clone())).is_ok()
+    let files: Vec<(str, Vec<u8>)> = [
+        ("base.ttf", block_font("Base", 1000, "ABCDEFGHXあ漢！■ ", 600, 700)),
+        ("latin.ttf", block_font("Latin", 2000, "ABCDEFGHX", 1000, 900)),
+        ("bold.ttf", block_font("Bold", 1000, "CDEFGH", 900, 800)),
+        ("latin-OFL.txt", std.bytes.of_str("Latin license")),
+        ("bold-OFL.txt", std.bytes.of_str("Bold license")),
+        ("OFL.txt", std.bytes.of_str("Base license")),
+    ]
+    for (name, bytes) in files {
+        assert (try std.sys.Fs.write_atomic(bglyph.model.host_join(assets, name), bytes)).is_ok()
+    }
+}
+
+test "fonts for groups of characters and for one word are read, kept and written, and raise the version only then" {
+    let p = parsed(MIXED)
+    assert p.font.parts.len() == 2 && p.font.parts[0].characters == .Latin && p.font.parts[1].characters == .Missing
+    assert p.font.parts[0].scale_or_default() == 1.2 && p.font.parts[0].shift_or_default() == -0.05
+    assert p.font.parts[1].scale_or_default() == 1.0 && p.font.parts[1].shift_or_default() == 0.0
+    assert p.rules[0].own_font() == .Some("assets/bold.ttf")
+    let text = bglyph.model.encode_project_compact(p)
+    assert text.contains("\"note\":\"x\"")
+    assert parsed(text) == p
+
+    // Only what is used asks for the new version
+    let plain = p.clone()
+    plain.schema_version = 1
+    plain.font.parts = []
+    plain.rules[0].output_font = .None
+    let old = bglyph.model.encode_project_compact(plain)
+    assert old.contains("\"schemaVersion\":1") && !old.contains("parts") && !old.contains("outputFont")
+    let one = plain.clone()
+    one.rules[0].output_font = .Some("assets/bold.ttf")
+    assert bglyph.model.encode_project_compact(one).contains("\"schemaVersion\":6")
+
+    // A picture has no letters, so its font does not count
+    let picture = parsed(MIXED.replace("{\"type\":\"text\",\"value\":\"CD\"}", "{\"type\":\"qr\",\"value\":\"CD\"}"))
+    assert picture.rules[0].own_font().is_none()
+
+    let bad: Vec<(str, str, str, str)> = [
+        ("\"schemaVersion\":6", "\"schemaVersion\":5", "SCHEMA_FONT_MIX_REQUIRES_V6", "font.parts"),
+        ("\"missing\"", "\"latin\"", "INVALID_FONT_PART", "font.parts[1].characters"),
+        ("\"missing\"", "\"greek\"", "INVALID_FONT_PART", "font.parts[1].characters"),
+        ("1.2", "2.5", "INVALID_FONT_PART", "font.parts[0].scale"),
+        ("-0.05", "0.6", "INVALID_FONT_PART", "font.parts[0].shiftEm"),
+        ("-0.05", "\"up\"", "INVALID_FONT_PART", "font.parts[0].shiftEm"),
+        (",\"font\":\"assets/rest.ttf\"", "", "MISSING_FIELD", "font.parts[1].font"),
+    ]
+    for (from, to, code, field) in bad {
+        let (got, at, _) = refusal(MIXED.replace(from, to))
+        assert got == code && at == field
+    }
+}
+
+test "every character belongs to the group a reader would look for it in" {
+    let groups: [(str, bglyph.model.CharGroup); 4] = [
+        ("Az09 é&０Ａ", .Latin),
+        ("あんアヴーｱ", .Kana),
+        ("漢々〇", .Kanji),
+        ("、。「」！（）…→★©¥￥", .Symbols),
+    ]
+    for (chars, group) in groups {
+        for ch in chars.chars() { assert bglyph.font_mix.group_of(ch) == .Some(group) && ch > 0 }
+    }
+    for cp in [0x07u32, 0x7Fu32, 0x3B1u32, 0xE000u32] { assert bglyph.font_mix.group_of(cp).is_none() }
+}
+
+test "mixing replaces the characters of a group, fills in missing ones and drops shapes nobody can reach" {
+    let .Some(base) = parsed_font(block_font("Base", 1000, "ABあ漢！", 600, 700)) else { assert false; return }
+    let fonts: Map<str, bglyph.ttf_core.ParsedBaseFont> = Map.new()
+    let .Some(latin) = parsed_font(block_font("Latin", 2000, "ACあ", 1000, 900)) else { assert false; return }
+    let .Some(rest) = parsed_font(block_font("Rest", 1000, "ABC漢字α", 300, 200)) else { assert false; return }
+    fonts.insert("latin.ttf", move latin)
+    fonts.insert("rest.ttf", move rest)
+
+    let parts = [part(.Latin, "latin.ttf", 1.5, 0.1), part(.Missing, "rest.ttf", 1.0, 0.0)]
+    let mixed = bglyph.font_mix.mix_fonts(base, parts, fonts, "Latin by someone")?
+    assert mixed.supplied == [2, 2]
+    let .Some(out) = parsed_font(mixed.bytes) else { assert false; return }
+    // 1000 of 2000 units is half an em, one and a half times as wide: 750 of 1000
+    assert glyph_at(out, "A").0 == 750 && glyph_at(out, "C").0 == 750
+    // The added font has no B and is not asked for kana
+    assert glyph_at(out, "B") == glyph_at(base, "B") && glyph_at(out, "あ") == glyph_at(base, "あ")
+    // Only what neither the base font nor the added one has comes from the last font
+    assert glyph_at(out, "字").0 == 300 && glyph_at(out, "α").0 == 300
+    assert glyph_at(out, "漢") == glyph_at(base, "漢") && glyph_at(out, "！") == glyph_at(base, "！")
+    assert out.cmap.len() == 8
+    // The old A cannot be typed any more, so its drawing is gone while its number stays
+    let old_a = glyph_at(base, "A").1
+    assert drawing_len(base, old_a) > 0 && drawing_len(out, old_a) == 0
+    assert drawing_len(out, glyph_at(out, "A").1) > 0
+    assert out.metadata.copyright.contains("Latin by someone")
+
+    // A block of 900 of 2000 units, enlarged and moved up by a tenth of an em
+    let glyf_at = out.loca_offsets[glyph_at(out, "A").1.to_u64()].to_u64()
+    for t in out.tables {
+        if t.tag != b"glyf" { continue }
+        let low = t.data[glyf_at + 4].to_u64() * 256 + t.data[glyf_at + 5].to_u64()
+        let high = t.data[glyf_at + 8].to_u64() * 256 + t.data[glyf_at + 9].to_u64()
+        assert (low, high) == (100, 775)
+    }
+}
+
+test "a rewritten character map leads to the same glyphs, outside the first plane too" {
+    let .Some(font) = parsed_font(block_font("Base", 1000, "ABCDEFGHXY", 600, 700)) else { assert false; return }
+    let map: Map<u32, u16> = Map.new()
+    let wanted: Vec<(u32, u16)> = [(0x41, 3), (0x42, 4), (0x43, 9), (0x45, 2), (0x3042, 1), (0xFFFD, 5), (0x20BB7, 6), (0x20BB8, 7)]
+    for (cp, gid) in wanted { map.insert(cp, gid) }
+    let unused: Vec<bool> = []
+    for _ in 0..font.num_glyphs.to_u64() { unused.push(false) }
+    let changes = bglyph.ttf_core.FontMixChanges { cmap: bglyph.font_mix.write_cmap(map, []), unused, credits: "" }
+    let .Some(read) = parsed_font(bglyph.ttf_core.build_mixed_ttf(font, [], changes)?) else { assert false; return }
+    assert read.cmap.len() == map.len()
+    for (cp, gid) in wanted { assert (try read.cmap.get(cp)).ok() == .Some(gid) }
+}
+
+test "a mixed font reacts in every drawing mode, and one word can have a font of its own" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-font-mix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("p")?
+        font_folder(dir.clone())
+        let modes: Vec<(str, str, str)> = [
+            ("plain", "AB", ""),
+            ("cut", "BA", ",\"composition\":{\"mode\":\"slices\",\"segments\":[\"B\",\"A\"]}"),
+            ("over", "GH", ",\"composition\":{\"mode\":\"overlay\",\"segments\":[\"G\",\"H\"],\"seed\":7,\"algorithm\":\"partition\"}"),
+            ("hide", "■X", ",\"composition\":{\"mode\":\"reveal\",\"segments\":[\"■\",\"X\"],\"advanceAdjustEm\":[0,0],\"centerEm\":[0.3,0.35],\"widthEm\":0.4,\"inkColor\":\"#FFFFFF\"}"),
+        ]
+        let with_font: Vec<str> = []
+        for (id, input, comp) in modes {
+            with_font.push("{\"id\":\"$id\",\"enabled\":true,\"input\":\"$input\",\"outputFont\":\"assets/bold.ttf\",\"output\":{\"type\":\"text\",\"value\":\"CD\\nEA\"$comp}}")
+        }
+        let head = "{\"schemaVersion\":6,\"font\":{\"family\":\"Mixed Blocks\",\"base\":\"assets/base.ttf\",\"parts\":[{\"characters\":\"latin\",\"font\":\"assets/latin.ttf\",\"scale\":1.2}]},\"rules\":["
+        let own = parsed("$head${std.text.join(with_font, ",")}]}")
+        let shared = own.clone()
+        for i in 0..shared.rules.len() { shared.rules[i].output_font = .None }
+
+        let .Ok(a) = bglyph.compiler.compile_project_ttf(dir.clone(), own, .En) else { assert false; return }
+        let .Ok(b) = bglyph.compiler.compile_project_ttf(dir.clone(), shared, .En) else { assert false; return }
+        // Each word looks different with its own font, while ordinary text is the same in both
+        for (_, input, _) in modes {
+            assert drawn(a.ttf_bytes, [input.clone()], 80) != drawn(b.ttf_bytes, [input.clone()], 80)
+        }
+        assert drawn(a.ttf_bytes, ["DEF"], 80) == drawn(b.ttf_bytes, ["DEF"], 80)
+        // The font of the word has no A, so that comes from the project's font, which is said
+        assert codes_of(a.diagnostics).contains("OUTPUT_FONT_LACKS_CHARACTERS")
+        assert !codes_of(b.diagnostics).contains("OUTPUT_FONT_LACKS_CHARACTERS")
+
+        let dist = tmp.join("dist")?
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        let none = bglyph.attachments.PassphraseMap.empty()
+        let .Ok(made) = bglyph.compiler.export_project_distribution_with_passphrases(dir.clone(), own, none, dist.clone(), true, true, limits, .En) else { assert false; return }
+        let rep = bglyph.verify_font.verify_built_fonts_with_passphrases(dir, own, dist.clone(), none, .En)
+        for d in rep.diagnostics { assert d.severity != .Error || "${d.code} ${d.field} ${d.message}" == "" }
+        assert rep.ok && rep.composition_checks.len() == 3
+
+        // The licenses of all three fonts go along
+        assert made.extra_fonts.len() == 2
+        for (name, words) in [("latin-OFL.txt", "Latin license"), ("bold-OFL.txt", "Bold license"), ("OFL.txt", "Base license")] {
+            assert std.sys.Fs.read_text(bglyph.model.host_join(dist, name))? == words
+        }
+        let notice = std.sys.Fs.read_text(bglyph.model.host_join(dist, "FONT_LICENSE_NOTICE.txt"))?
+        for line in ["Base Font Family:       Base", "Characters Of: Latin", "Characters Of: Bold"] { assert notice.contains(line) }
+    }
+}
+
+test "a font that is missing or of another kind is named, wherever the project uses it" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-font-mix-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("p")?
+        font_folder(dir.clone())
+        std.sys.Fs.write_atomic(bglyph.model.host_join(dir.clone(), "assets/cff.ttf"), b"OTTO and more bytes")?
+        let good = parsed(MIXED.replace("assets/rest.ttf", "assets/bold.ttf"))
+        assert !bglyph.model.has_errors(bglyph.compiler.validate_project(dir.clone(), good, .En).diagnostics)
+
+        for (path, code) in [("assets/none.ttf", "BASE_FONT_NOT_FOUND"), ("assets/cff.ttf", "UNSUPPORTED_CFF"), ("../x.ttf", "UNSAFE_ASSET_PATH")] {
+            let broken_part = good.clone()
+            broken_part.font.parts[0].font = path.clone()
+            let broken_word = good.clone()
+            broken_word.rules[0].output_font = .Some(path.clone())
+            let cases: Vec<(bglyph.model.Project, str, str)> = [(move broken_part, "font.parts[0].font", ""), (move broken_word, "outputFont", "r")]
+            for (proj, field, rule) in cases {
+                let found = false
+                for d in bglyph.compiler.validate_project(dir, proj, .En).diagnostics {
+                    if d.severity == .Error && d.code == code && d.field.contains(field) && d.rule_id == rule { found = true }
+                }
+                assert found && code != "" && field != ""
+            }
+        }
+        // A word that is switched off does not need its font
+        let off = good
+        off.rules[0].output_font = .Some("assets/none.ttf")
+        off.rules[0].enabled = false
+        assert !codes_of(bglyph.compiler.validate_project(dir, off, .En).diagnostics).contains("BASE_FONT_NOT_FOUND")
+    }
+}
+
+test "a change request can give a word its own font and take it away again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-font-mix-change")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("p")?
+        font_folder(dir.clone())
+        let path = bglyph.model.host_join(dir.clone(), "project.json")
+        let start = parsed(MIXED.replace("assets/rest.ttf", "assets/bold.ttf").replace("\"outputFont\":\"assets/bold.ttf\",", ""))
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(bglyph.model.encode_project_pretty(start)))?
+        for (value, version, wanted, exit) in [
+            ("\"assets/latin.ttf\"", 5u64, "", bglyph.cli.EXIT_INPUT_ERROR),
+            ("\"assets/latin.ttf\"", 6u64, "assets/latin.ttf", bglyph.cli.EXIT_OK),
+            ("null", 6u64, "", bglyph.cli.EXIT_OK),
+        ] {
+            let now = parsed(std.sys.Fs.read_text(path)?)
+            let revision = bglyph.model.compute_project_revision(dir, now)
+            let changes = tmp.join("changes.json")?
+            let prop = tmp.join("p$version${wanted.len()}.proposal.json")?
+            std.sys.Fs.write_atomic(changes.clone(), std.bytes.of_str("{\"schemaVersion\":$version,\"baseRevision\":\"$revision\",\"operations\":[{\"op\":\"update\",\"id\":\"r\",\"set\":{\"outputFont\":$value}}]}"))?
+            assert bglyph.cli.run_cli(["propose", path.clone(), "--changes", changes, "--out", prop.clone(), "--json"]) == exit
+            if exit != bglyph.cli.EXIT_OK { continue }
+            assert bglyph.cli.run_cli(["apply", path.clone(), "--proposal", prop, "--json"]) == bglyph.cli.EXIT_OK
+            let applied = parsed(std.sys.Fs.read_text(path)?)
+            assert (applied.rules[0].output_font ?? "") == wanted
+            assert applied.font.parts == start.font.parts
+        }
+    }
+}
+
+test "the editor adds, swaps, adjusts and removes fonts, and saving takes them and their licenses along" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-font-mix-gui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("cfg")?
+        let shop = tmp.join("shop")?
+        let docs = tmp.join("docs")?
+        for d in [cfg.clone(), docs.clone()] { std.sys.Fs.make_dir_all(d)? }
+        font_folder(shop.clone())
+        let fonts = bglyph.model.host_join(shop, "assets")
+        std.sys.Fs.write_atomic(bglyph.model.host_join(fonts.clone(), "cff.ttf"), b"OTTO and more bytes")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg)
+            let cmds = ui.Cmds.new<Msg>()
+            let s = init_gui_state(.None, .Some(.Ja))
+            let before = s.project.clone()
+
+            // Added fonts take the first group that is free
+            import_font_part_in_state(mut s, .None, bglyph.model.host_join(fonts.clone(), "latin.ttf"))
+            import_font_part_in_state(mut s, .None, bglyph.model.host_join(fonts.clone(), "base.ttf"))
+            assert s.project.font.parts.len() == 2
+            assert s.project.font.parts[0].characters == .Latin && s.project.font.parts[1].characters == .Kana
+            // One that cannot be used changes nothing and says why
+            let two = s.project.clone()
+            import_font_part_in_state(mut s, .None, bglyph.model.host_join(fonts.clone(), "cff.ttf"))
+            assert s.status_is_error && s.status_banner.contains("cff.ttf") && s.project == two
+
+            // Choosing the group of the other one swaps them
+            gui_update(mut s, .SetFontPartGroup { from: .Latin, to: .Kana }, mut cmds)
+            assert s.project.font.parts[0].characters == .Kana && s.project.font.parts[1].characters == .Latin
+            gui_update(mut s, .SetFontPartGroup { from: .Kana, to: .Latin }, mut cmds)
+
+            // Dragging a slider is one step to undo, and the usual value is not stored
+            for p in [104.0f32, 111.0f32, 118.0f32] { gui_update(mut s, .SetFontPartScale { group: .Latin, percent: p }, mut cmds) }
+            assert s.project.font.parts[0].scale_or_default() == 1.18
+            gui_update(mut s, .UndoEdit, mut cmds)
+            assert s.project.font.parts[0].scale.is_none()
+            gui_update(mut s, .RedoEdit, mut cmds)
+            gui_update(mut s, .SetFontPartShift { group: .Latin, percent: -4.0 }, mut cmds)
+            gui_update(mut s, .SetFontPartShift { group: .Latin, percent: 900.0 }, mut cmds)
+            assert s.project.font.parts[0].shift_or_default() == 0.5
+            gui_update(mut s, .SetFontPartShift { group: .Latin, percent: 0.0 }, mut cmds)
+            assert s.project.font.parts[0].shift_em.is_none()
+
+            // The samples show the base font with what is left to it, each font, and all together
+            gui_update(mut s, .SetGuidedStep { step: 0 }, mut cmds)
+            refresh_validation_in_state(mut s)
+            assert errors_of(s) == ""
+            let samples = font_samples(s)
+            assert samples.len() == 4 && samples[0] == "漢！" && samples[1] == group_sample(.Latin) && samples[2] == group_sample(.Kana)
+            preview_now(mut s)
+            let taken = move s.pending_step_shots
+            s.pending_step_shots = .None
+            let .Some(shots) = taken else { assert false; return }
+            assert shots.bitmaps.len() == 4
+            for b in shots.bitmaps { assert b.width > 0 && b.height > 0 }
+
+            // A font for one word, taken back and given again
+            import_output_font_in_state(mut s, bglyph.model.host_join(fonts.clone(), "bold.ttf"))
+            assert s.project.rules[s.selected_rule_idx].output_font.is_some()
+            gui_update(mut s, .ClearOutputFont, mut cmds)
+            assert s.project.rules[s.selected_rule_idx].output_font.is_none()
+            gui_update(mut s, .UndoEdit, mut cmds)
+
+            // The window can be drawn with everything open
+            gui_update(mut s, .ToggleFontPart { group: .Latin }, mut cmds)
+            for size in [(1240.0f32, 900.0f32), (720.0f32, 900.0f32)] {
+                let (w, h) = size
+                gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
+                for step in 0u64..4 {
+                    gui_update(mut s, .SetGuidedStep { step }, mut cmds)
+                    let scene = ui.Scene.open<Msg>(256, w, h)
+                    scene.prefer(.Instant)
+                    let shell = ui.FakeShell {}
+                    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                }
+            }
+
+            let game = bglyph.model.host_join(docs, "game")
+            std.sys.Fs.make_dir_all(game.clone())?
+            save_project_as_in_state(mut s, bglyph.model.host_join(game.clone(), "project.json"))
+            assert !s.status_is_error && !s.unsaved
+            let saved = parsed(std.sys.Fs.read_text(bglyph.model.host_join(game.clone(), "project.json"))?)
+            assert saved.font.parts == s.project.font.parts && saved.schema_version == 6
+            let used: Vec<str> = bglyph.model.extra_font_paths(saved, false)
+            assert used.len() == 3
+            for path in used { assert std.sys.Fs.exists(bglyph.model.host_join(game, path))? }
+            for name in ["latin-OFL.txt", "bold-OFL.txt"] { assert std.sys.Fs.exists(bglyph.model.host_join(game, "assets/$name"))? }
+            assert !bglyph.model.has_errors(bglyph.compiler.validate_project(game, saved, .En).diagnostics)
+
+            gui_update(mut s, .RemoveFontPart { group: .Latin }, mut cmds)
+            gui_update(mut s, .RemoveFontPart { group: .Kana }, mut cmds)
+            gui_update(mut s, .ClearOutputFont, mut cmds)
+            assert s.project.font.parts.is_empty() && s.project.rules == before.rules
+        }
+    }
+}

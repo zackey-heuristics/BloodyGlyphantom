@@ -903,6 +903,7 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
     }
     let limits = bglyph.attachments.resolve_attachment_limits()
     let vrep = bglyph.compiler.validate_project_with_limits(dir, proj, limits, lang)
+    let licenses = add_license_warnings(dir, proj, mut vrep, lang)
     let ok = !bglyph.model.has_errors(vrep.diagnostics)
     let eff_ver = bglyph.model.effective_project_schema_version(proj)
     let backend = bglyph.verify_font.active_shaper_backend()
@@ -926,6 +927,8 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
                     dw.field_str("licenseUrl", meta.license_url)
                 }
             }
+            write_other_fonts_json(mut dw, vrep.extra_fonts)
+            write_font_licenses_json(mut dw, dir, proj, licenses)
             dw.key("rulePlans")
             dw.array { mut dw =>
                 for rp in vrep.rule_plans {
@@ -939,6 +942,11 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         write_stdout("Revision: $rev\n")
         write_stdout("Family:   ${proj.font.family}\n")
         write_stdout("Base:     ${proj.font.base}\n")
+        for p in proj.font.parts {
+            let size = if p.scale is .Some(v) { ", scale=${v.val()}" } else { "" }
+            let shift = if p.shift_em is .Some(v) { ", shiftEm=${v.val()}" } else { "" }
+            write_stdout("  ${p.characters.as_str()}: ${p.font}$size$shift\n")
+        }
         write_stdout("Renderer: $backend\n")
         if vrep.base_metadata is .Some(meta) {
             let lic_lbl = if meta.license_description.is_empty() {
@@ -948,6 +956,10 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
             }
             write_stdout("Base Font Family:  ${meta.family}\n")
             write_stdout("Base Font License: $lic_lbl\n")
+        }
+        print_other_fonts(vrep.extra_fonts, lang)
+        for f in bglyph.font_license.plan_files(dir, proj.font, licenses) {
+            write_stdout("License File:      ${f.name} (${std.text.join(f.fonts, ", ")})\n")
         }
         write_stdout("Rules (${proj.rules.len()}):\n")
         for r in proj.rules {
@@ -966,7 +978,8 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
             } else {
                 ""
             }
-            write_stdout("  - [${r.id}] ($st) ${quoted_words(r)} -> ${r.output.kind_str()}$comp_note\n")
+            let font_note = if r.own_font() is .Some(path) { " [outputFont=$path]" } else { "" }
+            write_stdout("  - [${r.id}] ($st) ${quoted_words(r)} -> ${r.output.kind_str()}$comp_note$font_note\n")
             if !r.also_inputs.is_empty() && !comp_note.is_empty() {
                 for one in bglyph.compiler.words_as_rules(r) {
                     if one.output.composition_view() is .Some(c) {
@@ -983,6 +996,64 @@ priv fn cmd_inspect(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 n
         print_human_diagnostics(vrep.diagnostics, false)
     }
     if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
+}
+
+/// Adds what there is to say about the licenses of the fonts to a report, and returns what is known.
+priv fn add_license_warnings(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    mut rep: bglyph.compiler.ValidationReport,
+    lang: bglyph.i18n.Lang,
+) -> bglyph.font_license.LicenseFacts needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let .Some(meta) = rep.base_metadata else { return bglyph.font_license.LicenseFacts {} }
+    let facts = bglyph.compiler.license_facts(project_dir, proj, meta, rep.extra_fonts)
+    for w in bglyph.font_license.license_warnings(proj.font, facts, lang) { rep.diagnostics.push(w.clone()) }
+    facts
+}
+
+/// Where the license of each font comes from, and the files that an export writes for it.
+priv fn write_font_licenses_json(mut dw: std.json.Writer, project_dir: str, proj: view bglyph.model.Project, facts: view bglyph.font_license.LicenseFacts) {
+    let files = bglyph.font_license.plan_files(project_dir, proj.font, facts)
+    dw.key("fontLicenses")
+    dw.array { mut dw =>
+        for f in facts.fonts {
+            dw.object { mut dw =>
+                dw.field_str("font", f.note.path)
+                let source = bglyph.font_license.source_of(proj.font, facts, f.note.path) ?? .Unknown
+                dw.field_str("source", source.as_str())
+                dw.key("files")
+                dw.array { mut dw =>
+                    for one in files {
+                        if one.fonts.contains(f.note.path) { dw.str(one.name) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_other_fonts_json(mut dw: std.json.Writer, fonts: [bglyph.font_license.FontNote]) {
+    if fonts.is_empty() { return }
+    dw.key("otherFonts")
+    dw.array { mut dw =>
+        for f in fonts {
+            dw.object { mut dw =>
+                dw.field_str("path", f.path)
+                dw.field_str("family", f.family)
+                dw.field_str("subfamily", f.subfamily)
+                dw.field_str("copyright", f.copyright)
+                dw.field_str("license", f.license_description)
+                dw.field_str("licenseUrl", f.license_url)
+            }
+        }
+    }
+}
+
+priv fn print_other_fonts(fonts: [bglyph.font_license.FontNote], lang: bglyph.i18n.Lang) needs { std.sys.Stdio } {
+    for f in fonts {
+        let license = if f.license_description.is_empty() { bglyph.i18n.tr(lang, "cli.license.unknown") } else { f.license_description.clone() }
+        write_stdout("Other Font:        ${f.family} ${f.subfamily} (${f.path})\n  License: $license\n")
+    }
 }
 
 /// The words of a rule for people to read: `'a' / 'b'`.
@@ -1074,6 +1145,7 @@ priv fn cmd_validate(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 
 
     let limits = bglyph.attachments.resolve_attachment_limits()
     let rep = bglyph.compiler.validate_project_with_limits(dir, target_proj, limits, lang)
+    let _ = add_license_warnings(dir, target_proj, mut rep, lang)
     let ok = !bglyph.model.has_errors(rep.diagnostics)
     let code = if ok { EXIT_OK } else { EXIT_INPUT_ERROR }
 
@@ -2166,6 +2238,7 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
             dw.field_str("baseFontCopyright", exp.base_metadata.copyright)
             dw.field_str("baseFontLicense", base_lic_summary)
             dw.field_str("licenseNotice", lic_banner)
+            write_other_fonts_json(mut dw, exp.extra_fonts)
             dw.key("rulePlans")
             dw.array { mut dw =>
                 for rp in exp.rule_plans {
@@ -2180,6 +2253,7 @@ priv fn cmd_build(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 nee
             write_stdout("  - $a\n")
         }
         write_stdout("\n$lic_banner\n")
+        print_other_fonts(exp.extra_fonts, lang)
         if exp.attachment_count > 0 {
             write_stdout("${bglyph.i18n.tr(lang, "cli.att.rights_notice")}\n")
         }

@@ -962,6 +962,63 @@ pub fn bitmap_to_outline(
 }
 
 /// Encodes a simple TrueType `glyf` record (unpadded or 2-byte aligned; caller aligns `loca` offsets to 4 bytes).
+/// A point of an outline in whole font units.
+@derive(Copy)
+priv struct GlyfPoint {
+    x: i32
+    y: i32
+    on_curve: bool
+}
+
+/// A glyph with curves, ready for the `glyf` table.
+@derive(Eq, Show)
+pub struct EncodedGlyph {
+    pub data: Vec<u8>
+    pub points: u64
+    pub contours: u64
+    pub x_min: i16
+    pub y_min: i16
+    pub x_max: i16
+    pub y_max: i16
+}
+
+/// Encodes an outline with its curves, rounding every point to whole units. An outline without points
+/// has no data.
+pub fn encode_curved_glyf(contours: [Vec<bglyph.glyf_raster.PtFlag>]) -> EncodedGlyph fails { ContourError } {
+    let pts: Vec<GlyfPoint> = []
+    let ends: Vec<u16> = Vec.with_capacity(contours.len())
+    let lo = GlyfPoint { x: 32767, y: 32767, on_curve: true }
+    let hi = GlyfPoint { x: -32768, y: -32768, on_curve: true }
+    for c in contours {
+        if c.is_empty() { continue }
+        for p in c {
+            let x = std.f64.round(p.x)
+            let y = std.f64.round(p.y)
+            if !(std.f64.abs(x) <= 32767.0 && std.f64.abs(y) <= 32767.0) { fail ContourError.CoordinateOverflow }
+            let q = GlyfPoint { x: x.to_i32(), y: y.to_i32(), on_curve: p.on_curve }
+            lo = GlyfPoint { x: std.num.min<i32>(lo.x, q.x), y: std.num.min<i32>(lo.y, q.y), on_curve: true }
+            hi = GlyfPoint { x: std.num.max<i32>(hi.x, q.x), y: std.num.max<i32>(hi.y, q.y), on_curve: true }
+            pts.push(q)
+        }
+        if pts.len() > 65535 { fail ContourError.TooManyPoints { count: pts.len() } }
+        ends.push((pts.len() - 1).to_u16())
+    }
+    if ends.len() > 32767 { fail ContourError.TooManyContours { count: ends.len() } }
+    if pts.is_empty() {
+        return EncodedGlyph { data: [], points: 0, contours: 0, x_min: 0, y_min: 0, x_max: 0, y_max: 0 }
+    }
+    let box: [i16; 4] = [lo.x.to_i16(), lo.y.to_i16(), hi.x.to_i16(), hi.y.to_i16()]
+    EncodedGlyph {
+        data: encode_glyf_points(pts, ends, box),
+        points: pts.len(),
+        contours: ends.len(),
+        x_min: box[0],
+        y_min: box[1],
+        x_max: box[2],
+        y_max: box[3],
+    }
+}
+
 pub fn encode_simple_glyf(g: view GlyphOutline) -> Vec<u8> fails { ContourError } {
     let nc = g.contours.len()
     if nc == 0 {
@@ -973,20 +1030,24 @@ pub fn encode_simple_glyf(g: view GlyphOutline) -> Vec<u8> fails { ContourError 
         return []
     }
 
-    let out = std.bytes.Bytes.with_capacity(16 + nc * 2 + total_pts * 5)
-    // Simple glyph header: numberOfContours (i16), xMin, yMin, xMax, yMax
-    out.push_u16_be(nc.to_u16())
-    out.push_u16_be(g.x_min.to_u16())
-    out.push_u16_be(g.y_min.to_u16())
-    out.push_u16_be(g.x_max.to_u16())
-    out.push_u16_be(g.y_max.to_u16())
-
-    // endPtsOfContours[nc]
-    let running: u64 = 0
+    let pts: Vec<GlyfPoint> = Vec.with_capacity(total_pts)
+    let ends: Vec<u16> = Vec.with_capacity(nc)
     for c in g.contours {
-        running += c.len()
-        out.push_u16_be((running - 1).to_u16())
+        for p in c { pts.push(GlyfPoint { x: p.x.to_i32(), y: p.y.to_i32(), on_curve: true }) }
+        ends.push((pts.len() - 1).to_u16())
     }
+    encode_glyf_points(pts, ends, [g.x_min, g.y_min, g.x_max, g.y_max])
+}
+
+priv fn encode_glyf_points(pts: [GlyfPoint], ends: [u16], box: [i16; 4]) -> Vec<u8> {
+    let total_pts = pts.len()
+    let out = std.bytes.Bytes.with_capacity(16 + ends.len() * 2 + total_pts * 5)
+    // Simple glyph header: numberOfContours (i16), xMin, yMin, xMax, yMax
+    out.push_u16_be(ends.len().to_u16())
+    for v in box { out.push_u16_be(v.to_u16()) }
+
+    // endPtsOfContours
+    for e in ends { out.push_u16_be(e) }
 
     // instructionLength = 0
     out.push_u16_be(0)
@@ -998,43 +1059,39 @@ pub fn encode_simple_glyf(g: view GlyphOutline) -> Vec<u8> fails { ContourError 
 
     let prev_x: i32 = 0
     let prev_y: i32 = 0
-    for c in g.contours {
-        for pt in c {
-            let cx = pt.x.to_i32()
-            let cy = pt.y.to_i32()
-            let dx = cx - prev_x
-            let dy = cy - prev_y
-            prev_x = cx
-            prev_y = cy
+    for pt in pts {
+        let dx = pt.x - prev_x
+        let dy = pt.y - prev_y
+        prev_x = pt.x
+        prev_y = pt.y
 
-            // Bit 0 = ON_CURVE_POINT (1)
-            let fl: u8 = 0x01
-            if dx == 0 {
-                fl |= 0x10 // X_IS_SAME_OR_POSITIVE_X_SHORT_VECTOR (with X_SHORT_VECTOR=0 -> delta is 0)
-            } else if dx > 0 && dx <= 255 {
-                fl |= 0x02 | 0x10
-                x_bytes.push_byte(dx.to_u8())
-            } else if dx < 0 && dx >= -255 {
-                fl |= 0x02
-                x_bytes.push_byte((-dx).to_u8())
-            } else {
-                x_bytes.push_u16_be(dx.to_i16().to_u16())
-            }
-
-            if dy == 0 {
-                fl |= 0x20 // Y_IS_SAME_OR_POSITIVE_Y_SHORT_VECTOR (with Y_SHORT_VECTOR=0 -> delta is 0)
-            } else if dy > 0 && dy <= 255 {
-                fl |= 0x04 | 0x20
-                y_bytes.push_byte(dy.to_u8())
-            } else if dy < 0 && dy >= -255 {
-                fl |= 0x04
-                y_bytes.push_byte((-dy).to_u8())
-            } else {
-                y_bytes.push_u16_be(dy.to_i16().to_u16())
-            }
-
-            flags.push(fl)
+        // Bit 0 = ON_CURVE_POINT (1)
+        let fl: u8 = if pt.on_curve { 0x01 } else { 0x00 }
+        if dx == 0 {
+            fl |= 0x10 // X_IS_SAME_OR_POSITIVE_X_SHORT_VECTOR (with X_SHORT_VECTOR=0 -> delta is 0)
+        } else if dx > 0 && dx <= 255 {
+            fl |= 0x02 | 0x10
+            x_bytes.push_byte(dx.to_u8())
+        } else if dx < 0 && dx >= -255 {
+            fl |= 0x02
+            x_bytes.push_byte((-dx).to_u8())
+        } else {
+            x_bytes.push_u16_be(dx.to_i16().to_u16())
         }
+
+        if dy == 0 {
+            fl |= 0x20 // Y_IS_SAME_OR_POSITIVE_Y_SHORT_VECTOR (with Y_SHORT_VECTOR=0 -> delta is 0)
+        } else if dy > 0 && dy <= 255 {
+            fl |= 0x04 | 0x20
+            y_bytes.push_byte(dy.to_u8())
+        } else if dy < 0 && dy >= -255 {
+            fl |= 0x04
+            y_bytes.push_byte((-dy).to_u8())
+        } else {
+            y_bytes.push_u16_be(dy.to_i16().to_u16())
+        }
+
+        flags.push(fl)
     }
 
     // RLE-compress identical consecutive flags (REPEAT_FLAG = 0x08)

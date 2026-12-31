@@ -7,7 +7,7 @@
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [1, 2, 3, 4, 5]
+      "enum": [1, 2, 3, 4, 5, 6]
     },
     "baseRevision": {
       "type": "string",
@@ -44,7 +44,11 @@
                     "type": "array",
                     "items": { "$ref": "project.schema.json#/$defs/alsoInput" }
                   },
-                  "output": { "$ref": "project.schema.json#/$defs/output" }
+                  "output": { "$ref": "project.schema.json#/$defs/output" },
+                  "outputFont": {
+                    "$comment": "null or an empty text goes back to the project's font.",
+                    "type": ["string", "null"]
+                  }
                 },
                 "additionalProperties": true
               }
@@ -153,6 +157,26 @@
               "properties": {
                 "rule": { "not": { "required": ["alsoInputs"] } },
                 "set": { "not": { "required": ["alsoInputs"] } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schemaVersion": { "enum": [1, 2, 3, 4, 5] }
+        },
+        "required": ["schemaVersion"]
+      },
+      "then": {
+        "properties": {
+          "operations": {
+            "items": {
+              "properties": {
+                "rule": { "not": { "required": ["outputFont"] } },
+                "set": { "not": { "required": ["outputFont"] } }
               }
             }
           }

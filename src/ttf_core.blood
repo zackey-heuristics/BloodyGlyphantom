@@ -24,6 +24,16 @@ pub enum AppendedGlyph {
         src_base_gid: u16,
         advance_width: u16,
     }
+    Encoded { glyph: bglyph.contour.EncodedGlyph, advance_width: u16 }
+}
+
+/// What else changes when characters of other fonts are put into a font.
+pub struct FontMixChanges {
+    pub cmap: Vec<u8>
+    /// Per glyph of the base font: whether nothing shows it any more, so its outline can go.
+    pub unused: Vec<bool>
+    /// Added to the copyright notice.
+    pub credits: str
 }
 
 @derive(Copy, Eq, Show)
@@ -370,6 +380,10 @@ pub fn update_name_table_preserving_license(orig_name: [u8], new_family: str, su
     if !saw_win_en_4 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 4, bytes: encode_utf16be(full_name) }) }
     if !saw_win_en_6 { kept.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 6, bytes: encode_utf16be(ps_name) }) }
 
+    write_name_table(move kept)
+}
+
+priv fn write_name_table(move kept: Vec<NameRec>) -> Vec<u8> {
     // OpenType requires NameRecords sorted by (platformID, encodingID, languageID, nameID)
     kept.sort_by { a, b =>
         let c0 = a.pid.cmp(b.pid)
@@ -405,6 +419,38 @@ pub fn update_name_table_preserving_license(orig_name: [u8], new_family: str, su
     }
     out.push_bytes(pool)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// The `name` table with `credits` added to every copyright notice, or with a notice of its own if there
+/// is none. The other names stay as they are.
+priv fn add_to_copyright(orig_name: [u8], credits: str) -> Vec<u8> fails { TtfParseError } {
+    if credits.is_empty() { return orig_name.to_vec() }
+    let count = u16_at(orig_name, 2, "name")?.to_u64()
+    let str_off = u16_at(orig_name, 4, "name")?.to_u64()
+    let recs: Vec<NameRec> = []
+    let noted = false
+    for i in 0..count {
+        let at = 6 + i * 12
+        let pid = u16_at(orig_name, at, "name")?
+        let nid = u16_at(orig_name, at + 6, "name")?
+        let len = u16_at(orig_name, at + 8, "name")?.to_u64()
+        let off = str_off + u16_at(orig_name, at + 10, "name")?.to_u64()
+        if off + len > orig_name.len() { continue }
+        let bytes = orig_name[off..(off + len)].to_vec()
+        if nid == 0 && (pid == 0 || pid == 3) {
+            bytes = encode_utf16be("${decode_utf16be(bytes)}\n$credits")
+            noted = true
+        }
+        recs.push(NameRec {
+            pid,
+            eid: u16_at(orig_name, at + 2, "name")?,
+            lid: u16_at(orig_name, at + 4, "name")?,
+            nid,
+            bytes: move bytes,
+        })
+    }
+    if !noted { recs.push(NameRec { pid: 3, eid: 1, lid: 0x0409, nid: 0, bytes: encode_utf16be(credits) }) }
+    write_name_table(move recs)
 }
 
 priv fn parse_cmap_format4(cmap_bytes: [u8], sub_off: u64, num_glyphs: u16, mut out: Map<u32, u16>) fails { TtfParseError } {
@@ -1534,6 +1580,26 @@ pub fn build_derived_ttf_ex(
     new_gsub_lookups: [Vec<u8>],
     colr_v0_specs: [ColrV0GlyphSpec],
 ) -> Vec<u8> fails { TtfParseError } {
+    build_changed_ttf(base, new_family, appended_glyphs, new_gsub_lookups, colr_v0_specs, .None)?
+}
+
+/// The base font under its own name with glyphs of other fonts and another character map.
+pub fn build_mixed_ttf(
+    base: view ParsedBaseFont,
+    glyphs: [AppendedGlyph],
+    mix: view FontMixChanges,
+) -> Vec<u8> fails { TtfParseError } {
+    build_changed_ttf(base, "", glyphs, [], [], .Some(mix))?
+}
+
+priv fn build_changed_ttf(
+    base: view ParsedBaseFont,
+    new_family: str,
+    appended_glyphs: [AppendedGlyph],
+    new_gsub_lookups: [Vec<u8>],
+    colr_v0_specs: [ColrV0GlyphSpec],
+    mix_opt: Option<view FontMixChanges>,
+) -> Vec<u8> fails { TtfParseError } {
     let orig_ng = base.num_glyphs.to_u64()
     let total_ng = orig_ng + appended_glyphs.len()
     if total_ng > 65535 {
@@ -1549,18 +1615,28 @@ pub fn build_derived_ttf_ex(
 
     // Build combined glyf (4-byte aligning the boundary before appending new glyphs)
     let glyf = std.bytes.Bytes.with_capacity(orig_glyf.len() + appended_glyphs.len() * 64)
-    glyf.push_bytes(orig_glyf)
-
     let all_loca: Vec<u32> = Vec.with_capacity(total_ng + 1)
-    for i in 0..orig_ng {
-        all_loca.push(base.loca_offsets[i])
+    if mix_opt is .Some(mix) {
+        for i in 0..orig_ng {
+            all_loca.push(glyf.len().to_u32())
+            let g0 = base.loca_offsets[i].to_u64()
+            let g1 = base.loca_offsets[i + 1].to_u64()
+            if mix.unused[i] || g1 <= g0 || g1 > orig_glyf.len() { continue }
+            glyf.push_bytes(orig_glyf[g0..g1])
+            while (glyf.len() & 3) != 0 { glyf.push_byte(0) }
+        }
+    } else {
+        glyf.push_bytes(orig_glyf)
+        for i in 0..orig_ng {
+            all_loca.push(base.loca_offsets[i])
+        }
+        // The last base glyph ends at loca_offsets[orig_ng]
+        let base_end = base.loca_offsets[orig_ng].to_u64()
+        if glyf.len() > base_end {
+            glyf.truncate(base_end)
+        }
     }
-
-    // Pad original glyf tail to 4-byte alignment if needed (noting last base glyph ends at loca_offsets[orig_ng])
-    let base_end = base.loca_offsets[orig_ng].to_u64()
-    if glyf.len() > base_end {
-        glyf.truncate(base_end)
-    }
+    // Pad the tail to 4-byte alignment if needed
     while (glyf.len() & 3) != 0 {
         glyf.push_byte(0)
     }
@@ -1604,6 +1680,23 @@ pub fn build_derived_ttf_ex(
                     let rsb_i32 = std.num.clamp<i32>(outline.advance_width.to_i32() - ext_i32, -32768, 32767)
                     if rsb_i32.to_i16() < min_rsb { min_rsb = rsb_i32.to_i16() }
                     if ext_i32.to_i16() > xmax_ext { xmax_ext = ext_i32.to_i16() }
+                }
+            },
+            .Encoded { glyph, advance_width } => {
+                glyf.push_bytes(glyph.data)
+                appended_advs.push(advance_width)
+                appended_lsbs.push(glyph.x_min)
+                max_pts = std.num.max<u16>(max_pts, glyph.points.to_u16())
+                max_cnts = std.num.max<u16>(max_cnts, glyph.contours.to_u16())
+                if glyph.contours > 0 {
+                    font_xmin = std.num.min<i16>(font_xmin, glyph.x_min)
+                    font_ymin = std.num.min<i16>(font_ymin, glyph.y_min)
+                    font_xmax = std.num.max<i16>(font_xmax, glyph.x_max)
+                    font_ymax = std.num.max<i16>(font_ymax, glyph.y_max)
+                    min_lsb = std.num.min<i16>(min_lsb, glyph.x_min)
+                    xmax_ext = std.num.max<i16>(xmax_ext, glyph.x_max)
+                    let rsb = std.num.clamp<i32>(advance_width.to_i32() - glyph.x_max.to_i32(), -32768, 32767)
+                    min_rsb = std.num.min<i16>(min_rsb, rsb.to_i16())
                 }
             },
             .CloneBaseGlyphWithAdvance { src_base_gid, advance_width } => {
@@ -1733,12 +1826,20 @@ pub fn build_derived_ttf_ex(
             write_u16_at(mut dm, 42, font_ymax.to_u16())
             write_u16_at(mut dm, 50, if use_long_loca { 1u16 } else { 0u16 })
             out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move d })
+        } else if tag == b"cmap" && mix_opt.is_some() {
+            if mix_opt is .Some(mix) {
+                out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: mix.cmap.clone() })
+            }
         } else if tag == b"name" {
-            let updated_name = update_name_table_preserving_license(
-                base.tables[i].data,
-                new_family,
-                base.metadata.subfamily,
-            )?
+            let updated_name = if mix_opt is .Some(mix) {
+                add_to_copyright(base.tables[i].data, mix.credits)?
+            } else {
+                update_name_table_preserving_license(
+                    base.tables[i].data,
+                    new_family,
+                    base.metadata.subfamily,
+                )?
+            }
             out_tables.push(bglyph.ttf_minimal.RawTable { tag, data: move updated_name })
         } else if tag == b"post" {
             let orig_post = base.tables[i].data.view_of()

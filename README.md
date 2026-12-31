@@ -20,7 +20,8 @@ When a player or reader installs or views a document set in a generated font, no
 
 - **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[MIT License](./LICENSE)** (`SPDX-License-Identifier: MIT`). Third-party bundled components retain their respective licenses (`third_party/libsodium/LICENSE` for `libsodium 1.0.20` under ISC; `third_party/quirc/LICENSE` under ISC; sample base font `assets/sample/BIZUDGothic-Regular.ttf` under SIL Open Font License 1.1 in `assets/sample/OFL.txt`).
 - **Generated Fonts (`.ttf` and `.woff2`):** **Governed by the BASE FONT's license terms—NEVER automatically MIT-licensed.**
-  - BloodyGlyphantom preserves the base font's embedded copyright (`name` ID 0), license description (`name` ID 13), and license URL (`name` ID 14) in both TTF and WOFF2 outputs, and attaches required license notices (`OFL.txt` / `FONT_LICENSE_NOTICE.txt`) to the export folder.
+  - BloodyGlyphantom preserves the base font's embedded copyright (`name` ID 0), license description (`name` ID 13), and license URL (`name` ID 14) in both TTF and WOFF2 outputs, and adds the license files (such as `OFL.txt`) and a list of the fonts used (`FONT_LICENSE_NOTICE.txt`) to the export folder. When no license can be found it says so, because it cannot add one (see [Licenses of the fonts](#licenses-of-the-fonts-fontlicenses)).
+  - When several fonts are combined, **the terms of every font used apply.** The copyright notices of the added fonts also go into the generated font. Their licenses do not: they are in the files added to the export folder.
   - Before modifying, embedding, or redistributing a generated font, always verify that your base font permits modification and derivative redistribution (and follow any naming rules such as SIL OFL Reserved Font Names). If a base font's license terms are unclear, do **not** assume modification or redistribution is allowed—check the distributor's terms of use or bundled license files. Also verify that you hold rights to any embedded images and text.
 - **Embedded File Attachments (`BGAT` table):** **Governed by each attached file's own copyright, license, and usage terms.**
   - Attaching an audio recording, PDF, image, or binary file inside a font does **not** re-license that file under BloodyGlyphantom's MIT License or under the base font's license. Always verify redistribution rights for every attached file independently.
@@ -53,6 +54,7 @@ Continuous integration (`.github/workflows/ci.yml`) builds and verifies `bglyph`
 ### Supported Font Formats (v1)
 
 - **Input base font:** Horizontal, standalone static TrueType (`.ttf` with `glyf` and `loca` tables).
+- **Fonts to combine:** Fonts used for a group of characters or for one word must be of the same kind.
 - **Explicitly diagnosed as unsupported in v1:** Variable fonts (`fvar`/`gvar`), TrueType Collections (`.ttc`), OpenType-CFF/PostScript outlines (`OTTO`, `CFF `, `CFF2`), and WOFF/WOFF2 containers used as base inputs. Base font files are opened read-only and never modified.
 - **Outputs:** Deterministic static `.ttf` and W3C-compliant `.woff2`, accompanied by base-font license notices (excluding `project.json`, manuscripts, proposals, or local paths).
 
@@ -193,8 +195,8 @@ cd archive
 
 Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`) and follow the four steps across the top. You can click any step at any time (`Cmd+1`–`Cmd+4`).
 
-1. **Base Font:** Choose the `.ttf` to build on and name your font. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
-2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. Any number of words can turn into the same thing: **type one and press Enter to make it a chip**, click a chip to change it, and press **×** to remove it. The preview and the splits follow the chip you select. A **Text** can have several lines: press Enter or **+ Add a line**. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
+1. **Base Font:** Choose the `.ttf` to build on and name your font. **+ Add Font...** takes one group of characters, such as Latin letters or kana, **from another font**; **Adjust** sets their size and height. Each font shows which license is added for it. If none was found, choose one with **Choose a file...**, or check **Not needed (e.g. my own font)**. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
+2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. Any number of words can turn into the same thing: **type one and press Enter to make it a chip**, click a chip to change it, and press **×** to remove it. The preview and the splits follow the chip you select. A **Text** can have several lines: press Enter or **+ Add a line**. For Text and URL, **Typeface** gives the output of this word a font of its own. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
 3. **Hidden Files (optional):** Put any files inside the font, with or without a passphrase.
 4. **Export:** Check the list, use **Fix →** to jump to anything that needs attention, then export (`Cmd+E`). You can keep editing while it runs.
 
@@ -246,6 +248,66 @@ An output can have any number of words, and each of them shows the same thing. T
 ```
 
 Further words go into `alsoInputs` and need `schemaVersion: 5`. Without `segments`, a split that goes together with the other words is chosen. **Hidden in text** needs a place (`centerEm`) for each word. A rule with one word keeps its format and version.
+
+**Combining fonts (`font.parts`, `outputFont`)**
+
+Characters of other fonts can be put into the base font. The result is one font.
+
+```json
+{
+  "schemaVersion": 6,
+  "font": {
+    "family": "Archive Mix",
+    "base": "assets/base.ttf",
+    "parts": [
+      { "characters": "latin", "font": "assets/hand.ttf", "scale": 1.1, "shiftEm": 0.02 },
+      { "characters": "missing", "font": "assets/wide.ttf" }
+    ]
+  },
+  "rules": [
+    {
+      "id": "city-hall",
+      "enabled": true,
+      "input": "旧市庁舎",
+      "outputFont": "assets/hand-bold.ttf",
+      "output": { "type": "text", "value": "地下二階を調べてください。" }
+    }
+  ]
+}
+```
+
+- **By group of characters (`font.parts`):** `characters` is `latin` (letters and digits), `kana`, `kanji`, `symbols`, or `missing` (whatever the base font lacks). Each may be used once. Characters the added font does not have stay as they are in the base font.
+- **By word (`outputFont`):** used only for the text or URL of that rule, not for images and QR codes. Characters it lacks are shown in the project's font.
+- **Size and position:** `scale` is 0.5 to 2 (1 if left out), and `shiftEm` moves the characters up by -0.5 to 0.5 (0 if left out). Fonts with different units per em are brought to the same size.
+- **Not carried over:** kerning, ligatures, and hinting of the added fonts.
+- **One font comes out:** you can mix in a bold font, but the bold button of a word processor does not switch to it.
+
+Using either needs `schemaVersion: 6`. Other projects keep their format and version.
+
+#### Licenses of the fonts (`font.licenses`)
+
+An export adds the license of every font used. It is looked for in this order:
+
+1. **What was decided:** a chosen file, or that none is needed.
+2. **A file beside the font:** `OFL.txt`, `LICENSE.txt`, `LICENSE`, or `FONT_LICENSE.txt`, or one of these with the name of the font in front (`hand-OFL.txt`). A file with the copyright notice of somebody else is not used.
+3. **What the font says:** if it says that it is under the SIL OFL 1.1, the full text is added with the copyright notice of the font.
+
+If there is nothing, the GUI shows a yellow note and the CLI a warning (`FONT_LICENSE_UNKNOWN`). You can export all the same. What you decide is stored in `project.json`, which then needs `schemaVersion: 6` too.
+
+```json
+"font": {
+  "family": "Archive Mix",
+  "base": "assets/BIZUDGothic-Regular.ttf",
+  "licenses": [
+    { "font": "assets/hand.ttf", "file": "assets/licenses/terms.txt" },
+    { "font": "assets/my-own.ttf", "notNeeded": true }
+  ]
+}
+```
+
+- **Files:** `.txt`, `.md`, `.pdf`, or a file without an ending such as `LICENSE`, up to 10 MB and inside the project folder. The GUI copies the file you choose to `assets/licenses/`.
+- **Names:** the license of the base font keeps its name. Those of other fonts get the name of the font in front.
+- **Adding a license is not permission:** a font whose terms forbid changing or redistributing it cannot be shared this way either. `bglyph` does not judge that, so read the terms yourself.
 
 **Two ways to share a drawing out between the overlay layers (`algorithm`)**
 

@@ -147,6 +147,7 @@ pub fn write_planned_rule_summary_json(mut w: std.json.Writer, s: view PlannedLo
 pub struct ValidationReport {
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub base_metadata: Option<bglyph.ttf_core.FontLicenseMetadata>
+    pub extra_fonts: Vec<bglyph.font_license.FontNote>
     pub rule_plans: Vec<PlannedLogicalRuleSummary>
 }
 
@@ -154,6 +155,8 @@ pub struct CompiledTtf {
     pub ttf_bytes: Vec<u8>
     pub units_per_em: u16
     pub base_metadata: bglyph.ttf_core.FontLicenseMetadata
+    /// The other fonts that supplied characters.
+    pub extra_fonts: Vec<bglyph.font_license.FontNote>
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub appended_glyph_count: u64
     pub active_rule_count: u64
@@ -171,6 +174,27 @@ pub struct LightBaseSummary {
     pub h_advances: Vec<u16>
     pub colr_incompatible_reason: Option<str>
     pub base_bgat_diag: Option<bglyph.model.Diagnostic>
+    /// What the entries of `font.parts` supply, in the same order.
+    pub part_notes: Vec<FontPartNote> = []
+    /// The other fonts the project uses.
+    pub extra_fonts: Vec<bglyph.font_license.FontNote> = []
+}
+
+@derive(Eq, Show)
+pub struct FontPartNote {
+    pub characters: bglyph.model.CharGroup
+    pub font: str
+    pub count: u64
+    pub example: str
+}
+
+/// Whether the summary is of the fonts that `font` names now.
+pub fn LightBaseSummary.fits(sum: view LightBaseSummary, font: view bglyph.model.FontConfig) -> bool {
+    if sum.part_notes.len() != font.parts.len() { return false }
+    for i in 0..font.parts.len() {
+        if sum.part_notes[i].characters != font.parts[i].characters || sum.part_notes[i].font != font.parts[i].font { return false }
+    }
+    true
 }
 
 pub struct ExportDistributionOutcome {
@@ -183,6 +207,7 @@ pub struct ExportDistributionOutcome {
     pub active_rule_count: u64
     pub appended_glyph_count: u64
     pub base_metadata: bglyph.ttf_core.FontLicenseMetadata
+    pub extra_fonts: Vec<bglyph.font_license.FontNote>
     pub artifacts: Vec<str>
     pub diagnostics: Vec<bglyph.model.Diagnostic>
     pub rule_plans: Vec<PlannedLogicalRuleSummary>
@@ -196,11 +221,24 @@ priv struct CachedBaseFontEntry {
     light_summary: LightBaseSummary
 }
 
+/// Where a font in `CompileCache.font_files` was read from, and what it held.
+@derive(Eq)
+priv struct FontSource {
+    full_path: str
+    digest_hex: str
+}
+
 /// Reusable incremental compilation cache for background workers: avoids re-reading or re-parsing
 /// unchanged base `.ttf` tables and re-compiling unchanged QR and PNG/JPEG glyph contours across edits,
 /// while invalidating whenever the project epoch reloads or an asset's byte digest changes on disk.
 pub struct CompileCache {
+    /// The base font as it is on disk.
     priv base_entry: Option<CachedBaseFontEntry>
+    /// The base font with characters of other fonts, for projects that use some.
+    priv mixed_entry: Option<CachedBaseFontEntry>
+    /// Fonts besides the base font, by their path in the project.
+    priv font_files: Map<str, bglyph.ttf_core.ParsedBaseFont>
+    priv font_sources: Map<str, FontSource>
     priv qr_cache: Map<str, bglyph.contour.GlyphOutline>
     priv qr_matrix_cache: Map<str, bglyph.qr.QrMatrix>
     priv image_cache: Map<str, bglyph.image_glyph.ImageGlyphResult>
@@ -214,6 +252,9 @@ pub struct CompileCache {
 pub fn new_compile_cache() -> CompileCache {
     CompileCache {
         base_entry: .None,
+        mixed_entry: .None,
+        font_files: Map.new(),
+        font_sources: Map.new(),
         qr_cache: Map.new(),
         qr_matrix_cache: Map.new(),
         image_cache: Map.new(),
@@ -223,32 +264,47 @@ pub fn new_compile_cache() -> CompileCache {
     }
 }
 
+// The font a project builds on is the mixed font if it uses characters of other fonts, else its base font.
+
 pub fn cached_units_per_em(cache: view CompileCache) -> Option<u16> {
-    if cache.base_entry is .Some(ent) { .Some(ent.parsed.upem) } else { .None }
+    if cache.mixed_entry is .Some(m) { return .Some(m.parsed.upem) }
+    if cache.base_entry is .Some(b) { .Some(b.parsed.upem) } else { .None }
 }
 
 pub fn cached_base_digest_hex(cache: view CompileCache) -> str {
-    if cache.base_entry is .Some(ent) {
-        ent.digest_hex.clone()
-    } else {
-        ""
-    }
+    if cache.mixed_entry is .Some(m) { return m.digest_hex.clone() }
+    if cache.base_entry is .Some(b) { b.digest_hex.clone() } else { "" }
 }
 
 pub fn cached_base_raw_bytes(cache: view CompileCache) -> Option<Vec<u8>> {
-    if cache.base_entry is .Some(ent) {
-        .Some(ent.raw_bytes.clone())
-    } else {
-        .None
-    }
+    if cache.mixed_entry is .Some(m) { return .Some(m.raw_bytes.clone()) }
+    if cache.base_entry is .Some(b) { .Some(b.raw_bytes.clone()) } else { .None }
 }
 
 pub fn cached_light_base_summary(cache: view CompileCache) -> Option<LightBaseSummary> {
-    if cache.base_entry is .Some(ent) {
-        .Some(ent.light_summary.clone())
-    } else {
-        .None
+    if cache.mixed_entry is .Some(m) { return .Some(m.light_summary.clone()) }
+    if cache.base_entry is .Some(b) { .Some(b.light_summary.clone()) } else { .None }
+}
+
+/// What is known about the licenses of the fonts read last.
+pub fn cached_license_facts(cache: view CompileCache, project_dir: str, proj: view bglyph.model.Project) -> bglyph.font_license.LicenseFacts needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let .Some(base) = cache.base_entry else { return bglyph.font_license.LicenseFacts {} }
+    let others: Vec<bglyph.font_license.FontNote> = []
+    for path in bglyph.model.extra_font_paths(proj, true) {
+        if cache.font_files.get_view(path) is .Some(f) { others.push(bglyph.font_license.note_of(path, f.metadata)) }
     }
+    license_facts(project_dir, proj, base.light_summary.metadata, others)
+}
+
+pub fn license_facts(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    base_meta: view bglyph.ttf_core.FontLicenseMetadata,
+    extra_fonts: [bglyph.font_license.FontNote],
+) -> bglyph.font_license.LicenseFacts needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let notes: Vec<bglyph.font_license.FontNote> = [bglyph.font_license.note_of(proj.font.base, base_meta)]
+    for f in extra_fonts { notes.push(f.clone()) }
+    bglyph.font_license.read_facts(project_dir, proj.font, notes)
 }
 
 pub fn inspect_base_font_preexisting_bgat(
@@ -319,11 +375,8 @@ pub fn load_light_base_summary(
     lang: bglyph.i18n.Lang,
 ) -> (Option<LightBaseSummary>, Option<Vec<u8>>, Vec<bglyph.model.Diagnostic>) needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
-    if load_and_diagnose_base_font_with_bytes(project_dir, proj, lang, mut diags) is .Some(pair) {
-        let def_limits = bglyph.attachments.AttachmentLimits.defaults()
-        let bgat_d = inspect_base_font_preexisting_bgat(proj.font.base, pair.1, def_limits, lang)
-        let summary = extract_light_base_summary_with_bgat(proj.font.base, pair.0, bgat_d)
-        (.Some(summary), .Some(pair.1), move diags)
+    if load_font_in_use(project_dir, proj, lang, mut diags) is .Some(ent) {
+        (.Some(ent.light_summary), .Some(ent.raw_bytes), move diags)
     } else {
         (.None, .None, move diags)
     }
@@ -393,7 +446,7 @@ priv fn hex_codepoint(cp: u32) -> str {
     (try b.to_str()).ok() ?? "0000"
 }
 
-priv fn char_to_single_str(cp: u32) -> str {
+pub fn char_to_single_str(cp: u32) -> str {
     let b = std.bytes.Bytes.with_capacity(4)
     if cp <= 0x7F {
         b.push_byte(cp.to_u8())
@@ -742,6 +795,7 @@ pub fn words_as_rules(r: view bglyph.model.Rule) -> Vec<bglyph.model.Rule> {
             enabled: r.enabled,
             input: r.word(k),
             output,
+            output_font: r.output_font.clone(),
             extra_json: r.extra_json.clone(),
         })
     }
@@ -1239,68 +1293,232 @@ priv fn map_string_gids_checked(
     map_string_gids_with_cmap(base.cmap, text, rule_id, field, is_input, lang, mut diags)
 }
 
-priv fn parse_base_font_bytes_diagnosed(
-    base_rel_path: str,
+priv fn font_problem(code: str, field: str, rule_id: str, message: str, suggestion: str) -> bglyph.model.Diagnostic {
+    bglyph.model.Diagnostic {
+        severity: .Error,
+        code: code.clone(),
+        rule_id: rule_id.clone(),
+        field: field.clone(),
+        message: message.clone(),
+        suggestion: suggestion.clone(),
+    }
+}
+
+/// Parses a font file of the project. `field` and `rule_id` say which one, for the diagnostics.
+priv fn parse_font_diagnosed(
+    rel_path: str,
     bytes: [u8],
+    field: str,
+    rule_id: str,
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> Option<bglyph.ttf_core.ParsedBaseFont> {
     let parsed = bglyph.ttf_core.parse_base_ttf(bytes) catch {
         err => {
-            match err {
-                .UnsupportedTtc => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_TTC",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_ttc", [base_rel_path.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                .UnsupportedCff => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_CFF",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_cff", [base_rel_path.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                .UnsupportedVariableFont => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_VARIABLE_FONT",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_variable", [base_rel_path.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                .UnsupportedWebContainer => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "UNSUPPORTED_WEB_CONTAINER",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_web", [base_rel_path.clone()]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
-                _ => diags.push(bglyph.model.Diagnostic {
-                    severity: .Error,
-                    code: "CORRUPT_BASE_FONT",
-                    rule_id: "",
-                    field: "font.base",
-                    message: bglyph.i18n.fmt(lang, "diag.base_corrupt", [base_rel_path.clone(), "$err"]),
-                    suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
-                }),
+            let (code, message) = match err {
+                .UnsupportedTtc => ("UNSUPPORTED_TTC", bglyph.i18n.fmt(lang, "diag.base_ttc", [rel_path.clone()])),
+                .UnsupportedCff => ("UNSUPPORTED_CFF", bglyph.i18n.fmt(lang, "diag.base_cff", [rel_path.clone()])),
+                .UnsupportedVariableFont => ("UNSUPPORTED_VARIABLE_FONT", bglyph.i18n.fmt(lang, "diag.base_variable", [rel_path.clone()])),
+                .UnsupportedWebContainer => ("UNSUPPORTED_WEB_CONTAINER", bglyph.i18n.fmt(lang, "diag.base_web", [rel_path.clone()])),
+                _ => ("CORRUPT_BASE_FONT", bglyph.i18n.fmt(lang, "diag.base_corrupt", [rel_path.clone(), "$err"])),
             }
+            diags.push(font_problem(code, field, rule_id, message, bglyph.i18n.tr(lang, "diag.base_format.fix")))
             return .None
         },
     }
     .Some(parsed)
 }
 
-priv fn load_and_diagnose_base_font_with_bytes(
+/// Reads a font file of the project. `.None` after reporting why that failed.
+priv fn read_font_diagnosed(
+    project_dir: str,
+    rel_path: str,
+    field: str,
+    rule_id: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !bglyph.model.is_safe_relative_path(rel_path) {
+        diags.push(font_problem(
+            "UNSAFE_ASSET_PATH", field, rule_id, bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [rel_path.clone()]),
+            bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
+        ))
+        return .None
+    }
+    let full = bglyph.model.resolve_asset_path(project_dir, rel_path)
+    if !((try std.sys.Fs.exists(full)).ok() ?? false) {
+        diags.push(font_problem(
+            "BASE_FONT_NOT_FOUND", field, rule_id, bglyph.i18n.fmt(lang, "diag.base_not_found", [rel_path.clone()]),
+            bglyph.i18n.fmt(lang, "diag.base_not_found.fix", [rel_path.clone(), field.clone()]),
+        ))
+        return .None
+    }
+    let read = (try std.sys.Fs.read(full)).ok()
+    if read.is_none() {
+        diags.push(font_problem(
+            "BASE_FONT_IO_ERROR", field, rule_id, bglyph.i18n.fmt(lang, "err.io_failed", [rel_path.clone(), "read failed"]), "",
+        ))
+    }
+    read
+}
+
+/// What a font file says about itself, or why it cannot be used. `label` names it in both.
+pub fn read_font_note(full_path: str, label: str, lang: bglyph.i18n.Lang) -> Result<bglyph.font_license.FontNote, str> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read(full_path)).ok() else {
+        return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [label.clone(), "read failed"]))
+    }
+    let diags: Vec<bglyph.model.Diagnostic> = []
+    if parse_font_diagnosed(label, bytes, "", "", lang, mut diags) is .Some(f) { return .Ok(bglyph.font_license.note_of(label, f.metadata)) }
+    .Err(diags[0].message.clone())
+}
+
+/// Makes sure `cache.font_files` holds the font at `rel_path` as it is on disk. With `trust`, a font that
+/// was read from there before is taken as unchanged.
+priv fn ensure_font_file(
+    mut cache: CompileCache,
+    trust: bool,
+    project_dir: str,
+    rel_path: str,
+    field: str,
+    rule_id: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> bool needs { std.sys.Fs } {
+    let full_path = bglyph.model.resolve_asset_path(project_dir, rel_path)
+    let known_digest: Option<str> = .None
+    if cache.font_sources.get_view(rel_path) is .Some(known) {
+        if known.full_path == full_path { known_digest = .Some(known.digest_hex.clone()) }
+    }
+    if trust && known_digest.is_some() { return true }
+    let bytes_opt = read_font_diagnosed(project_dir, rel_path, field, rule_id, lang, mut diags)
+    let digest_hex = if bytes_opt is .Some(b) { std.enc.hex_str(std.hash.blake3(b)[0..16]) } else { "" }
+    if bytes_opt.is_some() && known_digest == .Some(digest_hex.clone()) { return true }
+    cache.font_sources.remove(rel_path.clone())
+    cache.font_files.remove(rel_path.clone())
+    let .Some(bytes) = bytes_opt else { return false }
+    let .Some(parsed) = parse_font_diagnosed(rel_path, bytes, field, rule_id, lang, mut diags) else { return false }
+    cache.font_files.insert(rel_path.clone(), move parsed)
+    cache.font_sources.insert(rel_path.clone(), FontSource { full_path, digest_hex })
+    true
+}
+
+/// Brings `cache.mixed_entry` in line with the fonts the project uses besides its base font, which
+/// `cache.base_entry` has to hold. `false` after reporting what is wrong with the entries of
+/// `font.parts`; the font of a single rule is reported when that rule is planned.
+priv fn ensure_mixed_font(
+    mut cache: CompileCache,
+    trust: bool,
     project_dir: str,
     proj: view bglyph.model.Project,
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
-) -> Option<(bglyph.ttf_core.ParsedBaseFont, Vec<u8>)> needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs } {
+    let wanted = bglyph.model.extra_font_paths(proj, true)
+    for path in cache.font_sources.keys() {
+        if !wanted.contains(path) {
+            cache.font_sources.remove(path.clone())
+            cache.font_files.remove(path)
+        }
+    }
+    if wanted.is_empty() {
+        cache.mixed_entry = .None
+        return true
+    }
+    let complete = true
+    for i in 0..proj.font.parts.len() {
+        if !ensure_font_file(mut cache, trust, project_dir, proj.font.parts[i].font, "font.parts[$i].font", "", lang, mut diags) {
+            complete = false
+        }
+    }
+    if !complete {
+        cache.mixed_entry = .None
+        return false
+    }
+    let reported_later: Vec<bglyph.model.Diagnostic> = []
+    for r in proj.rules {
+        if r.enabled && r.own_font() is .Some(path) {
+            let _ = ensure_font_file(mut cache, trust, project_dir, path, "", "", lang, mut reported_later)
+        }
+    }
+
+    let .Some(base) = cache.base_entry else { return false }
+    let w = std.json.Writer.new()
+    bglyph.model.write_font_parts_json(mut w, proj.font.parts)
+    let recipe = "${base.digest_hex}|${w.finish()}"
+    let notes: Vec<bglyph.font_license.FontNote> = []
+    for path in wanted {
+        if cache.font_sources.get_view(path) is .Some(src) { recipe.push("|${src.digest_hex}") }
+        if cache.font_files.get_view(path) is .Some(f) { notes.push(bglyph.font_license.note_of(path, f.metadata)) }
+    }
+    let digest_hex = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(recipe))[0..16])
+    if cache.mixed_entry is .Some(m) {
+        if m.digest_hex == digest_hex && m.full_path == base.full_path { return true }
+    }
+
+    let mixed = match try bglyph.font_mix.mix_fonts(base.parsed, proj.font.parts, cache.font_files, font_credits(notes)) {
+        .Ok(m) => m,
+        .Err(e) => {
+            diags.push(match e {
+                .TooManyGlyphs { count } => font_problem(
+                    "FONT_MIX_TOO_MANY_GLYPHS", "font.parts", "", bglyph.i18n.fmt(lang, "diag.font_mix_too_many", ["$count"]),
+                    bglyph.i18n.tr(lang, "diag.font_mix_too_many.fix"),
+                ),
+                .BadGlyph { font } => font_problem(
+                    "FONT_MIX_BAD_GLYPH", "font.parts", "", bglyph.i18n.fmt(lang, "diag.font_mix_bad_glyph", [font.clone()]),
+                    bglyph.i18n.tr(lang, "diag.font_mix_bad_glyph.fix"),
+                ),
+                .BadTable { tag } => font_problem(
+                    "FONT_MIX_FAILED", "font.parts", "", bglyph.i18n.fmt(lang, "diag.font_mix_failed", [tag.clone()]), "",
+                ),
+            })
+            cache.mixed_entry = .None
+            return false
+        },
+    }
+    let .Some(parsed) = parse_font_diagnosed(proj.font.base, mixed.bytes, "font.parts", "", lang, mut diags) else {
+        cache.mixed_entry = .None
+        return false
+    }
+    let summary = extract_light_base_summary_with_bgat(proj.font.base, parsed, base.light_summary.base_bgat_diag.clone())
+    // The copyright notice of the mixed font also names the other fonts
+    summary.metadata = base.light_summary.metadata.clone()
+    for i in 0..proj.font.parts.len() {
+        summary.part_notes.push(FontPartNote {
+            characters: proj.font.parts[i].characters,
+            font: proj.font.parts[i].font.clone(),
+            count: mixed.supplied[i],
+            example: mixed.examples[i].clone(),
+        })
+    }
+    summary.extra_fonts = notes
+    cache.mixed_entry = .Some(CachedBaseFontEntry {
+        full_path: base.full_path.clone(),
+        digest_hex,
+        raw_bytes: mixed.bytes,
+        parsed: move parsed,
+        light_summary: move summary,
+    })
+    true
+}
+
+/// What the copyright notice of the mixed font says about the other fonts.
+priv fn font_credits(notes: [bglyph.font_license.FontNote]) -> str {
+    let lines: Vec<str> = []
+    for n in notes {
+        let line = "Contains characters of ${n.family}."
+        if !n.copyright.is_empty() { line.push(" ${n.copyright}") }
+        if !lines.contains(line) { lines.push(line) }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Reads the base font and puts in the characters of the other fonts the project uses.
+priv fn load_font_in_use(
+    project_dir: str,
+    proj: view bglyph.model.Project,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<CachedBaseFontEntry> needs { std.sys.Fs } {
     if proj.font.family.trim().is_empty() {
         diags.push(bglyph.model.Diagnostic {
             severity: .Error,
@@ -1312,45 +1530,10 @@ priv fn load_and_diagnose_base_font_with_bytes(
         })
     }
 
-    if !bglyph.model.is_safe_relative_path(proj.font.base) {
-        diags.push(bglyph.model.Diagnostic {
-            severity: .Error,
-            code: "UNSAFE_ASSET_PATH",
-            rule_id: "",
-            field: "font.base",
-            message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [proj.font.base.clone()]),
-            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-        })
+    let .Some(bytes) = read_font_diagnosed(project_dir, proj.font.base, "font.base", "", lang, mut diags) else {
         return .None
     }
-
-    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
-    let exists = (try std.sys.Fs.exists(base_full)).ok() ?? false
-    if !exists {
-        diags.push(bglyph.model.Diagnostic {
-            severity: .Error,
-            code: "BASE_FONT_NOT_FOUND",
-            rule_id: "",
-            field: "font.base",
-            message: bglyph.i18n.fmt(lang, "diag.base_not_found", [proj.font.base.clone()]),
-            suggestion: bglyph.i18n.fmt(lang, "diag.base_not_found.fix", [proj.font.base.clone()]),
-        })
-        return .None
-    }
-
-    let .Some(bytes) = (try std.sys.Fs.read(base_full)).ok() else {
-        diags.push(bglyph.model.Diagnostic {
-            severity: .Error,
-            code: "BASE_FONT_IO_ERROR",
-            rule_id: "",
-            field: "font.base",
-            message: bglyph.i18n.fmt(lang, "err.io_failed", [proj.font.base.clone(), "read failed"]),
-            suggestion: "",
-        })
-        return .None
-    }
-
-    let .Some(parsed) = parse_base_font_bytes_diagnosed(proj.font.base, bytes, lang, mut diags) else {
+    let .Some(parsed) = parse_font_diagnosed(proj.font.base, bytes, "font.base", "", lang, mut diags) else {
         return .None
     }
 
@@ -1366,24 +1549,22 @@ priv fn load_and_diagnose_base_font_with_bytes(
     }
 
     let def_limits = bglyph.attachments.AttachmentLimits.defaults()
-    if inspect_base_font_preexisting_bgat(proj.font.base, bytes, def_limits, lang) is .Some(bgat_err) {
-        diags.push(bgat_err)
+    let bgat_diag = inspect_base_font_preexisting_bgat(proj.font.base, bytes, def_limits, lang)
+    if bgat_diag is .Some(bgat_err) {
+        diags.push(bgat_err.clone())
     }
 
-    .Some((move parsed, move bytes))
-}
-
-priv fn load_and_diagnose_base_font(
-    project_dir: str,
-    proj: view bglyph.model.Project,
-    lang: bglyph.i18n.Lang,
-    mut diags: Vec<bglyph.model.Diagnostic>,
-) -> Option<bglyph.ttf_core.ParsedBaseFont> needs { std.sys.Fs } {
-    if load_and_diagnose_base_font_with_bytes(project_dir, proj, lang, mut diags) is .Some(pair) {
-        .Some(pair.0)
-    } else {
-        .None
-    }
+    let cache = new_compile_cache()
+    let light_summary = extract_light_base_summary_with_bgat(proj.font.base, parsed, bgat_diag)
+    cache.base_entry = .Some(CachedBaseFontEntry {
+        full_path: bglyph.model.resolve_asset_path(project_dir, proj.font.base),
+        digest_hex: std.enc.hex_str(std.hash.blake3(bytes)[0..16]),
+        raw_bytes: move bytes,
+        parsed: move parsed,
+        light_summary: move light_summary,
+    })
+    if !ensure_mixed_font(mut cache, false, project_dir, proj, lang, mut diags) { return .None }
+    if cache.mixed_entry.is_some() { cache.mixed_entry } else { cache.base_entry }
 }
 
 @derive(Eq)
@@ -2251,10 +2432,11 @@ priv fn map_rule_input(
 }
 
 /// Identifies what an output shows, so that two rules can tell whether they draw the same thing.
-priv fn output_signature(output: view bglyph.model.RuleOutput) -> str {
-    match output {
-        .Text { value, .. } => "line:$value",
-        .Url { value, .. } => "line:$value",
+priv fn output_signature(rule: view bglyph.model.Rule) -> str {
+    let font = rule.own_font() ?? ""
+    match rule.output {
+        .Text { value, .. } => "line:$font:$value",
+        .Url { value, .. } => "line:$font:$value",
         .Image { path, threshold, .. } => "img:$path:$threshold",
         .Qr { value, ecc, .. } => "qr:${ecc.as_str()}:$value",
     }
@@ -2669,7 +2851,7 @@ priv fn register_undrawn_composition(
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) {
-    let sig = output_signature(rule.output)
+    let sig = output_signature(rule)
     let label = output_label(rule.output)
     let n = frame.segments.len()
     let shape = match comp {
@@ -2893,16 +3075,16 @@ priv fn load_image_cells(
     }
 }
 
-/// The text of a text or URL output, set in the base font.
+/// The text of a text or URL output, set in `font`.
 priv fn draw_output_line(
-    base: view bglyph.ttf_core.ParsedBaseFont,
+    font: view bglyph.ttf_core.ParsedBaseFont,
     rule: view bglyph.model.Rule,
     field_base: str,
     lines: [Vec<u16>],
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> bglyph.drawing.LineDrawing {
-    let line = bglyph.drawing.draw_text_block(base, lines)
+    let line = bglyph.drawing.draw_text_block(font, lines)
     let field = "$field_base.output.value"
     if line.is_blank() {
         note(mut diags, .Warning, "DRAWING_BLANK", rule.id, field, bglyph.i18n.fmt(lang, "diag.drawing_blank", [rule.id.clone()]), "")
@@ -2957,6 +3139,7 @@ priv fn draw_composition(
     use_cache: bool,
     project_dir: str,
     base: view bglyph.ttf_core.ParsedBaseFont,
+    text_font: view bglyph.ttf_core.ParsedBaseFont,
     rule: view bglyph.model.Rule,
     field_base: str,
     comp: view bglyph.model.Composition,
@@ -2976,7 +3159,7 @@ priv fn draw_composition(
             let is_line = rule.output is .Text { .. } || rule.output is .Url { .. }
             let qr_scale: Option<(u32, f64)> = .None
             let (parts, cuts) = if is_line {
-                let line = draw_output_line(base, rule, field_base, lines, lang, mut diags)
+                let line = draw_output_line(text_font, rule, field_base, lines, lang, mut diags)
                 let cuts = bglyph.contour.slice_cuts(line.width, shares, .None)?
                 (bglyph.contour.slice_polygons(bglyph.drawing.line_polygons(line), cuts)?, cuts)
             } else {
@@ -3039,7 +3222,7 @@ priv fn draw_composition(
                     c
                 },
                 _ => {
-                    let line = draw_output_line(base, rule, field_base, lines, lang, mut diags)
+                    let line = draw_output_line(text_font, rule, field_base, lines, lang, mut diags)
                     let set_width_em = std.f64.max(1.0, line.width.to_f64()) / base.upem.to_f64()
                     let scale = if width_em is .Some(w) { w.val() / set_width_em } else { 1.0 }
                     let drawn = if partition {
@@ -3128,7 +3311,7 @@ priv fn draw_composition(
                     painted
                 },
                 _ => {
-                    let line = draw_output_line(base, rule, field_base, lines, lang, mut diags)
+                    let line = draw_output_line(text_font, rule, field_base, lines, lang, mut diags)
                     h = bglyph.drawing.scaled_line_height(line, w)
                     let outline = bglyph.drawing.scale_line_into_glyph(line, rf.local_center[0], rf.local_center[1], w)?
                     check_reveal_ground(base, rule, field_base, frame, rf, .Line(line), h, lang, mut diags)
@@ -3408,15 +3591,63 @@ priv fn plan_word(
         register_rule_undrawn(mut reg, rule_idx, rule, field_base, .None, [], base_rel_path, .None, lang, mut diags)
         return
     }
-    let cmap_view: Option<view Map<u32, u16>> = .Some(base.cmap)
+    let own: Option<bglyph.ttf_core.ParsedBaseFont> = .None
+    if rule.own_font() is .Some(path) {
+        own = own_font_for_rule(mut cache, project_dir, base, rule, path, field_base, lang, mut diags)
+        if own.is_none() {
+            register_rule_undrawn(
+                mut reg, rule_idx, rule, field_base, .Some(base.cmap), base.h_advances, base_rel_path,
+                base.colr_incompatible_reason.clone(), lang, mut diags,
+            )
+            return
+        }
+    }
+    let own_font: Option<view bglyph.ttf_core.ParsedBaseFont> = if own is .Some(f) { .Some(f) } else { .None }
+    let cmap_view: Option<view Map<u32, u16>> = if own_font is .Some(f) { .Some(f.cmap) } else { .Some(base.cmap) }
     let content = check_output_content(rule, field_base, cmap_view, lang, mut diags)
     if rule.output.composition_view() is .Some(comp) {
         plan_composed_rule(
-            mut reg, mut cache, use_cache, project_dir, base, base_rel_path, rule_idx, rule, field_base, comp, content, lang, mut diags,
+            mut reg, mut cache, use_cache, project_dir, base, own_font, base_rel_path, rule_idx, rule, field_base, comp, content, lang, mut diags,
         )
     } else {
-        plan_standard_rule(mut reg, mut cache, use_cache, project_dir, base, rule_idx, rule, field_base, content, lang, mut diags)
+        plan_standard_rule(mut reg, mut cache, use_cache, project_dir, base, own_font, rule_idx, rule, field_base, content, lang, mut diags)
     }
+}
+
+/// The characters of a rule's text in the font it has for itself, in the units of the base font.
+/// `.None` after reporting why not.
+priv fn own_font_for_rule(
+    mut cache: CompileCache,
+    project_dir: str,
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    rule: view bglyph.model.Rule,
+    path: str,
+    field_base: str,
+    lang: bglyph.i18n.Lang,
+    mut diags: Vec<bglyph.model.Diagnostic>,
+) -> Option<bglyph.ttf_core.ParsedBaseFont> needs { std.sys.Fs } {
+    let field = "$field_base.outputFont"
+    if !ensure_font_file(mut cache, true, project_dir, path, field, rule.id, lang, mut diags) { return .None }
+    let .Some(font) = cache.font_files.get_view(path) else { return .None }
+    let text = match rule.output {
+        .Text { value, .. } => value.clone(),
+        .Url { value, .. } => value.clone(),
+        _ => "",
+    }
+    let made = try bglyph.font_mix.font_for_text(font, base, text)
+    if made.is_err() {
+        diags.push(font_problem(
+            "FONT_MIX_BAD_GLYPH", field, rule.id, bglyph.i18n.fmt(lang, "diag.font_mix_bad_glyph", [path.clone()]), "",
+        ))
+    }
+    let .Ok((small, borrowed)) = made else { return .None }
+    if !borrowed.is_empty() {
+        note(
+            mut diags, .Info, "OUTPUT_FONT_LACKS_CHARACTERS", rule.id, field,
+            bglyph.i18n.fmt(lang, "diag.output_font_lacks", [borrowed, rule.id.clone()]), "",
+        )
+    }
+    .Some(small)
 }
 
 priv fn plan_standard_rule(
@@ -3425,6 +3656,7 @@ priv fn plan_standard_rule(
     use_cache: bool,
     project_dir: str,
     base: view bglyph.ttf_core.ParsedBaseFont,
+    own_font: Option<view bglyph.ttf_core.ParsedBaseFont>,
     rule_idx: u64,
     rule: view bglyph.model.Rule,
     field_base: str,
@@ -3435,13 +3667,15 @@ priv fn plan_standard_rule(
     let input_gids = map_rule_input(rule, field_base, .Some(base.cmap), lang, mut diags)
     if !content.usable {
         register_standard_rule(
-            mut reg, false, rule_idx, rule, field_base, input_gids, .LightOpaque { token: output_signature(rule.output) }, 0,
+            mut reg, false, rule_idx, rule, field_base, input_gids, .LightOpaque { token: output_signature(rule) }, 0,
             base.h_advances, lang, mut diags,
         )
         return
     }
-    if content.lines.len() > 1 {
-        match try bglyph.drawing.text_block_glyphs(base, content.lines) {
+    // Letters of the base font can stay glyphs of their own; everything else is drawn
+    if content.lines.len() > 1 || (own_font.is_some() && content.lines.len() == 1) {
+        let text_font: view bglyph.ttf_core.ParsedBaseFont = if own_font is .Some(f) { f } else { base }
+        match try bglyph.drawing.text_block_glyphs(text_font, content.lines) {
             .Ok(outlines) => {
                 let adv: i32 = 0
                 for o in outlines { adv += o.advance_width.to_i32() }
@@ -3491,6 +3725,7 @@ priv fn plan_composed_rule(
     use_cache: bool,
     project_dir: str,
     base: view bglyph.ttf_core.ParsedBaseFont,
+    own_font: Option<view bglyph.ttf_core.ParsedBaseFont>,
     base_rel_path: str,
     rule_idx: u64,
     rule: view bglyph.model.Rule,
@@ -3511,8 +3746,9 @@ priv fn plan_composed_rule(
         register_undrawn_composition(mut reg, rule_idx, rule, field_base, comp, frame, lang, mut diags)
         return
     }
+    let text_font: view bglyph.ttf_core.ParsedBaseFont = if own_font is .Some(f) { f } else { base }
     let drawn = match try draw_composition(
-        mut cache, use_cache, project_dir, base, rule, field_base, comp, frame, content.lines, lang, mut diags,
+        mut cache, use_cache, project_dir, base, text_font, rule, field_base, comp, frame, content.lines, lang, mut diags,
     ) {
         .Ok(.Some(d)) => d,
         .Ok(.None) => return,
@@ -3594,7 +3830,9 @@ priv fn register_rule_undrawn(
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) {
-    let content = check_output_content(rule, field_base, cmap_opt, lang, mut diags)
+    // Which characters the rule's own font has is known when it is planned
+    let output_cmap: Option<view Map<u32, u16>> = if rule.own_font().is_some() { .None } else { cmap_opt }
+    let content = check_output_content(rule, field_base, output_cmap, lang, mut diags)
     if rule.output.composition_view() is .Some(comp) {
         if frame_composition(
             rule, field_base, comp, cmap_opt, h_advances, reg.upem, base_rel_path, colr_incompat_opt, lang, mut diags,
@@ -3607,7 +3845,7 @@ priv fn register_rule_undrawn(
     let action: SubstActionSpec = if content.lines.len() == 1 {
         .ExpandToBaseGids { dst_gids: content.lines[0].clone() }
     } else {
-        .LightOpaque { token: output_signature(rule.output) }
+        .LightOpaque { token: output_signature(rule) }
     }
     register_standard_rule(mut reg, false, rule_idx, rule, field_base, input_gids, move action, 0, h_advances, lang, mut diags)
 }
@@ -4065,14 +4303,15 @@ pub fn validate_project_with_limits(
     lang: bglyph.i18n.Lang,
 ) -> ValidationReport needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
-    let base_opt = load_and_diagnose_base_font(project_dir.clone(), proj, lang, mut diags)
+    let base_opt = load_font_in_use(project_dir.clone(), proj, lang, mut diags)
     let meta_opt: Option<bglyph.ttf_core.FontLicenseMetadata> = if base_opt is .Some(b) {
-        .Some(b.metadata.clone())
+        .Some(b.light_summary.metadata.clone())
     } else {
         .None
     }
+    let extra_fonts: Vec<bglyph.font_license.FontNote> = if base_opt is .Some(b) { b.light_summary.extra_fonts.clone() } else { [] }
     let base_view: Option<view bglyph.ttf_core.ParsedBaseFont> = if base_opt is .Some(b) {
-        .Some(b)
+        .Some(b.parsed)
     } else {
         .None
     }
@@ -4081,6 +4320,7 @@ pub fn validate_project_with_limits(
     ValidationReport {
         diagnostics: move diags,
         base_metadata: move meta_opt,
+        extra_fonts: move extra_fonts,
         rule_plans: plan.rule_summaries,
     }
 }
@@ -4252,16 +4492,16 @@ pub fn compile_project_ttf(
     lang: bglyph.i18n.Lang,
 ) -> Result<CompiledTtf, Vec<bglyph.model.Diagnostic>> needs { std.sys.Fs } {
     let diags: Vec<bglyph.model.Diagnostic> = []
-    let .Some(base) = load_and_diagnose_base_font(project_dir, proj, lang, mut diags) else {
+    let .Some(base) = load_font_in_use(project_dir, proj, lang, mut diags) else {
         return .Err(diags)
     }
-    let plan = validate_and_plan_rules(project_dir, proj, .Some(base), lang, mut diags)
+    let plan = validate_and_plan_rules(project_dir, proj, .Some(base.parsed), lang, mut diags)
     if bglyph.model.has_errors(diags) {
         return .Err(diags)
     }
     let appended_cnt = plan.appended_glyphs.len()
     let active_cnt = plan.active_logical_rule_count
-    let ttf_bytes = match assemble_ttf_from_plans(base, proj.font.family, plan, lang) {
+    let ttf_bytes = match assemble_ttf_from_plans(base.parsed, proj.font.family, plan, lang) {
         .Ok(b) => b,
         .Err(d) => {
             diags.push(d)
@@ -4270,8 +4510,9 @@ pub fn compile_project_ttf(
     }
     .Ok(CompiledTtf {
         ttf_bytes: move ttf_bytes,
-        units_per_em: base.upem,
-        base_metadata: base.metadata,
+        units_per_em: base.parsed.upem,
+        base_metadata: base.light_summary.metadata,
+        extra_fonts: base.light_summary.extra_fonts,
         diagnostics: move diags,
         appended_glyph_count: appended_cnt,
         active_rule_count: active_cnt,
@@ -4325,18 +4566,6 @@ priv fn compile_project_ttf_cached_inner(
             suggestion: bglyph.i18n.tr(lang, "diag.empty_family.fix"),
         })
     }
-    if !bglyph.model.is_safe_relative_path(proj.font.base) {
-        diags.push(bglyph.model.Diagnostic {
-            severity: .Error,
-            code: "UNSAFE_ASSET_PATH",
-            rule_id: "",
-            field: "font.base",
-            message: bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [proj.font.base.clone()]),
-            suggestion: bglyph.i18n.tr(lang, "diag.unsafe_rel_path.fix"),
-        })
-        return .Err(diags)
-    }
-
     let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
     let trusted_hit = if trust_cached_base {
         if cache.base_entry is .Some(ent) {
@@ -4349,27 +4578,7 @@ priv fn compile_project_ttf_cached_inner(
     }
 
     if !trusted_hit {
-        let exists = (try std.sys.Fs.exists(base_full)).ok() ?? false
-        if !exists {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "BASE_FONT_NOT_FOUND",
-                rule_id: "",
-                field: "font.base",
-                message: bglyph.i18n.fmt(lang, "diag.base_not_found", [proj.font.base.clone()]),
-                suggestion: bglyph.i18n.fmt(lang, "diag.base_not_found.fix", [proj.font.base.clone()]),
-            })
-            return .Err(diags)
-        }
-        let .Some(base_raw) = (try std.sys.Fs.read(base_full)).ok() else {
-            diags.push(bglyph.model.Diagnostic {
-                severity: .Error,
-                code: "BASE_FONT_IO_ERROR",
-                rule_id: "",
-                field: "font.base",
-                message: bglyph.i18n.fmt(lang, "err.io_failed", [proj.font.base.clone(), "read failed"]),
-                suggestion: "",
-            })
+        let .Some(base_raw) = read_font_diagnosed(project_dir, proj.font.base, "font.base", "", lang, mut diags) else {
             return .Err(diags)
         }
         let base_hash = std.enc.hex_str(std.hash.blake3(base_raw)[0..16])
@@ -4380,7 +4589,7 @@ priv fn compile_project_ttf_cached_inner(
         }
         if !cache_hit {
             cache.base_entry = .None
-            let .Some(parsed) = parse_base_font_bytes_diagnosed(proj.font.base, base_raw, lang, mut diags) else {
+            let .Some(parsed) = parse_font_diagnosed(proj.font.base, base_raw, "font.base", "", lang, mut diags) else {
                 return .Err(diags)
             }
             if bglyph.model.has_errors(diags) {
@@ -4399,7 +4608,17 @@ priv fn compile_project_ttf_cached_inner(
         }
     }
 
-    let .Some(base_ent) = cache.base_entry else {
+    if !ensure_mixed_font(mut cache, trust_cached_base, project_dir, proj, lang, mut diags) {
+        return .Err(diags)
+    }
+    let in_use: Option<view CachedBaseFontEntry> = if cache.mixed_entry is .Some(m) {
+        .Some(m)
+    } else if cache.base_entry is .Some(b) {
+        .Some(b)
+    } else {
+        .None
+    }
+    let .Some(base_ent) = in_use else {
         return .Err(diags)
     }
 
@@ -4422,6 +4641,9 @@ priv fn compile_project_ttf_cached_inner(
     // while borrowing `base_ent.parsed` without aliasing `cache`.
     let temp_cache = CompileCache {
         base_entry: .None,
+        mixed_entry: .None,
+        font_files: std.mem.take(mut cache.font_files),
+        font_sources: std.mem.take(mut cache.font_sources),
         qr_cache: std.mem.take(mut cache.qr_cache),
         qr_matrix_cache: std.mem.take(mut cache.qr_matrix_cache),
         image_cache: std.mem.take(mut cache.image_cache),
@@ -4442,6 +4664,8 @@ priv fn compile_project_ttf_cached_inner(
         lang,
         mut diags,
     )
+    cache.font_files = temp_cache.font_files
+    cache.font_sources = temp_cache.font_sources
     cache.qr_cache = temp_cache.qr_cache
     cache.qr_matrix_cache = temp_cache.qr_matrix_cache
     cache.image_cache = temp_cache.image_cache
@@ -4455,7 +4679,8 @@ priv fn compile_project_ttf_cached_inner(
 
     let appended_cnt = plan.appended_glyphs.len()
     let active_cnt = plan.active_logical_rule_count
-    let meta_clone = base_ent.parsed.metadata.clone()
+    let meta_clone = base_ent.light_summary.metadata.clone()
+    let extra_fonts = base_ent.light_summary.extra_fonts.clone()
     let ttf_bytes = match assemble_ttf_from_plans(base_ent.parsed, proj.font.family, plan, lang) {
         .Ok(b) => b,
         .Err(d) => {
@@ -4469,6 +4694,7 @@ priv fn compile_project_ttf_cached_inner(
         ttf_bytes: move ttf_bytes,
         units_per_em: base_ent.parsed.upem,
         base_metadata: move meta_clone,
+        extra_fonts: move extra_fonts,
         diagnostics: move diags,
         appended_glyph_count: appended_cnt,
         active_rule_count: active_cnt,
@@ -4723,7 +4949,9 @@ priv fn finalize_and_write_distribution(
         artifacts.push(p)
     }
 
-    let lic_files = collect_distribution_license_files(project_dir, proj, compiled_ttf.base_metadata)
+    let facts = license_facts(project_dir, proj, compiled_ttf.base_metadata, compiled_ttf.extra_fonts)
+    for w in bglyph.font_license.license_warnings(proj.font, facts, lang) { diags.push(w.clone()) }
+    let lic_files = collect_distribution_license_files(project_dir, proj, facts)
     for lf in lic_files {
         let lp = bglyph.model.host_join(out_dir, lf.filename)
         if (try std.sys.Fs.write_atomic(lp.clone(), lf.contents)).is_ok() {
@@ -4759,6 +4987,7 @@ priv fn finalize_and_write_distribution(
         active_rule_count: compiled_ttf.active_rule_count,
         appended_glyph_count: compiled_ttf.appended_glyph_count,
         base_metadata: compiled_ttf.base_metadata,
+        extra_fonts: compiled_ttf.extra_fonts,
         artifacts: move artifacts,
         diagnostics: move diags,
         rule_plans: compiled_ttf.rule_plans,
@@ -4904,54 +5133,72 @@ pub fn export_project_distribution_cached(
     )
 }
 
-/// Produces clean distribution license & attribution files to accompany exported `.ttf`/`.woff2`
+/// Produces the license files and the notice that accompany exported `.ttf`/`.woff2`
 /// without leaking `project.json`, trigger secrets, proposals, or local machine paths into `dist/`.
-pub fn collect_distribution_license_files(
+priv fn collect_distribution_license_files(
     project_dir: str,
     proj: view bglyph.model.Project,
-    meta: view bglyph.ttf_core.FontLicenseMetadata,
-) -> Vec<LicenseArtifact> needs { std.sys.Fs } {
+    facts: view bglyph.font_license.LicenseFacts,
+) -> Vec<LicenseArtifact> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let out: Vec<LicenseArtifact> = []
-
-    // Copy sibling license file from the base font's directory if present (e.g. OFL.txt, LICENSE.txt, LICENSE)
-    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
-    let base_dir = bglyph.model.host_parent(base_full)
-    let eff_base_dir = if base_dir.is_empty() { "." } else { base_dir }
-    for cand in ["OFL.txt", "LICENSE.txt", "LICENSE", "FONT_LICENSE.txt"] {
-        let p = bglyph.model.host_join(eff_base_dir, cand)
-        let ex = (try std.sys.Fs.exists(p)).ok() ?? false
-        if ex {
-            if (try std.sys.Fs.read(p)).ok() is .Some(raw) {
-                let out_name = if cand == "LICENSE" { "BASE_FONT_LICENSE.txt" } else { cand.clone() }
-                out.push(LicenseArtifact { filename: out_name, contents: move raw })
-            }
+    let given: Vec<(str, str)> = []
+    for f in bglyph.font_license.plan_files(project_dir, proj.font, facts) {
+        let contents: Vec<u8> = match f.contents {
+            .Ofl { note } => std.bytes.of_str(bglyph.font_license.full_ofl(note)),
+            .OnDisk { path } => {
+                // What must not go along, such as a link, was sorted out when the facts were read
+                let .Some(raw) = (try std.sys.Fs.read(path)).ok() else { continue }
+                raw
+            },
         }
+        for font in f.fonts { given.push((font.clone(), f.name.clone())) }
+        out.push(LicenseArtifact { filename: f.name.clone(), contents: move contents })
     }
 
     let notice = "Derivative Font Attribution and License Notice\n"
     notice.push("==============================================\n\n")
     notice.push("Derivative Font Family: ${proj.font.family}\n")
-    notice.push("Base Font Family:       ${meta.family}\n")
-    if !meta.copyright.is_empty() {
-        notice.push("Base Font Copyright:    ${meta.copyright}\n")
-    }
-    if !meta.license_description.is_empty() {
-        notice.push("\nBase Font License:\n${meta.license_description}\n")
-    } else {
-        notice.push("\nBase Font License:      (Not embedded in base font name table; verify original base font terms before redistribution.)\n")
-    }
-    if !meta.license_url.is_empty() {
-        notice.push("License URL:            ${meta.license_url}\n")
+    for i in 0..facts.fonts.len() {
+        let .Some(f) = facts.fonts.get_view(i) else { continue }
+        let n = f.note
+        if i == 0 {
+            notice.push("Base Font Family:       ${n.family}\n")
+            if !n.copyright.is_empty() { notice.push("Base Font Copyright:    ${n.copyright}\n") }
+        } else {
+            notice.push("\nAlso Contains Characters Of: ${n.family}${if n.subfamily.is_empty() { "" } else { " (${n.subfamily})" }}\n")
+            if !n.copyright.is_empty() { notice.push("Copyright:              ${n.copyright}\n") }
+        }
+        let files: Vec<str> = []
+        for g in given {
+            if g.0 == n.path && !files.contains(g.1) { files.push(g.1.clone()) }
+        }
+        let title = if i == 0 { "Base Font License" } else { "License" }
+        if !n.license_description.is_empty() {
+            notice.push("${if i == 0 { "\n" } else { "" }}$title:\n${n.license_description}\n")
+        }
+        if !n.license_url.is_empty() { notice.push("License URL:            ${n.license_url}\n") }
+        if !files.is_empty() {
+            notice.push("License File:           ${std.text.join(files, ", ")}\n")
+        } else if bglyph.font_license.source_of(proj.font, facts, n.path) == .Some(.NotNeeded) {
+            notice.push("License File:           (None. Whoever made this font file marked it as not needed.)\n")
+        } else {
+            notice.push("License File:           (None found. Verify the original terms of this font before redistribution.)\n")
+        }
     }
     notice.push("\nModification Summary:\n")
     notice.push("- Derived from the base font above by appending custom OpenType glyphs and GSUB ligature/expansion lookups.\n")
-    notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the base font's license terms above (NOT by BloodyGlyphantom's tool MIT License).\n")
+    if facts.fonts.len() < 2 {
+        notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the base font's license terms above (NOT by BloodyGlyphantom's tool MIT License).\n")
+    } else {
+        notice.push("- Characters of the other fonts listed above were scaled to the base font and added to it, without their hinting, kerning, or ligatures.\n")
+        notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the license terms of all fonts listed above together (NOT by BloodyGlyphantom's tool MIT License). Make sure that they allow being combined.\n")
+    }
     if !proj.attachments.is_empty() {
         notice.push("- Embedded File Attachments (BGAT table): This font embeds ${proj.attachments.len()} attached file(s). Each embedded file remains governed by its own respective copyright, license, and usage terms (attached files do NOT automatically inherit BloodyGlyphantom's MIT License or the base font's license).\n")
     }
 
     out.push(LicenseArtifact {
-        filename: "FONT_LICENSE_NOTICE.txt",
+        filename: bglyph.font_license.NOTICE_NAME,
         contents: std.bytes.of_str(notice),
     })
     out

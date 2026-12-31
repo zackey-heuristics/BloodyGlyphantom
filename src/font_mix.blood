@@ -1,0 +1,555 @@
+/// Puts characters of other fonts into a base font, so that everything else sees one font: the
+/// character map leads to the new glyphs, and the base font's own rules for joining characters no longer
+/// apply to them.
+namespace bglyph.font_mix
+
+@derive(Eq, Show)
+pub enum MixError {
+    /// The mixed font would have more glyphs than a font can hold.
+    TooManyGlyphs { count: u64 }
+    /// A glyph of `font` does not fit, for example because it is enlarged too much.
+    BadGlyph { font: str }
+    BadTable { tag: str }
+}
+
+/// The group a character belongs to. `.None` for control characters and for scripts of their own, such
+/// as Greek, which stay with the base font.
+pub fn group_of(cp: u32) -> Option<bglyph.model.CharGroup> {
+    if cp < 0x20 || (cp >= 0x7F && cp < 0xA0) { return .None }
+    let is_latin = cp < 0x7F
+        || cp == 0xA0
+        || (cp >= 0xC0 && cp <= 0x24F && cp != 0xD7 && cp != 0xF7)
+        || (cp >= 0x1E00 && cp <= 0x1EFF)
+        || (cp >= 0xFF10 && cp <= 0xFF19)
+        || (cp >= 0xFF21 && cp <= 0xFF3A)
+        || (cp >= 0xFF41 && cp <= 0xFF5A)
+    if is_latin { return .Some(.Latin) }
+    if (cp >= 0x3041 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) || (cp >= 0xFF66 && cp <= 0xFF9F) {
+        return .Some(.Kana)
+    }
+    if (cp >= 0x3005 && cp <= 0x3007)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0x20000 && cp <= 0x3FFFF) {
+        return .Some(.Kanji)
+    }
+    if (cp > 0xA0 && cp <= 0xF7)
+        || (cp >= 0x2010 && cp <= 0x2027)
+        || (cp >= 0x2030 && cp <= 0x205E)
+        || (cp >= 0x20A0 && cp <= 0x20BF)
+        || (cp >= 0x2100 && cp <= 0x2BFF)
+        || (cp >= 0x3000 && cp <= 0x303F)
+        || (cp >= 0x3200 && cp <= 0x33FF)
+        || (cp >= 0xFE30 && cp <= 0xFE4F)
+        || (cp >= 0xFF01 && cp <= 0xFF65)
+        || (cp >= 0xFFE0 && cp <= 0xFFEE)
+        || (cp >= 0x1F000 && cp <= 0x1FAFF) {
+        return .Some(.Symbols)
+    }
+    .None
+}
+
+/// Whether a font can supply the character at all: anything but control characters.
+priv fn is_printable(cp: u32) -> bool {
+    cp >= 0x20 && (cp < 0x7F || cp >= 0xA0)
+}
+
+/// One character that comes from another font.
+@derive(Copy)
+priv struct Taken {
+    cp: u32
+    part: u64
+    gid: u16
+}
+
+/// The characters each part supplies, in the order of the characters. A part named earlier wins; what
+/// a font does not have stays with the base font.
+priv fn choose_characters(
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    parts: [bglyph.model.FontPart],
+    fonts: view Map<str, bglyph.ttf_core.ParsedBaseFont>,
+) -> Vec<Taken> {
+    let taken: Vec<Taken> = []
+    for i in 0..parts.len() {
+        let .Some(font) = fonts.get_view(parts[i].font) else { continue }
+        for (cp, gid) in font.cmap.entries() {
+            let wanted = if parts[i].characters == .Missing {
+                is_printable(cp) && !base.cmap.contains(cp) && !supplied_by_group(cp, parts, fonts)
+            } else {
+                group_of(cp) == .Some(parts[i].characters)
+            }
+            if wanted { taken.push(Taken { cp, part: i, gid }) }
+        }
+    }
+    taken.sort_by { a, b => a.cp.cmp(b.cp) }
+    taken
+}
+
+priv fn supplied_by_group(
+    cp: u32,
+    parts: [bglyph.model.FontPart],
+    fonts: view Map<str, bglyph.ttf_core.ParsedBaseFont>,
+) -> bool {
+    let .Some(group) = group_of(cp) else { return false }
+    for p in parts {
+        if p.characters != group { continue }
+        if fonts.get_view(p.font) is .Some(f) { return f.cmap.contains(cp) }
+    }
+    false
+}
+
+pub struct MixedFont {
+    /// The font file.
+    pub bytes: Vec<u8>
+    /// How many characters each part supplies.
+    pub supplied: Vec<u64>
+    /// A few of the characters each part supplies.
+    pub examples: Vec<str>
+}
+
+const EXAMPLE_CHARACTERS: u64 = 4
+
+/// Characters spread over what a part supplies. Those of no group, such as private ones, are left out:
+/// they rarely show what a font looks like.
+priv fn pick_examples(taken: [Taken], part: u64) -> str {
+    let known: Vec<u32> = []
+    for t in taken {
+        if t.part == part && group_of(t.cp).is_some() && t.cp > 0x20 { known.push(t.cp) }
+    }
+    let out = ""
+    let n = std.num.min<u64>(known.len(), EXAMPLE_CHARACTERS)
+    for i in 0..n {
+        out.push(bglyph.compiler.char_to_single_str(known[i * known.len() / n]))
+    }
+    out
+}
+
+/// The base font with the characters of `parts` put in. `fonts` holds the parsed fonts
+/// by the path `parts` names; `credits` is added to the copyright notice.
+pub fn mix_fonts(
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    parts: [bglyph.model.FontPart],
+    fonts: view Map<str, bglyph.ttf_core.ParsedBaseFont>,
+    credits: str,
+) -> MixedFont fails { MixError } {
+    let taken = choose_characters(base, parts, fonts)
+    let supplied: Vec<u64> = []
+    let examples: Vec<str> = []
+    for i in 0..parts.len() {
+        supplied.push(0)
+        examples.push(pick_examples(taken, i))
+    }
+    let glyphs: Vec<bglyph.ttf_core.AppendedGlyph> = Vec.with_capacity(taken.len())
+    let known: Map<u64, u16> = Map.new()
+    let cmap = base.cmap.clone()
+    let first_new = base.num_glyphs.to_u64()
+    for t in taken {
+        let key = (t.part << 16) | t.gid.to_u64()
+        let gid = if (try known.get(key)).ok() is .Some(g) {
+            g
+        } else {
+            let count = first_new + glyphs.len()
+            if count >= 65535 { fail MixError.TooManyGlyphs { count: first_new + taken.len() } }
+            let p = parts[t.part].font.clone()
+            let .Some(font) = fonts.get_view(p) else { continue }
+            let made = convert_glyph(font, t.gid, base.upem, parts[t.part].scale_or_default(), parts[t.part].shift_or_default()) catch {
+                _ => fail MixError.BadGlyph { font: p },
+            }
+            glyphs.push(move made)
+            known.insert(key, count.to_u16())
+            count.to_u16()
+        }
+        cmap.insert(t.cp, gid)
+        supplied[t.part] += 1
+    }
+
+    let old_cmap = base_table(base, b"cmap")
+    let variants = variation_subtable(old_cmap)
+    let changes = bglyph.ttf_core.FontMixChanges {
+        cmap: write_cmap(cmap, variants),
+        unused: unused_glyphs(base, cmap, variants),
+        credits: credits.clone(),
+    }
+    let bytes = bglyph.ttf_core.build_mixed_ttf(base, glyphs, changes) catch {
+        e => match e {
+            .GlyphLimitExceeded { total } => fail MixError.TooManyGlyphs { count: total },
+            .MissingRequiredTable { tag } => fail MixError.BadTable { tag },
+            .CorruptTable { tag, .. } => fail MixError.BadTable { tag },
+            _ => fail MixError.BadTable { tag: "glyf" },
+        },
+    }
+    MixedFont { bytes, supplied, examples }
+}
+
+/// A small font in the units of `base` that has just the characters of `text`: those of `font`, and for
+/// what it lacks those of the base font. Lines are as far apart as in the base font. Also returns the
+/// characters that came from the base font.
+pub fn font_for_text(
+    font: view bglyph.ttf_core.ParsedBaseFont,
+    base: view bglyph.ttf_core.ParsedBaseFont,
+    text: str,
+) -> (bglyph.ttf_core.ParsedBaseFont, str) fails { MixError } {
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    let cmap: Map<u32, u16> = Map.new()
+    let advances: Vec<u16> = [base.upem]
+    let offsets: Vec<u32> = [0]
+    let borrowed = ""
+    loca.push_u32_be(0)
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cmap.contains(cp) { continue }
+        let own = (try font.cmap.get(cp)).ok() ?? 0u16
+        let from_base = if own == 0 { (try base.cmap.get(cp)).ok() ?? 0u16 } else { 0u16 }
+        if own == 0 && from_base == 0 { continue }
+        let made = if own != 0 { try convert_glyph(font, own, base.upem, 1.0, 0.0) } else { try convert_glyph(base, from_base, base.upem, 1.0, 0.0) }
+        let .Ok(.Encoded { glyph, advance_width }) = move made else { fail MixError.BadGlyph { font: "" } }
+        offsets.push(glyf.len().to_u32())
+        loca.push_u32_be(glyf.len().to_u32())
+        glyf.push_bytes(glyph.data)
+        cmap.insert(cp, advances.len().to_u16())
+        advances.push(advance_width)
+        if own == 0 && cp > 0x20 && cp != 0x3000 { borrowed.push_char(ch) }
+    }
+    offsets.push(glyf.len().to_u32())
+    loca.push_u32_be(glyf.len().to_u32())
+    let small = bglyph.ttf_core.ParsedBaseFont {
+        upem: base.upem,
+        index_to_loc_format: 1,
+        head_xmin: 0,
+        head_ymin: base.descent,
+        head_xmax: base.upem.to_i16(),
+        head_ymax: base.ascent,
+        ascent: base.ascent,
+        descent: base.descent,
+        line_gap: base.line_gap,
+        num_glyphs: advances.len().to_u16(),
+        max_points: 0,
+        max_contours: 0,
+        num_h_metrics: advances.len().to_u16(),
+        has_vmtx: false,
+        num_v_metrics: 0,
+        default_vert_advance: base.upem,
+        has_variation_cmap: false,
+        has_gsub: false,
+        has_gpos: false,
+        has_gdef: false,
+        has_colr: false,
+        has_cpal: false,
+        colr_incompatible_reason: .None,
+        metadata: font.metadata.clone(),
+        cmap: move cmap,
+        h_lsbs: [],
+        h_advances: move advances,
+        loca_offsets: move offsets,
+        tables: [
+            bglyph.ttf_minimal.RawTable { tag: b"glyf", data: std.bytes.Bytes.into_vec(move glyf) },
+            bglyph.ttf_minimal.RawTable { tag: b"loca", data: std.bytes.Bytes.into_vec(move loca) },
+        ],
+    }
+    (move small, borrowed)
+}
+
+/// Glyph `gid` in a font of `upem` units per em, `scale` times as large and `shift_em` higher.
+priv fn convert_glyph(
+    font: view bglyph.ttf_core.ParsedBaseFont,
+    gid: u16,
+    upem: u16,
+    scale: f64,
+    shift_em: f64,
+) -> bglyph.ttf_core.AppendedGlyph fails { bglyph.contour.ContourError } {
+    let k = upem.to_f64() / font.upem.to_f64() * scale
+    let contours: Vec<Vec<bglyph.glyf_raster.PtFlag>> = []
+    let glyf = base_table(font, b"glyf")
+    let loca = base_table(font, b"loca")
+    bglyph.glyf_raster.append_glyph_contours(
+        glyf, loca, font.index_to_loc_format, font.num_glyphs, gid,
+        bglyph.glyf_raster.Affine { xx: k, xy: 0.0, yx: 0.0, yy: k, dx: 0.0, dy: shift_em * upem.to_f64() },
+        0, mut contours,
+    )
+    let advance = std.f64.round(font.h_advances[gid.to_u64()].to_f64() * k)
+    if advance > 65535.0 { fail bglyph.contour.ContourError.CoordinateOverflow }
+    .Encoded { glyph: bglyph.contour.encode_curved_glyf(contours)?, advance_width: advance.to_u16() }
+}
+
+priv fn base_table(font: view bglyph.ttf_core.ParsedBaseFont, tag: [u8; 4]) -> [u8] {
+    for i in 0..font.tables.len() {
+        if font.tables.get_view(i) is .Some(t) {
+            if t.tag == tag { return t.data.view_of() }
+        }
+    }
+    []
+}
+
+// Reading past the end gives zero, which every table read here takes for "nothing there".
+priv fn be16(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { 0 } else { (d[at].to_u64() << 8) | d[at + 1].to_u64() }
+}
+
+priv fn be24(d: [u8], at: u64) -> u64 {
+    if at + 3 > d.len() { 0 } else { (d[at].to_u64() << 16) | be16(d, at + 1) }
+}
+
+priv fn be32(d: [u8], at: u64) -> u64 {
+    (be16(d, at) << 16) | be16(d, at + 2)
+}
+
+/// The subtable for variation sequences (format 14), or nothing.
+priv fn variation_subtable(cmap: [u8]) -> [u8] {
+    for i in 0..be16(cmap, 2) {
+        let at = be32(cmap, 4 + i * 8 + 4)
+        if be16(cmap, at) != 14 { continue }
+        let len = be32(cmap, at + 2)
+        if at + len <= cmap.len() { return cmap[at..(at + len)] }
+    }
+    []
+}
+
+/// Per glyph of the base font: whether its characters all come from other fonts now and nothing else
+/// leads to it either. When that cannot be told, the glyph counts as used.
+priv fn unused_glyphs(base: view bglyph.ttf_core.ParsedBaseFont, cmap: view Map<u32, u16>, variants: [u8]) -> Vec<bool> {
+    let n = base.num_glyphs.to_u64()
+    let unused: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { unused.push(false) }
+    if base.has_colr { return unused }
+    for (_, gid) in base.cmap.entries() { unused[gid.to_u64()] = true }
+    unused[0] = false
+    for (_, gid) in cmap.entries() {
+        if gid.to_u64() < n { unused[gid.to_u64()] = false }
+    }
+    let shown: Vec<u64> = []
+    for i in 0..be32(variants, 6) {
+        let table = be32(variants, 10 + i * 11 + 7)
+        if table == 0 { continue }
+        for j in 0..be32(variants, table) { shown.push(be16(variants, table + 4 + j * 5 + 3)) }
+    }
+    if base.has_gsub {
+        if !collect_substitutes(base_table(base, b"GSUB"), mut shown) {
+            for i in 0..n { unused[i] = false }
+            return unused
+        }
+    }
+    for gid in shown {
+        if gid < n { unused[gid] = false }
+    }
+
+    // Glyphs that are put together from others
+    let glyf = base_table(base, b"glyf")
+    let open: Vec<u64> = []
+    for i in 0..n {
+        if !unused[i] { open.push(i) }
+    }
+    while !open.is_empty() {
+        let g = (try open.pop()).ok() ?? 0
+        let at = base.loca_offsets[g].to_u64()
+        let end = base.loca_offsets[g + 1].to_u64()
+        if end < at + 10 || be16(glyf, at) < 0x8000 { continue }
+        let p = at + 10
+        while p + 4 <= end {
+            let flags = be16(glyf, p)
+            let part = be16(glyf, p + 2)
+            if part < n && unused[part] {
+                unused[part] = false
+                open.push(part)
+            }
+            p += if (flags & 0x0001) != 0 { 8 } else { 6 }
+            p += if (flags & 0x0008) != 0 { 2 } else if (flags & 0x0040) != 0 { 4 } else if (flags & 0x0080) != 0 { 8 } else { 0 }
+            if (flags & 0x0020) == 0 { break }
+        }
+    }
+    unused
+}
+
+/// Adds every glyph the substitution table can put in place of another. `false` for a table with
+/// something unknown in it.
+priv fn collect_substitutes(gsub: [u8], mut out: Vec<u64>) -> bool {
+    let list = be16(gsub, 8)
+    if list == 0 { return false }
+    for i in 0..be16(gsub, list) {
+        let lookup = list + be16(gsub, list + 2 + i * 2)
+        let kind = be16(gsub, lookup)
+        for j in 0..be16(gsub, lookup + 4) {
+            let sub = lookup + be16(gsub, lookup + 6 + j * 2)
+            let ok = if kind == 7 {
+                collect_from_subtable(gsub, sub + be32(gsub, sub + 4), be16(gsub, sub + 2), mut out)
+            } else {
+                collect_from_subtable(gsub, sub, kind, mut out)
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn collect_from_subtable(gsub: [u8], sub: u64, kind: u64, mut out: Vec<u64>) -> bool {
+    let format = be16(gsub, sub)
+    match kind {
+        1 => {
+            if format == 1 {
+                let delta = be16(gsub, sub + 4)
+                let cover = sub + be16(gsub, sub + 2)
+                let count = be16(gsub, cover + 2)
+                if be16(gsub, cover) == 1 {
+                    for i in 0..count { out.push((be16(gsub, cover + 4 + i * 2) + delta) & 0xFFFF) }
+                } else {
+                    for i in 0..count {
+                        let r = cover + 4 + i * 6
+                        for g in be16(gsub, r)..=be16(gsub, r + 2) { out.push((g + delta) & 0xFFFF) }
+                    }
+                }
+            } else if format == 2 {
+                for i in 0..be16(gsub, sub + 4) { out.push(be16(gsub, sub + 6 + i * 2)) }
+            } else {
+                return false
+            }
+        },
+        // One glyph to several, and one to a choice of several, are stored alike
+        2 | 3 => {
+            if format != 1 { return false }
+            for i in 0..be16(gsub, sub + 4) {
+                let set = sub + be16(gsub, sub + 6 + i * 2)
+                for j in 0..be16(gsub, set) { out.push(be16(gsub, set + 2 + j * 2)) }
+            }
+        },
+        4 => {
+            if format != 1 { return false }
+            for i in 0..be16(gsub, sub + 4) {
+                let set = sub + be16(gsub, sub + 6 + i * 2)
+                for j in 0..be16(gsub, set) { out.push(be16(gsub, set + be16(gsub, set + 2 + j * 2))) }
+            }
+        },
+        // These only name other lookups
+        5 | 6 => {},
+        8 => {
+            let p = sub + 4
+            p += 2 + be16(gsub, p) * 2
+            p += 2 + be16(gsub, p) * 2
+            for i in 0..be16(gsub, p) { out.push(be16(gsub, p + 2 + i * 2)) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// A stretch of characters in the older table. Without `ids`, glyph numbers rise with the characters.
+priv struct Segment4 {
+    first: u32
+    last: u32
+    delta: u32
+    ids: Vec<u16>
+}
+
+/// A run of glyph numbers has to be longer than this to be worth a segment of its own.
+const MIN_DELTA_RUN: u64 = 8
+
+/// Writes the `cmap` table: format 12 for every character, format 4 for programs that only know that,
+/// and the variation sequences of the base font.
+pub fn write_cmap(map: view Map<u32, u16>, variants: [u8]) -> Vec<u8> {
+    let pairs: Vec<(u32, u16)> = Vec.with_capacity(map.len())
+    for (cp, gid) in map.entries() { pairs.push((cp, gid)) }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+
+    // Stretches where characters and glyph numbers rise together: (first, last, first glyph)
+    let runs: Vec<(u32, u32, u32)> = []
+    for p in pairs {
+        if !runs.is_empty() {
+            let k = runs.len() - 1
+            let r = runs[k]
+            if p.0 == r.1 + 1 && p.1.to_u32() == r.2 + (p.0 - r.0) {
+                runs[k] = (r.0, p.0, r.2)
+                continue
+            }
+        }
+        runs.push((p.0, p.0, p.1.to_u32()))
+    }
+
+    let f12 = std.bytes.Bytes.with_capacity(16 + runs.len() * 12)
+    f12.push_u16_be(12)
+    f12.push_u16_be(0)
+    f12.push_u32_be((16 + runs.len() * 12).to_u32())
+    f12.push_u32_be(0)
+    f12.push_u32_be(runs.len().to_u32())
+    for r in runs {
+        f12.push_u32_be(r.0)
+        f12.push_u32_be(r.1)
+        f12.push_u32_be(r.2)
+    }
+    let f4 = write_format4(runs)
+
+    let tables: Vec<(u16, u16, u64)> = [(0, 3, 0), (0, 4, 1)]
+    if !variants.is_empty() { tables.push((0, 5, 2)) }
+    tables.push((3, 1, 0))
+    tables.push((3, 10, 1))
+    let head = 4 + tables.len() * 8
+    let starts: [u64; 3] = [head, head + f4.len(), head + f4.len() + f12.len()]
+    let out = std.bytes.Bytes.with_capacity(starts[2] + variants.len())
+    out.push_u16_be(0)
+    out.push_u16_be(tables.len().to_u16())
+    for t in tables {
+        out.push_u16_be(t.0)
+        out.push_u16_be(t.1)
+        out.push_u32_be(starts[t.2].to_u32())
+    }
+    out.push_bytes(f4)
+    out.push_bytes(f12)
+    out.push_bytes(variants)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_format4(runs: [(u32, u32, u32)]) -> Vec<u8> {
+    let segs: Vec<Segment4> = []
+    for r in runs {
+        if r.0 >= 0xFFFF { continue }
+        let last = std.num.min<u32>(r.1, 0xFFFE)
+        let long = (last - r.0).to_u64() + 1 > MIN_DELTA_RUN
+        if !long {
+            // Short runs share a segment that lists their glyphs one by one
+            let joins = !segs.is_empty() && !segs[segs.len() - 1].ids.is_empty() && segs[segs.len() - 1].last + 1 == r.0
+            if !joins { segs.push(Segment4 { first: r.0, last: r.0, delta: 0, ids: [] }) }
+            let k = segs.len() - 1
+            for cp in r.0..=last { segs[k].ids.push((r.2 + (cp - r.0)).to_u16()) }
+            segs[k].last = last
+        } else {
+            segs.push(Segment4 { first: r.0, last, delta: (r.2 + 0x10000 - r.0) & 0xFFFF, ids: [] })
+        }
+    }
+    // The table says how long it is in 16 bits. Characters beyond that are in format 12 only
+    let size: u64 = 24
+    let kept: u64 = 0
+    for s in segs {
+        let more = 8 + s.ids.len() * 2
+        if size + more > 65535 { break }
+        size += more
+        kept += 1
+    }
+    segs.truncate(kept)
+    segs.push(Segment4 { first: 0xFFFF, last: 0xFFFF, delta: 1, ids: [] })
+
+    let n = segs.len()
+    let half: u64 = 1
+    let exp: u64 = 0
+    while half * 2 <= n {
+        half *= 2
+        exp += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for v in [4u64, size, 0, n * 2, half * 2, exp, (n - half) * 2] { out.push_u16_be(v.to_u16()) }
+    for s in segs { out.push_u16_be(s.last.to_u16()) }
+    out.push_u16_be(0)
+    for s in segs { out.push_u16_be(s.first.to_u16()) }
+    for s in segs { out.push_u16_be(s.delta.to_u16()) }
+    let listed: u64 = 0
+    for i in 0..n {
+        if segs[i].ids.is_empty() {
+            out.push_u16_be(0)
+        } else {
+            out.push_u16_be(((n - i + listed) * 2).to_u16())
+            listed += segs[i].ids.len()
+        }
+    }
+    for s in segs {
+        for g in s.ids { out.push_u16_be(g) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

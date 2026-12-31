@@ -1620,8 +1620,9 @@ pub fn verify_built_fonts_with_passphrases(
         })
     }
 
-    let base_full = bglyph.model.resolve_asset_path(project_dir, proj.font.base)
-    let base_bytes = (try std.sys.Fs.read(base_full)).ok() ?? []
+    // The base font, with the characters of other fonts if the project uses some
+    let (_, base_opt, _) = bglyph.compiler.load_light_base_summary(project_dir, proj, lang)
+    let base_bytes = base_opt ?? []
     let base_parsed_opt = (try bglyph.ttf_core.parse_base_ttf(base_bytes)).ok()
 
     let ttf_bytes: Vec<u8> = if ttf_exists { (try std.sys.Fs.read(ttf_path)).ok() ?? [] } else { [] }

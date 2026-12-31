@@ -1,0 +1,331 @@
+/// The licenses of the fonts of a project: what is found, what is decided, and what goes along.
+namespace bglyph.gui
+
+const DECIDED: str = "{\"schemaVersion\":6,\"font\":{\"family\":\"Mix\",\"base\":\"assets/base.ttf\",\"licenses\":[{\"font\":\"assets/base.ttf\",\"file\":\"assets/licenses/terms.txt\",\"note\":\"x\"},{\"font\":\"assets/kana.ttf\",\"notNeeded\":true}]},\"rules\":[]}"
+
+const OFL_SAYS: str = "This Font Software is licensed under the SIL Open\nFont License, Version 1.1. This license is available with a FAQ at: https://scripts.sil.org/OFL"
+
+priv fn font_note(path: str, family: str, copyright: str, license: str) -> bglyph.font_license.FontNote {
+    bglyph.font_license.FontNote {
+        path: path.clone(),
+        family: family.clone(),
+        subfamily: "Regular",
+        copyright: copyright.clone(),
+        license_description: license.clone(),
+        license_url: "",
+    }
+}
+
+priv fn write_texts(dir: str, files: [(str, str)]) needs { std.sys.Fs } {
+    for (rel, text) in files {
+        let path = bglyph.model.host_join(dir, rel)
+        assert (try std.sys.Fs.make_dir_all(bglyph.model.host_parent(path.clone()))).is_ok()
+        assert (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok()
+    }
+}
+
+/// Where the license of a font comes from, for comparing: `beside OFL.txt`, `ofl`, `unknown` ...
+priv fn told(font: view bglyph.model.FontConfig, facts: view bglyph.font_license.LicenseFacts, path: str) -> str {
+    let .Some(source) = bglyph.font_license.source_of(font, facts, path) else { return "nothing" }
+    match source {
+        .Beside { names } => "beside ${std.text.join(names, "+")}",
+        .Chosen { path: file } => "chosen $file",
+        .ChosenMissing { path: file } => "missing $file",
+        .NotNeeded | .FullOfl | .Unknown => source.as_str(),
+    }
+}
+
+test "decisions about licenses are read, kept and written, and raise the version only then" {
+    let p = parsed(DECIDED)
+    assert p.font.licenses.len() == 2
+    assert p.font.licenses[0].file == .Some("assets/licenses/terms.txt") && p.font.licenses[1].file.is_none()
+    let text = bglyph.model.encode_project_compact(p)
+    assert text.contains("\"note\":\"x\"") && text.contains("\"notNeeded\":true")
+    assert parsed(text) == p
+
+    // Fonts that are no longer used are forgotten, and without decisions the old version is enough
+    bglyph.model.drop_unused_licenses(mut p)
+    assert p.font.licenses.len() == 1 && p.font.licenses[0].font == "assets/base.ttf"
+    p.font.licenses = []
+    p.schema_version = 1
+    let old = bglyph.model.encode_project_compact(p)
+    assert old.contains("\"schemaVersion\":1") && !old.contains("licenses")
+
+    let bad: Vec<(str, str, str, str)> = [
+        ("\"schemaVersion\":6", "\"schemaVersion\":5", "SCHEMA_FONT_MIX_REQUIRES_V6", "font.licenses"),
+        ("assets/kana.ttf", "assets/base.ttf", "INVALID_FONT_LICENSE", "font.licenses[1].font"),
+        ("\"notNeeded\":true", "\"notNeeded\":false", "INVALID_FONT_LICENSE", "font.licenses[1]"),
+        ("\"notNeeded\":true", "\"notNeeded\":true,\"file\":\"a.txt\"", "INVALID_FONT_LICENSE", "font.licenses[1]"),
+        ("terms.txt", "terms.ttf", "INVALID_FONT_LICENSE", "font.licenses[0].file"),
+        ("\"assets/licenses/terms.txt\"", "7", "INVALID_SCHEMA", "font.licenses[0].file"),
+        ("\"font\":\"assets/kana.ttf\",", "", "MISSING_FIELD", "font.licenses[1].font"),
+    ]
+    for (from, to, code, field) in bad {
+        let (got, at, _) = refusal(DECIDED.replace(from, to))
+        assert got == code && at == field
+    }
+}
+
+test "the license of a font is looked for beside it and in what it says, and that of another font is not taken" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-license-find")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let tanaka = "Copyright 2020 Tanaka Type"
+        let ofl_of_tanaka = "$tanaka\n\nThis Font Software is licensed under the SIL Open Font License, Version 1.1."
+        // What lies in the folder of the fonts, the copyright and license fields of the base font and of
+        // another font there, and what is found for the two
+        let cases: Vec<(Vec<(str, str)>, (str, str), (str, str), str, str)> = [
+            // Nothing beside them
+            ([], (tanaka.clone(), ""), ("Copyright 2021 Suzuki", OFL_SAYS), "unknown", "ofl"),
+            // A file that names nobody belongs to the base font
+            ([("OFL.txt", "Some terms")], (tanaka.clone(), ""), ("Copyright 2021 Suzuki", ""), "beside OFL.txt", "unknown"),
+            // One that names the other font belongs to that one
+            ([("OFL.txt", ofl_of_tanaka.clone())], ("Copyright 2021 Suzuki", OFL_SAYS), (tanaka.clone(), ""), "ofl", "beside OFL.txt"),
+            // Another wording of the same owner, and a font without a notice, are given the benefit of the doubt
+            ([("OFL.txt", ofl_of_tanaka.clone())], ("(c) 2019-2020 TANAKA. All rights reserved.", ""), ("", ""), "beside OFL.txt", "unknown"),
+            // A file with the name of the font counts before one for the whole folder
+            ([("OFL.txt", ofl_of_tanaka.clone()), ("base-LICENSE", "Mine"), ("base-OFL.txt", "Mine too")], (tanaka.clone(), ""), (tanaka.clone(), ""), "beside OFL.txt+LICENSE", "beside OFL.txt"),
+            // Years and common words are no owner
+            ([("LICENSE.txt", "Copyright 2020 The Fonts Project Authors")], ("Copyright 2020 Suzuki Font Authors", ""), ("", ""), "unknown", "unknown"),
+            // Terms that mention copyright without naming anyone are nobody else's
+            ([("LICENSE", "Apache License\nVersion 2.0, January 2004\nGrant of Copyright License.")], (tanaka.clone(), ""), ("", ""), "beside LICENSE", "unknown"),
+        ]
+        let font = parsed(DECIDED).font
+        font.licenses = []
+        for i in 0..cases.len() {
+            let c = cases[i].clone()
+            let dir = tmp.join("p$i")?
+            std.sys.Fs.make_dir_all(bglyph.model.host_join(dir.clone(), "assets"))?
+            write_texts(bglyph.model.host_join(dir.clone(), "assets"), c.0)
+            let notes = [font_note("assets/base.ttf", "Base", c.1.0, c.1.1), font_note("assets/kana.ttf", "Kana", c.2.0, c.2.1)]
+            let facts = bglyph.font_license.read_facts(dir, font, notes)
+            assert "$i ${told(font, facts, "assets/base.ttf")}" == "$i ${c.3}"
+            assert "$i ${told(font, facts, "assets/kana.ttf")}" == "$i ${c.4}"
+            assert told(font, facts, "assets/other.ttf") == "nothing"
+        }
+
+        // Beside a font from elsewhere, a LICENSE could be that of anything, so it has to name the font
+        let shop = tmp.join("shop")?
+        write_texts(shop.clone(), [("LICENSE", "Free for all"), ("OFL.txt", "Some terms")])
+        let kana = bglyph.model.host_join(shop.clone(), "kana.ttf")
+        let note = font_note("kana.ttf", "Kana", tanaka, "")
+        assert bglyph.font_license.files_beside_new_font(kana.clone(), note).len() == 1
+        write_texts(shop, [("LICENSE", tanaka)])
+        assert bglyph.font_license.files_beside_new_font(kana, note).len() == 2
+    }
+}
+
+test "the full Open Font License is the published one, below the notice of the font" {
+    provide { std.sys.Host } {
+        let published = std.sys.Fs.read_text("assets/sample/OFL.txt")?.replace("\r\n", "\n")
+        let owner: view str = published[0..(published.find("\n") ?? 0u64)]
+        let made = bglyph.font_license.full_ofl(font_note("a.ttf", "A", owner.to_owned(), OFL_SAYS))
+        assert made.trim() == published.trim()
+        // Fonts with several owners name all of them
+        let two = bglyph.font_license.full_ofl(font_note("a.ttf", "A", "[A]\r\nCopyright 1\r\n[B]\r\nCopyright 2", OFL_SAYS))
+        assert two.starts_with("[A]\nCopyright 1\n[B]\nCopyright 2\n\nThis Font Software is licensed")
+    }
+}
+
+priv fn decided(font: str, file: str) -> bglyph.model.FontLicense {
+    bglyph.model.FontLicense { font: font.clone(), file: .Some(file.clone()) }
+}
+
+test "an export has the license of every font under a name of its own, and says which font has none" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-license-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("p")?
+        font_folder(dir.clone())
+        let assets = bglyph.model.host_join(dir.clone(), "assets")
+        std.sys.Fs.write_atomic(bglyph.model.host_join(assets.clone(), "rest.ttf"), block_font("Rest", 1000, "XYZ", 600, 700))?
+        for name in ["latin-OFL.txt", "bold-OFL.txt"] { std.sys.Fs.remove(bglyph.model.host_join(assets, name))? }
+        write_texts(assets.clone(), [("licenses/FONT_LICENSE_NOTICE.txt", "Terms of the base"), ("licenses/terms.md", "Terms")])
+        write_texts(tmp.join("private")?, [("secret.txt", "secret")])
+
+        let p = parsed(MIXED)
+        let none = bglyph.attachments.PassphraseMap.empty()
+        let limits = bglyph.attachments.resolve_attachment_limits()
+        // The decisions, the files that go along with what is in them, and the codes of the warnings
+        let cases: Vec<(Vec<bglyph.model.FontLicense>, Vec<(str, str)>, Vec<str>)> = [
+            ([], [("OFL.txt", "Base license")], ["FONT_LICENSE_UNKNOWN", "FONT_LICENSE_UNKNOWN", "FONT_LICENSE_UNKNOWN"]),
+            // The name of the list is taken, one file for two fonts goes along once, and none is needed for the last
+            (
+                [
+                    decided("assets/base.ttf", "assets/licenses/FONT_LICENSE_NOTICE.txt"),
+                    decided("assets/latin.ttf", "assets/licenses/terms.md"),
+                    decided("assets/rest.ttf", "assets/licenses/terms.md"),
+                    bglyph.model.FontLicense { font: "assets/bold.ttf" },
+                ],
+                [("base-FONT_LICENSE_NOTICE.txt", "Terms of the base"), ("latin-terms.md", "Terms")],
+                [],
+            ),
+            // Files that are gone or outside the project do not go along
+            (
+                [decided("assets/latin.ttf", "assets/licenses/gone.txt"), decided("assets/rest.ttf", "../private/secret.txt"), bglyph.model.FontLicense { font: "assets/bold.ttf" }],
+                [("OFL.txt", "Base license")],
+                ["FONT_LICENSE_NOT_FOUND", "FONT_LICENSE_NOT_FOUND"],
+            ),
+        ]
+        for i in 0..cases.len() {
+            let c = cases[i].clone()
+            p.font.licenses = c.0
+            let dist = tmp.join("dist$i")?
+            let .Ok(made) = bglyph.compiler.export_project_distribution_with_passphrases(dir, p, none, dist, true, false, limits, .En) else { assert false; return }
+            let codes: Vec<str> = []
+            for code in codes_of(made.diagnostics) {
+                if code.starts_with("FONT_LICENSE") { codes.push(code.clone()) }
+            }
+            assert "$i ${std.text.join(codes, " ")}" == "$i ${std.text.join(c.2, " ")}"
+            // The font and the list are there besides
+            assert std.sys.Fs.list(dist.clone())?.len() == c.1.len() + 2
+            for (name, words) in c.1 { assert std.sys.Fs.read_text(bglyph.model.host_join(dist, name))? == words }
+            let notice = std.sys.Fs.read_text(bglyph.model.host_join(dist, "FONT_LICENSE_NOTICE.txt"))?
+            for (name, _) in c.1 { assert notice.contains("License File:           $name\n") }
+            assert notice.contains("marked it as not needed") == (i > 0) && notice.contains("None found") == (i != 1)
+        }
+        none.wipe()
+
+        // Neither do links, folders and huge files, and that is said before exporting as well
+        let huge = std.bytes.of_str(std.text.repeat(" ", bglyph.font_license.MAX_FILE_BYTES + 1))
+        std.sys.Fs.write_atomic(bglyph.model.host_join(assets, "licenses/huge.txt"), huge)?
+        std.sys.Fs.make_dir_all(bglyph.model.host_join(assets, "licenses/folder"))?
+        let refused: Vec<str> = ["assets/licenses/huge.txt", "assets/licenses/folder"]
+        if !(std.os.target() is .Windows) {
+            let .Some(ln) = bglyph.verify_font.find_executable_on_path("ln") else { assert false; return }
+            for (from, to) in [("private/secret.txt", "licenses/link.txt"), ("private", "linked")] {
+                let _ = std.sys.Process.run(std.sys.Command { args: ["-s", tmp.join(from)?, bglyph.model.host_join(assets, to)], ..std.sys.command(ln) })?
+            }
+            assert std.sys.Fs.read_text(bglyph.model.host_join(assets, "linked/secret.txt"))? == "secret"
+            refused.push("assets/licenses/link.txt")
+            refused.push("assets/linked/secret.txt")
+        }
+        let extra = [font_note("assets/latin.ttf", "Latin", "", "")]
+        for path in refused {
+            p.font.licenses = [decided("assets/latin.ttf", path)]
+            let facts = bglyph.font_license.read_facts(dir, p.font, extra)
+            assert told(p.font, facts, "assets/latin.ttf") == "missing $path"
+            assert bglyph.font_license.plan_files(dir, p.font, facts).is_empty()
+        }
+        p.font.licenses = [decided("assets/latin.ttf", "assets/licenses/terms.md")]
+        assert told(p.font, bglyph.font_license.read_facts(dir, p.font, extra), "assets/latin.ttf") == "chosen assets/licenses/terms.md"
+
+        // Another content of a chosen file is another state of the project
+        p.font.licenses = [decided("assets/latin.ttf", "assets/licenses/terms.md")]
+        let before = bglyph.model.compute_project_revision(dir.clone(), p)
+        write_texts(assets, [("licenses/terms.md", "New terms")])
+        assert bglyph.model.compute_project_revision(dir, p) != before
+    }
+}
+
+test "in the editor a license is chosen or declared unnecessary once per font, can be undone, and is saved along" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-license-gui")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("cfg")?
+        let shop = tmp.join("shop")?
+        let game = tmp.join("game")?
+        for d in [cfg.clone(), game.clone()] { std.sys.Fs.make_dir_all(d)? }
+        font_folder(shop.clone())
+        let fonts = bglyph.model.host_join(shop, "assets")
+        for name in ["latin-OFL.txt", "OFL.txt"] { std.sys.Fs.remove(bglyph.model.host_join(fonts, name))? }
+        write_texts(fonts.clone(), [("terms.txt", "Terms"), ("other/terms.txt", "Other terms"), ("terms.docx", "Terms")])
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg)
+            let cmds = ui.Cmds.new<Msg>()
+            let s = init_gui_state(.None, .Some(.Ja))
+            s.splash_active = false
+            let base = s.project.font.base.clone()
+            assert told(s.project.font, s.license_facts, base) == "beside OFL.txt"
+
+            // A new font shows at once where its license is
+            import_font_part_in_state(mut s, .Some(.Latin), bglyph.model.host_join(fonts.clone(), "latin.ttf"))
+            import_font_part_in_state(mut s, .Some(.Kana), bglyph.model.host_join(fonts.clone(), "bold.ttf"))
+            s.selected_rule_idx = 0
+            gui_update(mut s, .SetRuleOutputKind { kind_idx: 0 }, mut cmds)
+            import_output_font_in_state(mut s, bglyph.model.host_join(fonts.clone(), "latin.ttf"))
+            let latin = "assets/latin.ttf"
+            for round in 0u64..2 {
+                assert "$round ${told(s.project.font, s.license_facts, latin)}" == "$round unknown"
+                assert told(s.project.font, s.license_facts, "assets/bold.ttf") == "beside OFL.txt"
+                refresh_validation_in_state(mut s)
+                preview_now(mut s)
+            }
+            assert has_open_license(s)
+
+            // The checkbox is clicked in the window, and the next click takes it back
+            let scene = ui.Scene.open<Msg>(256, 1240.0, 900.0)
+            scene.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            gui_update(mut s, .ViewportChanged { w: 1240.0, h: 900.0 }, mut cmds)
+            gui_update(mut s, .SetGuidedStep { step: 0 }, mut cmds)
+            s.open_font_part = .None
+            let row = ui.key("root").child("step1_scroll").child("step1_outer").child("step1_center").child("s1_card").child("s1_parts").child("part_latin").child("license")
+            let builds = s.rules_generation
+            for (place, want) in [("choose", "notNeeded"), ("", "unknown")] {
+                scene.invalidate()
+                let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                let box_id = if place.is_empty() { row.child("not_needed") } else { row.child(place).child("not_needed") }
+                let .Some(at) = scene.rect_of(box_id) else { assert place == "a checkbox"; return }
+                for down in [true, false] {
+                    let (x, y) = (at.x + 9.0, at.y + at.h * 0.5)
+                    scene.input_with(mut s, if down { .Down { x, y } } else { .Up { x, y } }, gui_draw, { mut st, move m, move out =>
+                        gui_update(mut st, move m, mut out)
+                        out
+                    })
+                }
+                assert told(s.project.font, s.license_facts, latin) == want && s.unsaved
+            }
+            // No font has to be built again for that
+            assert s.rules_generation == builds
+
+            // Choosing a file, another one of the same name, and one that is no text
+            choose_font_license_in_state(mut s, latin, bglyph.model.host_join(fonts.clone(), "terms.txt"))
+            assert told(s.project.font, s.license_facts, latin) == "chosen assets/licenses/terms.txt" && !has_open_license(s)
+            choose_font_license_in_state(mut s, latin, bglyph.model.host_join(fonts.clone(), "other/terms.txt"))
+            assert told(s.project.font, s.license_facts, latin) == "chosen assets/licenses/terms_2.txt" && s.project.font.licenses.len() == 1
+            choose_font_license_in_state(mut s, latin, bglyph.model.host_join(fonts, "terms.docx"))
+            assert s.status_is_error && s.status_banner.contains("terms.docx") && s.project.font.licenses.len() == 1
+            gui_update(mut s, .UndoEdit, mut cmds)
+            assert told(s.project.font, s.license_facts, latin) == "chosen assets/licenses/terms.txt"
+            gui_update(mut s, .ClearFontLicense { font: latin.clone() }, mut cmds)
+            assert has_open_license(s)
+
+            // The export screen leads to the place where it is decided
+            gui_update(mut s, .SetGuidedStep { step: 3 }, mut cmds)
+            gui_update(mut s, .JumpToFontLicense { font: latin.clone() }, mut cmds)
+            assert s.guided_step == 0
+            gui_update(mut s, .RemoveFontPart { group: .Latin }, mut cmds)
+            gui_update(mut s, .SetGuidedStep { step: 3 }, mut cmds)
+            gui_update(mut s, .JumpToFontLicense { font: latin.clone() }, mut cmds)
+            assert s.guided_step == 1 && s.selected_rule_idx == 0
+
+            // Everything can be drawn in each state, wide and narrow
+            let decisions: Vec<Option<Option<str>>> = [.None, .Some(.None), .Some(.Some("assets/licenses/terms.txt")), .Some(.Some("assets/licenses/gone.txt"))]
+            for decision in decisions {
+                decide_font_license(mut s, latin, decision)
+                refresh_validation_in_state(mut s)
+                for w in [1240.0f32, 720.0f32] {
+                    gui_update(mut s, .ViewportChanged { w, h: 900.0 }, mut cmds)
+                    for step in [0u64, 1, 3] {
+                        gui_update(mut s, .SetGuidedStep { step }, mut cmds)
+                        let one = ui.Scene.open<Msg>(256, w, 900.0)
+                        one.prefer(.Instant)
+                        let _ = one.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                    }
+                }
+            }
+            assert told(s.project.font, s.license_facts, latin) == "missing assets/licenses/gone.txt"
+
+            // Saving takes the chosen file along, and forgets decisions about fonts that are gone
+            decide_font_license(mut s, "assets/gone.ttf", .Some(.None))
+            choose_font_license_in_state(mut s, latin, bglyph.model.host_join(s.project_dir, "assets/licenses/terms.txt"))
+            save_project_as_in_state(mut s, bglyph.model.host_join(game.clone(), "project.json"))
+            assert !s.status_is_error
+            let saved = parsed(std.sys.Fs.read_text(bglyph.model.host_join(game.clone(), "project.json"))?)
+            assert saved.font.licenses.len() == 1 && saved.font.licenses == s.project.font.licenses
+            assert std.sys.Fs.read_text(bglyph.model.host_join(game, "assets/licenses/terms.txt"))? == "Terms"
+        }
+    }
+}
