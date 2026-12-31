@@ -783,6 +783,16 @@ test "classifies per-rule OS text editor, browser, and bglyph-shaper.js run comp
         assert bglyph.compiler.classify_trigger_run_compat("管理番号A-031") == .WebShaperOnly
         assert bglyph.compiler.classify_trigger_run_compat("管理番号Ａー０３１") == .WebShaperOnly
         assert bglyph.compiler.classify_trigger_run_compat("旧市庁舎 B2") == .WebShaperOnly
+        // The examples shown to the user agree with the check itself
+        for c in combos_that_work() {
+            assert bglyph.compiler.classify_trigger_run_compat(c.word.clone()) == .UniversalSingleRun
+        }
+        for c in combos_that_may_fail(true) {
+            assert bglyph.compiler.classify_trigger_run_compat(c.word.clone()) == .WebShaperOnly
+        }
+        for c in combos_that_may_fail(false) {
+            assert bglyph.compiler.classify_trigger_run_compat(c.word.clone()) == .MacSafariOrWebShaperOnly
+        }
 
         // 2. Render Step 2 and Step 4 with Universal, MacSafariOrWebShaperOnly, and WebShaperOnly rules active in both JA and EN
         let s = init_gui_state(.None, .Some(.Ja))

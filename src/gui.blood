@@ -8471,6 +8471,32 @@ priv fn kit_badge(
     ui.kit.badge(mut v, key, label, tone, if th.light { .Light } else { .Dark })
 }
 
+/// Box, heading and body styles for warnings (yellow) and errors (red). The kit's own tints turn
+/// grayish on the light theme.
+priv fn alert_styles(mut v: ui.View<Msg>, is_error: bool, th: GuiBrandTheme) -> (ui.StyleId, ui.StyleId, ui.StyleId) {
+    let (bg, edge, head): (u32, u32, u32) = if is_error {
+        if th.light { (0xFEE2E2, 0xEF4444, 0xB91C1C) } else { (0x3A151C, 0xC93A4E, 0xFF8A98) }
+    } else {
+        if th.light { (0xFEF3C7, 0xF59E0B, 0x92400E) } else { (0x33270D, 0xB7831A, 0xFBBF24) }
+    }
+    let box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg, 1.0)),
+        border: .Some(ui.Color.from_rgb(edge, 1.0)),
+        border_w: 1.5,
+        radius: 9.0,
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 11.0, specified: true },
+    })
+    let head_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_BOLD),
+        color: .Some(ui.Color.from_rgb(head, 1.0)),
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, 0u8),
+        color: .Some(th.text),
+    })
+    (box_st, head_st, body_st)
+}
+
 priv fn kit_callout(
     mut v: ui.View<Msg>,
     key: str,
@@ -8479,7 +8505,17 @@ priv fn kit_callout(
     message: str,
     th: GuiBrandTheme,
 ) {
-    ui.kit.callout(mut v, key, tone, title, message, if th.light { .Light } else { .Dark })
+    if tone != .Warn && tone != .Danger {
+        ui.kit.callout(mut v, key, tone, title, message, if th.light { .Light } else { .Dark })
+        return
+    }
+    let (box_st, head_st, body_st) = alert_styles(mut v, tone == .Danger, th)
+    v.col(key, ui.Box { gap: 4.0, style: box_st }) { mut v =>
+        v.text("title", "⚠ $title", head_st)
+        if !message.is_empty() {
+            v.text("message", message, body_st)
+        }
+    }
 }
 
 priv fn kit_toast(
@@ -8897,13 +8933,67 @@ priv fn draw_compat_pill(
     }
 }
 
+/// Example of a combination of characters, with a word that has it.
+pub struct ComboExample {
+    pub ja: str
+    pub en: str
+    pub word: str
+}
+
+/// Combinations that work in every environment.
+pub fn combos_that_work() -> Vec<ComboExample> {
+    [
+        ComboExample { ja: "ひらがな＋ひらがな", en: "Hiragana + hiragana", word: "ひみつ" },
+        ComboExample { ja: "カタカナ＋カタカナ", en: "Katakana + katakana", word: "メモ" },
+        ComboExample { ja: "漢字＋漢字", en: "Kanji + kanji", word: "倉庫" },
+        ComboExample { ja: "英語＋英語", en: "Letters + letters", word: "secret" },
+        ComboExample { ja: "英語＋数字", en: "Letters + digits", word: "room7" },
+    ]
+}
+
+/// Combinations that fail outside pages with `bglyph-shaper.js` (`web_only`), or outside Mac apps and Safari.
+pub fn combos_that_may_fail(web_only: bool) -> Vec<ComboExample> {
+    if web_only {
+        [
+            ComboExample { ja: "漢字＋英語", en: "Kanji + letters", word: "倉庫B" },
+            ComboExample { ja: "漢字＋数字", en: "Kanji + digits", word: "第7倉庫" },
+            ComboExample { ja: "ひらがな＋英語", en: "Hiragana + letters", word: "ひみつX" },
+            ComboExample { ja: "空白が入る", en: "With a space", word: "my file" },
+        ]
+    } else {
+        [
+            ComboExample { ja: "漢字＋ひらがな", en: "Kanji + hiragana", word: "隠し場所" },
+            ComboExample { ja: "カタカナ＋漢字", en: "Katakana + kanji", word: "メモ帳" },
+            ComboExample { ja: "ひらがな＋カタカナ", en: "Hiragana + katakana", word: "このメモ" },
+        ]
+    }
+}
+
+priv fn draw_combo_column(
+    key: str,
+    heading: str,
+    mark: str,
+    combos: [ComboExample],
+    lang: bglyph.i18n.Lang,
+    mut v: ui.View<Msg>,
+    head_st: ui.StyleId,
+    body_st: ui.StyleId,
+) {
+    v.col(key, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.text("hd", heading, head_st)
+        for i in 0..combos.len() {
+            let c = combos[i]
+            v.text("c_$i", if lang == .Ja { "$mark ${c.ja}「${c.word}」" } else { "$mark ${c.en}: ${c.word}" }, body_st)
+        }
+    }
+}
+
 /// One quiet line when the word works everywhere, or a plain explanation of where it does not.
 priv fn draw_rule_compat_strip(
     r: view bglyph.model.Rule,
     lang: bglyph.i18n.Lang,
     mut v: ui.View<Msg>,
     th: GuiBrandTheme,
-    muted_st: ui.StyleId,
 ) {
     let ok_st = v.style(ui.Style {
         font: ui.Font.sized(12.5, 0u8),
@@ -8911,6 +9001,7 @@ priv fn draw_rule_compat_strip(
     })
     let title = ""
     let note = ""
+    let failing: Vec<ComboExample> = []
     if rule_composition_segments(r) is .Some(segs) {
         let risky: Option<str> = .None
         for seg in segs {
@@ -8935,28 +9026,34 @@ priv fn draw_rule_compat_strip(
             .MacSafariOrWebShaperOnly => {
                 title = bglyph.i18n.tr(lang, "gui.compat.mac_only")
                 note = bglyph.i18n.tr(lang, "gui.compat.mac_only_note")
+                failing = combos_that_may_fail(false)
             },
             .WebShaperOnly => {
                 title = bglyph.i18n.tr(lang, "gui.compat.web_only")
                 note = bglyph.i18n.tr(lang, "gui.compat.web_only_note")
+                failing = combos_that_may_fail(true)
             },
         }
     }
 
-    let box_st = v.style(ui.Style {
-        bg: .Some(if th.light { ui.Color.from_rgb(0xFFFBEB, 1.0) } else { ui.Color.from_rgb(0x2B2111, 1.0) }),
-        border: .Some(if th.light { ui.Color.from_rgb(0xFCD34D, 1.0) } else { ui.Color.from_rgb(0x6B4E16, 1.0) }),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true },
-    })
-    let title_st = v.style(ui.Style {
+    let (box_st, title_st, body_st) = alert_styles(mut v, false, th)
+    let works_st = v.style(ui.Style {
         font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
-        color: .Some(th.warn),
+        color: .Some(th.ok),
     })
-    v.col("rule_compat_box", ui.Box { gap: 4.0, style: box_st }) { mut v =>
-        v.text("t", title, title_st)
-        v.text("rule_compat_note", note, muted_st)
+    let fails_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(th.crimson),
+    })
+    v.col("rule_compat_box", ui.Box { gap: 5.0, style: box_st }) { mut v =>
+        v.text("t", "⚠ $title", title_st)
+        v.text("rule_compat_note", note, body_st)
+        if !failing.is_empty() {
+            v.row("combos", ui.Box { align: .Start, gap: 12.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                draw_combo_column("ok", bglyph.i18n.tr(lang, "gui.compat.combo_ok"), "✓", combos_that_work(), lang, mut v, works_st, body_st)
+                draw_combo_column("ng", bglyph.i18n.tr(lang, "gui.compat.combo_ng"), "✕", failing, lang, mut v, fails_st, body_st)
+            }
+        }
     }
 }
 
@@ -10507,7 +10604,11 @@ priv fn draw_preview_body(
     if s.preview_mode == 0 && r_opt is .Some(r) {
         if r.output is .Image { path, .. } {
             if s.stand_in_image_paths.contains(path) {
-                v.text("pv_stand_in", bglyph.i18n.tr(lang, "gui.image.sample_tag"), muted_st)
+                let tag_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+                    color: .Some(th.warn),
+                })
+                v.text("pv_stand_in", bglyph.i18n.tr(lang, "gui.image.sample_tag"), tag_st)
             }
             // The magnifier below already shows a hidden picture enlarged
             let shown_below = is_reveal_rule && s.preview_zoom_enabled
@@ -10812,7 +10913,7 @@ priv fn draw_editor_column(
         }
         let trig_spec = themed_field_spec(mut v, th, 42.0, 15.0, ui.FACE_BOLD, true, !r.input.is_empty())
         v.field("rule_in_f", bglyph.i18n.tr(lang, "gui.editor.trigger"), r.input, trig_spec, { move txt => .SetRuleInput { text: move txt } })
-        draw_rule_compat_strip(r, lang, mut v, th, muted_st)
+        draw_rule_compat_strip(r, lang, mut v, th)
 
         // 2. What it turns into
         v.text("kind_lbl", bglyph.i18n.tr(lang, "gui.step2.effect_label"), lbl_bold_st)
@@ -10860,12 +10961,11 @@ priv fn draw_editor_column(
                     outline_button(mut v, "btn_pick_img", bglyph.i18n.tr(lang, "gui.editor.pick_asset"), th, 40.0, 14.0, .PickRuleImageDialog)
                 }
                 if s.stand_in_image_paths.contains(path) {
-                    v.col("img_stand_in", ui.Box { style: hint_box_st }) { mut v =>
-                        v.text("t", if path == DEFAULT_IMAGE_PATH {
-                            bglyph.i18n.tr(lang, "gui.image.sample_default")
-                        } else {
-                            bglyph.i18n.fmt(lang, "gui.image.sample_missing", [path.clone()])
-                        }, muted_st)
+                    // Not chosen yet is a reminder; a chosen file that is gone is a problem to fix
+                    if path == DEFAULT_IMAGE_PATH {
+                        kit_callout(mut v, "img_stand_in", .Warn, bglyph.i18n.tr(lang, "gui.image.sample_default_hd"), bglyph.i18n.tr(lang, "gui.image.sample_default"), th)
+                    } else {
+                        kit_callout(mut v, "img_stand_in", .Danger, bglyph.i18n.tr(lang, "gui.image.sample_missing_hd"), bglyph.i18n.fmt(lang, "gui.image.sample_missing", [path.clone()]), th)
                     }
                 }
                 labeled_slider(

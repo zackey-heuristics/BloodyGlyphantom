@@ -627,8 +627,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.compat.mac_only_note",
-            en: "It mixes kanji and kana. Use only one of them to make it work everywhere. On web pages, adding bglyph-shaper.js also fixes this.",
-            ja: "漢字とかなが混ざっているためです。どちらかだけの言葉にすると、どの環境でも反応します。Web ページなら bglyph-shaper.js を読み込んでも反応します。",
+            en: "It mixes two or more of kanji, hiragana and katakana. Use only one of them to make it work everywhere. On web pages, adding bglyph-shaper.js also fixes this.",
+            ja: "漢字・ひらがな・カタカナのうち、2種類以上が混ざっているためです。1種類だけの言葉にすると、どの環境でも反応します。Web ページなら bglyph-shaper.js を読み込んでも反応します。",
         },
         Entry {
             key: "gui.compat.web_only",
@@ -637,13 +637,23 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "gui.compat.web_only_note",
-            en: "It mixes different kinds of characters or spaces. Use a single kind to make it work in ordinary apps too.",
-            ja: "種類の違う文字や空白が混ざっているためです。1種類の文字だけにすると、ふつうのアプリでも反応します。",
+            en: "It mixes Japanese with letters or digits, or contains a space. Use one of the combinations on the left to make it work in ordinary apps too.",
+            ja: "日本語と英語・数字が混ざっているか、空白が入っているためです。下の左側の組み合わせにすると、ふつうのアプリでも反応します。",
+        },
+        Entry {
+            key: "gui.compat.combo_ok",
+            en: "Works everywhere",
+            ja: "どこでも反応する",
+        },
+        Entry {
+            key: "gui.compat.combo_ng",
+            en: "May not work",
+            ja: "反応しないことがある",
         },
         Entry {
             key: "gui.compat.part_note",
-            en: "This part mixes different kinds of characters. Add a split where the kind changes.",
-            ja: "この部分に種類の違う文字が混ざっています。種類が変わるところに区切りを足してください。",
+            en: "This part mixes different kinds of characters. Add a split where the kind changes, for example 最後の通報 → 最後 | の | 通報.",
+            ja: "この部分に、漢字とひらがなのような種類の違う文字が混ざっています。種類が変わるところに区切りを足してください。例：最後の通報 → 最後｜の｜通報",
         },
         Entry {
             key: "gui.editor.advanced_show",
@@ -821,14 +831,24 @@ pub fn catalog() -> Vec<Entry> {
             ja: "「{0}」に使う画像がありません。「画像を選ぶ...」で選んでください。",
         },
         Entry {
+            key: "gui.image.sample_default_hd",
+            en: "No image chosen yet",
+            ja: "画像がまだ選ばれていません",
+        },
+        Entry {
+            key: "gui.image.sample_missing_hd",
+            en: "Image not found",
+            ja: "画像が見つかりません",
+        },
+        Entry {
             key: "gui.image.sample_default",
-            en: "No image chosen yet, so a sample picture is shown. Pick your own with 'Choose Image...' before exporting.",
-            ja: "画像がまだ選ばれていないので、見本の絵で表示しています。書き出す前に「画像を選ぶ...」で自分の画像に替えてください。",
+            en: "A sample picture is shown for now. Pick your own with 'Choose Image...' before exporting.",
+            ja: "今は見本の絵を表示しています。書き出す前に「画像を選ぶ...」で自分の画像に替えてください。",
         },
         Entry {
             key: "gui.image.sample_missing",
-            en: "'{0}' was not found, so a sample picture is shown. Pick the image again before exporting.",
-            ja: "「{0}」が見つからないので、見本の絵で表示しています。書き出す前に画像を選び直してください。",
+            en: "'{0}' is missing, so a sample picture is shown for now. Pick the image again before exporting.",
+            ja: "「{0}」がないため、今は見本の絵を表示しています。「画像を選ぶ...」で選び直してください。",
         },
         Entry {
             key: "gui.image.sample_tag",
