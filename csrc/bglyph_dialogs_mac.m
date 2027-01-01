@@ -213,6 +213,29 @@ int32_t bglyph_copy_clipboard_utf8(const uint8_t *ptr, size_t len) {
     }
 }
 
+int32_t bglyph_open_web_page(const uint8_t *ptr, size_t len) {
+    if (!ptr || len == 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:ptr length:len encoding:NSUTF8StringEncoding];
+        NSURL *url = (str == nil) ? nil : [NSURL URLWithString:str];
+        if (url == nil || ![[url scheme] isEqualToString:@"https"]) {
+            return 0;
+        }
+        __block BOOL ok = NO;
+        dispatch_block_t openBlock = ^{
+            ok = [[NSWorkspace sharedWorkspace] openURL:url];
+        };
+        if ([NSThread isMainThread]) {
+            openBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), openBlock);
+        }
+        return ok ? 1 : 0;
+    }
+}
+
 int32_t bglyph_set_app_icon_png(
     const uint8_t *big_ptr,
     size_t big_len,

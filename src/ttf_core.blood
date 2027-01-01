@@ -1060,6 +1060,16 @@ pub fn merge_gsub_non_destructive(
     // Ensure DFLT, hani, kana, latn exist, and every LangSys references a `liga` feature.
     let needed_scripts: [[u8; 4]; 4] = [b"DFLT", b"hani", b"kana", b"latn"]
     let fresh_liga_idx: Option<u16> = .None
+    // A shaper that misses a script uses DFLT, then latn. A script added here hides that way out, so
+    // it takes the features along. Otherwise the text loses its own ligatures or vertical forms.
+    let way_out: Option<ParsedLangSys> = .None
+    let way_out_tags: [[u8; 4]; 2] = [b"DFLT", b"latn"]
+    for tag in way_out_tags {
+        if way_out.is_some() { break }
+        for s in scripts {
+            if s.tag == tag { way_out = s.default_ls.clone() }
+        }
+    }
 
     for req_tag in needed_scripts {
         let found = false
@@ -1069,7 +1079,9 @@ pub fn merge_gsub_non_destructive(
                 break
             }
         }
-        if !found {
+        if !found && way_out.is_some() {
+            scripts.push(ParsedScript { tag: req_tag, default_ls: way_out.clone(), lang_sys: [] })
+        } else if !found {
             let fidx = if fresh_liga_idx is .Some(id) {
                 id
             } else {

@@ -18,8 +18,8 @@
           "minLength": 1
         },
         "base": {
-          "type": "string",
-          "minLength": 1
+          "$comment": "Path of the base font from the project folder. Empty while none has been chosen, which can be saved but not built.",
+          "type": "string"
         },
         "parts": {
           "$comment": "Fonts that replace the base font for a group of characters. Each group may appear once.",

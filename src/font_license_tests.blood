@@ -117,7 +117,7 @@ test "the license of a font is looked for beside it and in what it says, and tha
 
 test "the full Open Font License is the published one, below the notice of the font" {
     provide { std.sys.Host } {
-        let published = std.sys.Fs.read_text("assets/sample/OFL.txt")?.replace("\r\n", "\n")
+        let published = std.sys.Fs.read_text("examples/assets/OFL.txt")?.replace("\r\n", "\n")
         let owner: view str = published[0..(published.find("\n") ?? 0u64)]
         let made = bglyph.font_license.full_ofl(font_note("a.ttf", "A", owner.to_owned(), OFL_SAYS))
         assert made.trim() == published.trim()
@@ -235,6 +235,7 @@ test "in the editor a license is chosen or declared unnecessary once per font, c
             std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg)
             let cmds = ui.Cmds.new<Msg>()
             let s = init_gui_state(.None, .Some(.Ja))
+            import_base_font_in_state(mut s, chosen_example_font())
             s.splash_active = false
             let base = s.project.font.base.clone()
             assert told(s.project.font, s.license_facts, base) == "beside OFL.txt"

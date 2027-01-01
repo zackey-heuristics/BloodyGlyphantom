@@ -14,7 +14,7 @@ mkdir -p "$OUT_DIR"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
-mkdir -p "$APP_DIR/Contents/Resources/assets/sample"
+mkdir -p "$APP_DIR/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/bglyph-bin"
 chmod +x "$APP_DIR/Contents/MacOS/bglyph-bin"
@@ -22,17 +22,10 @@ chmod +x "$APP_DIR/Contents/MacOS/bglyph-bin"
 cat << 'EOF' > "$APP_DIR/Contents/MacOS/BloodyGlyphantom"
 #!/bin/sh
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-export BGLYPH_ASSETS_DIR="$DIR/../Resources/assets/sample"
 exec "$DIR/bglyph-bin" gui "$@"
 EOF
 chmod +x "$APP_DIR/Contents/MacOS/BloodyGlyphantom"
 
-if [ -f "assets/sample/BIZUDGothic-Regular.ttf" ]; then
-    cp "assets/sample/BIZUDGothic-Regular.ttf" "$APP_DIR/Contents/Resources/assets/sample/"
-fi
-if [ -f "assets/sample/OFL.txt" ]; then
-    cp "assets/sample/OFL.txt" "$APP_DIR/Contents/Resources/assets/sample/"
-fi
 if [ -f "assets/icons/AppIcon.icns" ]; then
     cp "assets/icons/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi

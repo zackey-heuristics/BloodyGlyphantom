@@ -84,6 +84,13 @@ try {
 
     Write-Host "=== Environment: Windows x64 | Blood: $BloodVer | HarfBuzz: $HbVer ==="
 
+    # 0. The font of the tests and examples, which is not part of the repository
+    $CurrentStage = "0/6 example font"
+    $PythonExe = (Get-Command "python" -ErrorAction Stop).Source
+    $ExampleFont = Join-Path $RootDir "examples\assets\BIZUDGothic-Regular.ttf"
+    $Fetched = Invoke-Native -Exe $PythonExe -ArgList @((Join-Path $RootDir "scripts\fetch_example_font.py"))
+    Write-Host $Fetched.StdOut
+
     # 1. Static checks, lint, and full workspace unit/property/fuzz/async-GUI tests
     $CurrentStage = "1/6 blood check, lint, test"
     Write-Host "=== [1/6] Running blood check, blood lint, and blood test ==="
@@ -127,7 +134,7 @@ try {
         throw "libsodium 1.0.20 check missing or failed in doctor output"
     }
 
-    $InitObj = (Invoke-Native -Exe $BglyphExe -ArgList @("init", $ProjDir, "--json")).StdOut | ConvertFrom-Json
+    $InitObj = (Invoke-Native -Exe $BglyphExe -ArgList @("init", $ProjDir, "--font", $ExampleFont, "--json")).StdOut | ConvertFrom-Json
     if (-not $InitObj.ok) { throw "init ok != true" }
 
     $InsObj = (Invoke-Native -Exe $BglyphExe -ArgList @("inspect", $ProjJson, "--json")).StdOut | ConvertFrom-Json
@@ -377,7 +384,6 @@ try {
 
     # Text, URL, image, and QR code, each in all four drawing modes: one font each, then all in one font
     $CurrentStage = "3/6 outputs x drawing modes"
-    $PythonExe = (Get-Command "python" -ErrorAction Stop).Source
     $ModesSummary = Join-Path $ArtifactOutDir "output-modes-$ArtifactId.md"
     Set-Content -LiteralPath $ModesSummary -Value "" -Encoding utf8NoBOM
     $Modes = Invoke-Native -Exe $PythonExe -ArgList @(
@@ -453,15 +459,11 @@ try {
     $CurrentStage = "6/6 release zip packaging & external verification"
     Write-Host "=== [6/6] Packaging $ArtifactId.zip and re-verifying outside repository ==="
     $PkgRoot = Join-Path $WorkTmp "pkg\$ArtifactId"
-    New-Item -ItemType Directory -Force -Path (Join-Path $PkgRoot "assets\sample") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $PkgRoot "licenses") | Out-Null
 
     Copy-Item -LiteralPath $BglyphExe -Destination (Join-Path $PkgRoot "bglyph.exe")
     Copy-Item -LiteralPath (Join-Path $RootDir "assets\icons\bglyph.ico") -Destination (Join-Path $PkgRoot "bglyph.ico")
-    Copy-Item -LiteralPath (Join-Path $RootDir "assets\sample\BIZUDGothic-Regular.ttf") -Destination (Join-Path $PkgRoot "assets\sample\")
-    Copy-Item -LiteralPath (Join-Path $RootDir "assets\sample\OFL.txt") -Destination (Join-Path $PkgRoot "assets\sample\")
     Copy-Item -LiteralPath (Join-Path $RootDir "LICENSE") -Destination (Join-Path $PkgRoot "LICENSE")
-    Copy-Item -LiteralPath (Join-Path $RootDir "assets\sample\OFL.txt") -Destination (Join-Path $PkgRoot "licenses\BIZUDGothic-OFL.txt")
     Copy-Item -LiteralPath (Join-Path $RootDir "third_party\quirc\LICENSE") -Destination (Join-Path $PkgRoot "licenses\quirc-ISC-LICENSE.txt")
     Copy-Item -LiteralPath (Join-Path $RootDir "third_party\libsodium\LICENSE") -Destination (Join-Path $PkgRoot "licenses\libsodium-ISC-LICENSE.txt")
     Copy-Item -LiteralPath (Join-Path $RootDir "README.md") -Destination (Join-Path $PkgRoot "README.md")
@@ -484,12 +486,16 @@ try {
     $PkgExAssets = Join-Path $PkgRoot "examples\assets"
     New-Item -ItemType Directory -Force -Path $PkgExAssets | Out-Null
     Copy-Item -Path (Join-Path $RootDir "examples\0*.json") -Destination (Join-Path $PkgRoot "examples\")
-    foreach ($Ef in @("031.png", "tape.png", "keyhole.png", "OFL.txt")) {
+    foreach ($Ef in @("031.png", "tape.png", "keyhole.png")) {
         Copy-Item -LiteralPath (Join-Path $RootDir "examples\assets\$Ef") -Destination (Join-Path $PkgExAssets $Ef)
     }
     $PkgCompWeb = Join-Path $PkgRoot "examples\composition-browser"
     New-Item -ItemType Directory -Force -Path $PkgCompWeb | Out-Null
     Copy-Item -LiteralPath (Join-Path $RootDir "examples\composition-browser\index.html") -Destination (Join-Path $PkgCompWeb "index.html")
+
+    # People choose their own font, so none may be passed on with the app
+    $StrayFonts = Get-ChildItem -LiteralPath $PkgRoot -Recurse -File | Where-Object { $_.Extension -in @(".ttf", ".otf", ".ttc", ".woff2") }
+    if ($StrayFonts) { throw "The release archive contains a font: $($StrayFonts.FullName -join ', ')" }
 
     $ZipPath = Join-Path $ArtifactOutDir "$ArtifactId.zip"
     if (Test-Path -LiteralPath $ZipPath) { Remove-Item -Force -LiteralPath $ZipPath }
@@ -506,7 +512,7 @@ try {
             $ExtSampleDir = Join-Path $ExtRun "ext_sample"
             $ExtDistDir   = Join-Path $ExtSampleDir "dist"
             $ExtProjJson  = Join-Path $ExtSampleDir "project.json"
-            $null = Invoke-Native -Exe $ExtExe -ArgList @("init", ".\ext_sample")
+            $null = Invoke-Native -Exe $ExtExe -ArgList @("init", ".\ext_sample", "--font", $ExampleFont)
             $null = Invoke-Native -Exe $ExtExe -ArgList @("build", ".\ext_sample\project.json", "--format", "ttf,woff2", "--out", ".\ext_sample\dist")
             $ExtVer = (Invoke-Native -Exe $ExtExe -ArgList @("verify", $ExtProjJson, "--out", $ExtDistDir, "--json")).StdOut | ConvertFrom-Json
             if (-not $ExtVer.ok) { throw "Extracted standalone verify failed" }

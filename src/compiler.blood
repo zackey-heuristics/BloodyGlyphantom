@@ -1338,6 +1338,10 @@ priv fn read_font_diagnosed(
     lang: bglyph.i18n.Lang,
     mut diags: Vec<bglyph.model.Diagnostic>,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if rel_path.trim().is_empty() && field == "font.base" {
+        diags.push(base_not_chosen(lang))
+        return .None
+    }
     if !bglyph.model.is_safe_relative_path(rel_path) {
         diags.push(font_problem(
             "UNSAFE_ASSET_PATH", field, rule_id, bglyph.i18n.fmt(lang, "diag.unsafe_rel_path", [rel_path.clone()]),
@@ -1360,6 +1364,10 @@ priv fn read_font_diagnosed(
         ))
     }
     read
+}
+
+priv fn base_not_chosen(lang: bglyph.i18n.Lang) -> bglyph.model.Diagnostic {
+    font_problem("BASE_FONT_NOT_CHOSEN", "font.base", "", bglyph.i18n.tr(lang, "diag.base_not_chosen"), bglyph.i18n.tr(lang, "diag.base_not_chosen.fix"))
 }
 
 /// What a font file says about itself, or why it cannot be used. `label` names it in both.
@@ -4001,7 +4009,9 @@ pub fn validate_project_light(
             suggestion: bglyph.i18n.tr(lang, "diag.empty_family.fix"),
         })
     }
-    if !bglyph.model.is_safe_relative_path(proj.font.base) {
+    if !bglyph.model.has_base_font(proj.font) {
+        diags.push(base_not_chosen(lang))
+    } else if !bglyph.model.is_safe_relative_path(proj.font.base) {
         diags.push(bglyph.model.Diagnostic {
             severity: .Error,
             code: "UNSAFE_ASSET_PATH",

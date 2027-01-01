@@ -18,3 +18,8 @@ Thumbs.db
 *.bak
 .bglyph/
 /examples/composition-browser/fonts/
+
+# The font of the examples and tests (scripts/fetch_example_font.py)
+/examples/assets/BIZUDGothic-Regular.ttf
+/examples/assets/OFL.txt
+/examples/assets/*.part

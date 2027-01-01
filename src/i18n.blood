@@ -62,8 +62,13 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "cli.help.usage",
-            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample Archive Seven project with OFL base font and assets\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1 to v6), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
-            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         OFL ベース書体と図版を含むサンプルプロジェクトを作成します\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1〜v6）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+            en: "Usage:\n  bglyph [--lang en|ja] <command> [options]\n\nCommands:\n  doctor       Check local shaping, QR decoding, and optional font verifier dependencies\n  init         Create a sample project on a font of yours (init <directory> --font <font.ttf>)\n  gui          Launch the desktop editor window (optionally opening project.json)\n  inspect      Inspect project metadata, rules, rule composition plans, attachments, license, and revision\n  validate     Validate project.json (v1 to v6), assets, composition segments, glyph coverage, and conflicts\n  propose      Validate changes.json (or stdin '-') and write a non-destructive proposal\n  diff         Show rule and attachment differences and revision status for a proposal\n  preview      Render natural or multi-segment split runs (with optional high-DPI zoom crop) to PNG\n  apply        Atomically apply a proposal (or selected IDs) with lock and revision check\n  undo         Revert the most recent applied change safely\n  build        Compile desktop TTF and web WOFF2 fonts (including COLR/CPAL v0 & attachments)\n  verify       Reload built TTF/WOFF2, verify single/multi-run shaping, rendering, QR, and attachments\n  attachments  Add, replace, remove, list, verify, or extract embedded files on a standalone font\n\nPreview Composition & Zoom Options:\n  --run-mode <natural|split>       Render as a single natural text string or independent segment runs\n  --segments-json '<[\"a\",\"b\"]>'    Explicit segment run boundaries (concatenation must match --text)\n  --bg <light|dark|#RRGGBB>        Canvas background color (CLI light=#FFFFFF, gui-light=#FAF7F2)\n  --zoom-rule <rule-id>            Center high-DPI vector zoom crop on a composition rule's target\n  --zoom-center-em <x,y>           Explicit zoom crop center in em from start pen origin & baseline\n  --zoom-width-em <w>              Zoom crop width in em (bounded vector re-render, not bitmap upscale)\n  --zoom-em-px <64..2560>          Pixels per 1 em inside the zoom crop window\n\nGlobal Options:\n  --lang <en|ja>   Display language (defaults to OS locale; falls back to English)\n  --json           Emit machine-readable JSON to stdout (logs go to stderr)\n  -h, --help       Show this help message\n  -V, --version    Show version information",
+            ja: "使い方:\n  bglyph [--lang en|ja] <command> [options]\n\nコマンド:\n  doctor       シェーピング・QR 復号・補助検証ツールの導入状態を確認します\n  init         手元のフォントを使うサンプルプロジェクトを作成します（init <directory> --font <font.ttf>）\n  gui          デスクトップ編集画面を起動します（project.json の指定可）\n  inspect      プロジェクト内容、複数区間合成計画、添付一覧、ベース書体ライセンス、revision を表示します\n  validate     project.json（v1〜v6）、素材、区間分割、欠字、実効区間ごとの競合を検証します\n  propose      changes.json（または標準入力 '-'）から変更提案ファイルを作成します\n  diff         変更提案のルール・添付単位の差分と revision 整合性を表示します\n  preview      生成フォント（自然描画／区間分割描画・高解像度拡大窓対応）で文字列を PNG に描画します\n  apply        排他ロックと revision 照合を行い、変更提案をアトミックに適用します\n  undo         直前の適用内容を安全に取り消します\n  build        COLR/CPAL v0・添付データ・ライセンス文書を含む TTF / WOFF2 を書き出します\n  verify       生成済み TTF/WOFF2 を再読込し、単一・複数区間組版、実描画、QR 復号、添付を検査します\n  attachments  単体フォント（TTF/WOFF2）への添付追加・差替・削除・一覧・検証・抽出を行います\n\nプレビュー区間分割・拡大オプション:\n  --run-mode <natural|split>       自然な一括文字列描画または区間ごとの独立シェーピング累積描画を選択\n  --segments-json '<[\"a\",\"b\"]>'    独立描画する区間配列を JSON で指定（連結結果が --text と完全一致必須）\n  --bg <light|dark|#RRGGBB>        背景色を指定（light=#FFFFFF, gui-light=#FAF7F2, dark=#181A1F, #RRGGBB）\n  --zoom-rule <rule-id>            指定ルールの目標位置を中心に高解像度ベクタ拡大窓を設定\n  --zoom-center-em <x,y>           先頭ペン原点・ベースライン基準の中心座標 (em) を明示指定\n  --zoom-width-em <w>              拡大窓の表示幅 (em) を指定（画像拡大ではなくベクタ再描画）\n  --zoom-em-px <64..2560>          拡大窓内の 1em あたりのピクセル解像度を指定\n\n共通オプション:\n  --lang <en|ja>   表示言語（未指定時は実行環境のロケール、未対応時は英語）\n  --json           stdout に機械可読な JSON のみを出力します（ログは stderr）\n  -h, --help       このヘルプを表示します\n  -V, --version    バージョン情報を表示します",
+        },
+        Entry {
+            key: "cli.init.no_font",
+            en: "Choose a base font with --font <font.ttf>.",
+            ja: "元にするフォントを --font <font.ttf> で指定してください。",
         },
         Entry {
             key: "cli.help.attachments",
@@ -159,6 +164,16 @@ pub fn catalog() -> Vec<Entry> {
             key: "diag.unsafe_rel_path.fix",
             en: "Place the asset inside the project directory (for example 'assets/file.png') and reference it with a relative path.",
             ja: "素材をプロジェクト内の 'assets/' 等に配置し、相対パスで指定してください。",
+        },
+        Entry {
+            key: "diag.base_not_chosen",
+            en: "No base font has been chosen yet.",
+            ja: "元のフォントをまだ選んでいません。",
+        },
+        Entry {
+            key: "diag.base_not_chosen.fix",
+            en: "Put the path of a static TrueType (.ttf) file in font.base.",
+            ja: "静的な単体 TrueType (.ttf) のパスを font.base に書いてください。",
         },
         Entry {
             key: "diag.base_not_found",
@@ -1844,6 +1859,96 @@ pub fn catalog() -> Vec<Entry> {
             key: "gui.step1.specimen_hd",
             en: "Live Typeface Specimen & License Inheritance",
             ja: "現在の書体プレビュー＆ライセンス自動継承",
+        },
+        Entry {
+            key: "gui.first.heading",
+            en: "First, choose a base font",
+            ja: "まず、元にするフォントを選んでください",
+        },
+        Entry {
+            key: "gui.first.desc",
+            en: "Your words are added to this font to make a new one. The original file stays as it is.",
+            ja: "このフォントに、反応する言葉を足して新しいフォントを作ります。元のファイルは変わりません。",
+        },
+        Entry {
+            key: "gui.first.pick",
+            en: "Choose Font...",
+            ja: "フォントを選ぶ...",
+        },
+        Entry {
+            key: "gui.first.formats",
+            en: "It must be a .ttf file. (.ttc, .otf and variable fonts do not work.)",
+            ja: "使えるのは .ttf です（.ttc・.otf・可変フォントは使えません）",
+        },
+        Entry {
+            key: "gui.first.free",
+            en: "No suitable font?",
+            ja: "使えるフォントがないとき",
+        },
+        Entry {
+            key: "gui.first.free_hint",
+            en: "These Japanese fonts are free and may be changed and passed on",
+            ja: "無料で、改変と再配布もできる日本語フォントです",
+        },
+        Entry {
+            key: "gui.first.biz_look",
+            en: "Easy to read, without serifs",
+            ja: "読みやすいゴシック体",
+        },
+        Entry {
+            key: "gui.first.kiwi_look",
+            en: "Soft and rounded",
+            ja: "丸みのある、やわらかい字",
+        },
+        Entry {
+            key: "gui.first.yomogi_look",
+            en: "Looks handwritten",
+            ja: "手書き風",
+        },
+        Entry {
+            key: "gui.first.open_page",
+            en: "Open page ↗",
+            ja: "入手先を開く ↗",
+        },
+        Entry {
+            key: "gui.first.page_failed",
+            en: "The page could not be opened. Open it in your browser: {0}",
+            ja: "ページを開けませんでした。ブラウザで開いてください：{0}",
+        },
+        Entry {
+            key: "gui.first.words_too",
+            en: "You can enter words before you choose a font.",
+            ja: "言葉の登録は、フォントを選ぶ前でもできます。",
+        },
+        Entry {
+            key: "gui.first.preview",
+            en: "Choose a font to see the result here",
+            ja: "フォントを選ぶと、ここに見え方が出ます",
+        },
+        Entry {
+            key: "gui.first.none",
+            en: "Not chosen yet",
+            ja: "まだ選んでいません",
+        },
+        Entry {
+            key: "gui.first.export_later",
+            en: "Choose a font first",
+            ja: "フォントを選んでから",
+        },
+        Entry {
+            key: "gui.first.export_line",
+            en: "No base font chosen yet",
+            ja: "元のフォントをまだ選んでいません",
+        },
+        Entry {
+            key: "gui.first.jump",
+            en: "Choose →",
+            ja: "選ぶ →",
+        },
+        Entry {
+            key: "gui.first.export_hint",
+            en: "You can export once you have chosen a font",
+            ja: "フォントを選ぶと書き出せます",
         },
         Entry {
             key: "gui.fonts.base",

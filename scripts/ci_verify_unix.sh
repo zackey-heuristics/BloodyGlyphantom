@@ -64,6 +64,11 @@ run_logged() {
     cat "$STAGE_LOG"
 }
 
+# 0. The font of the tests and examples, which is not part of the repository
+CURRENT_STAGE="0/6 example font"
+EXAMPLE_FONT="$ROOT_DIR/examples/assets/BIZUDGothic-Regular.ttf"
+run_logged python3 "$ROOT_DIR/scripts/fetch_example_font.py"
+
 # 1. Static checks, lint, and full workspace unit/property/fuzz/async-GUI tests
 CURRENT_STAGE="1/6 blood check"
 echo "=== [1/6] Running blood check, blood lint, and blood test ==="
@@ -98,7 +103,7 @@ mkdir -p "$SPACE_JA_ROOT"
 "$BGLYPH_BIN" --version
 "$BGLYPH_BIN" --version --json > "$WORK_TMP/version.json"
 "$BGLYPH_BIN" doctor --json > "$WORK_TMP/doctor.json"
-"$BGLYPH_BIN" init "$PROJ_DIR" --json > "$WORK_TMP/init.json"
+"$BGLYPH_BIN" init "$PROJ_DIR" --font "$EXAMPLE_FONT" --json > "$WORK_TMP/init.json"
 "$BGLYPH_BIN" inspect "$PROJ_JSON" --json > "$WORK_TMP/inspect.json"
 "$BGLYPH_BIN" --lang en validate "$PROJ_JSON" --json > "$WORK_TMP/val_en.json"
 "$BGLYPH_BIN" --lang ja validate "$PROJ_JSON" --json > "$WORK_TMP/val_ja.json"
@@ -265,7 +270,7 @@ printf '%s' '{"call":{"current":"プロジェクト配布用パスフレーズ 0
 
 # Verify standalone browser reference unlocker & single-run shaper against real TTF & WOFF2
 SHAPER_PROJ="$WORK_TMP/shaper_mixed_proj"
-"$BGLYPH_BIN" init "$SHAPER_PROJ" --json > "$WORK_TMP/shaper_init.json"
+"$BGLYPH_BIN" init "$SHAPER_PROJ" --font "$EXAMPLE_FONT" --json > "$WORK_TMP/shaper_init.json"
 python3 - "$SHAPER_PROJ/project.json" << 'PY_SHAPER_PROJ'
 import json, sys
 p = sys.argv[1]
@@ -594,7 +599,7 @@ echo "=== [5/6] Recording UI latency benchmark snapshot ==="
 # 6. Package release archive (preserving +x permissions) & verify extracted archive outside repository
 echo "=== [6/6] Packaging $ARTIFACT_ID.tar.gz and re-verifying outside repository ==="
 PKG_ROOT="$WORK_TMP/pkg/$ARTIFACT_ID"
-mkdir -p "$PKG_ROOT/assets/sample" "$PKG_ROOT/licenses"
+mkdir -p "$PKG_ROOT/licenses"
 
 cp "$BGLYPH_BIN" "$PKG_ROOT/bglyph"
 chmod +x "$PKG_ROOT/bglyph"
@@ -617,10 +622,7 @@ if [ "$OS_NAME" = "Linux" ]; then
     fi
 fi
 
-cp "$ROOT_DIR/assets/sample/BIZUDGothic-Regular.ttf" "$PKG_ROOT/assets/sample/"
-cp "$ROOT_DIR/assets/sample/OFL.txt" "$PKG_ROOT/assets/sample/"
 cp "$ROOT_DIR/LICENSE" "$PKG_ROOT/LICENSE"
-cp "$ROOT_DIR/assets/sample/OFL.txt" "$PKG_ROOT/licenses/BIZUDGothic-OFL.txt"
 cp "$ROOT_DIR/third_party/quirc/LICENSE" "$PKG_ROOT/licenses/quirc-ISC-LICENSE.txt"
 cp "$ROOT_DIR/third_party/libsodium/LICENSE" "$PKG_ROOT/licenses/libsodium-ISC-LICENSE.txt"
 cp "$ROOT_DIR/README.md" "$PKG_ROOT/README.md"
@@ -634,7 +636,7 @@ mkdir -p "$PKG_ROOT/docs/images"
 cp "$ROOT_DIR/docs/images/"*.png "$PKG_ROOT/docs/images/"
 mkdir -p "$PKG_ROOT/examples/browser-unlocker" "$PKG_ROOT/examples/assets" "$PKG_ROOT/examples/composition-browser"
 cp "$ROOT_DIR"/examples/0*.json "$PKG_ROOT/examples/"
-cp "$ROOT_DIR/examples/assets/031.png" "$ROOT_DIR/examples/assets/tape.png" "$ROOT_DIR/examples/assets/keyhole.png" "$ROOT_DIR/examples/assets/OFL.txt" "$PKG_ROOT/examples/assets/"
+cp "$ROOT_DIR/examples/assets/031.png" "$ROOT_DIR/examples/assets/tape.png" "$ROOT_DIR/examples/assets/keyhole.png" "$PKG_ROOT/examples/assets/"
 cp "$ROOT_DIR/examples/composition-browser/index.html" "$PKG_ROOT/examples/composition-browser/"
 cp "$ROOT_DIR/examples/browser-unlocker/bgat-unlocker.js" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/bglyph-shaper.js" "$PKG_ROOT/examples/browser-unlocker/"
@@ -643,6 +645,13 @@ cp "$ROOT_DIR/examples/browser-unlocker/tokens.css" "$PKG_ROOT/examples/browser-
 cp "$ROOT_DIR/examples/browser-unlocker/styles.css" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/index.html" "$PKG_ROOT/examples/browser-unlocker/"
 cp "$ROOT_DIR/examples/browser-unlocker/README.md" "$PKG_ROOT/examples/browser-unlocker/"
+
+# People choose their own font, so none may be passed on with the app
+STRAY_FONTS=$(find "$PKG_ROOT" -iname '*.ttf' -o -iname '*.otf' -o -iname '*.ttc' -o -iname '*.woff2')
+if [ -n "$STRAY_FONTS" ]; then
+    echo "ERROR: The release archive contains a font: $STRAY_FONTS" >&2
+    exit 1
+fi
 
 ARCHIVE_PATH="$ARTIFACT_OUT_DIR/$ARTIFACT_ID.tar.gz"
 rm -f "$ARCHIVE_PATH"
@@ -654,7 +663,7 @@ tar -C "$EXT_RUN" -xzf "$ARCHIVE_PATH"
 (
     cd "$EXT_RUN"
     test -x "./$ARTIFACT_ID/bglyph"
-    "./$ARTIFACT_ID/bglyph" init "./ext_sample"
+    "./$ARTIFACT_ID/bglyph" init "./ext_sample" --font "$EXAMPLE_FONT"
     "./$ARTIFACT_ID/bglyph" build "./ext_sample/project.json" --format ttf,woff2 --out "./ext_sample/dist"
     "./$ARTIFACT_ID/bglyph" verify "./ext_sample/project.json" --out "./ext_sample/dist" --json > "./ext_verify.json"
     test -f "./ext_sample/dist/ArchiveSeven.ttf"

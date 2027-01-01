@@ -19,6 +19,7 @@ pub shareable extern service PlatformSys {
         mut out_buf: [u8],
     ) -> i32 = "bglyph_dialog_save_path"
     fn copy_clipboard_utf8(text: [u8]) -> i32 = "bglyph_copy_clipboard_utf8"
+    fn open_web_page(url: [u8]) -> i32 = "bglyph_open_web_page"
     fn set_app_icon_png(big_png: [u8], small_png: [u8]) -> i32 = "bglyph_set_app_icon_png"
     fn path_is_symlink_or_reparse(path: [u8]) -> i32 = "bglyph_path_is_symlink_or_reparse"
     fn crypto_init() -> i32 = "bglyph_crypto_init"
@@ -405,6 +406,12 @@ pub fn pick_save_path(
 
 pub fn copy_clipboard_text(text: str) -> bool needs { PlatformSys } {
     PlatformSys.copy_clipboard_utf8(std.bytes.of_str(text)) == 1
+}
+
+/// Shows a page in the browser of the user. Only `https` pages are opened. False when that failed.
+pub fn open_web_page(url: str) -> bool needs { PlatformSys } {
+    if !url.starts_with("https://") { return false }
+    PlatformSys.open_web_page(std.bytes.of_str(url)) == 1
 }
 
 pub fn is_symlink_or_reparse(path: str) -> bool needs { PlatformSys } {

@@ -432,6 +432,11 @@ pub fn portable_relative_path(base_dir: str, target_path: str) -> str {
     std.path.relative(b, t)
 }
 
+/// Whether a base font has been chosen. A new project has none, which `""` stands for.
+pub fn has_base_font(font: view FontConfig) -> bool {
+    !font.base.trim().is_empty()
+}
+
 /// Checks that `rel` is a non-empty relative POSIX path that does not escape the project root via `..`.
 pub fn is_safe_relative_path(rel: str) -> bool {
     if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") || rel.contains("\\") {

@@ -42,6 +42,7 @@ __asm__(".section .deplibs,\"MS\",@progbits,1\n"
 #include <windows.h>
 #include <objbase.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 #define BGLYPH_TLS __declspec(thread)
 #else
 #include <sys/stat.h>
@@ -2036,6 +2037,33 @@ int32_t bglyph_dialog_save_path(
     (void)default_name_len;
     (void)exts_ptr;
     (void)exts_len;
+    return 0;
+#endif
+}
+
+int32_t bglyph_open_web_page(const uint8_t *ptr, size_t len) {
+    static const char scheme[] = "https://";
+    if (!ptr || len <= sizeof(scheme) - 1u || memcmp(ptr, scheme, sizeof(scheme) - 1u) != 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    wchar_t *wurl = bglyph_win_utf8_to_wide(ptr, len);
+    if (!wurl) {
+        return 0;
+    }
+    INT_PTR rc = (INT_PTR)ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+    free(wurl);
+    return rc > 32 ? 1 : 0;
+#elif defined(__linux__)
+    /* xdg-open may stay until the browser is closed, so it runs in the background */
+    char cmd[4096];
+    size_t n = 0;
+    cmd[0] = '\0';
+    if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &n, "command -v xdg-open >/dev/null 2>&1 && { xdg-open ")) return 0;
+    if (!bglyph_linux_append_sh_quoted(cmd, sizeof(cmd), &n, ptr, len)) return 0;
+    if (!bglyph_linux_append_lit(cmd, sizeof(cmd), &n, " >/dev/null 2>&1 & }")) return 0;
+    return system(cmd) == 0 ? 1 : 0;
+#else
     return 0;
 #endif
 }

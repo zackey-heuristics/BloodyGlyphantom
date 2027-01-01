@@ -121,7 +121,7 @@ test "NIST SHA-256 test vectors, bidirectional CLI<->GUI handoff in TTF & WOFF2 
 
         // 1. Author creates project with "最後の通報" -> cassette image rule + text/url/qr rules
         let author_dir = tmp.join("author_project")?
-        let proj_path = match bglyph.verify_font.init_sample_project(author_dir.clone(), .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(author_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -392,8 +392,7 @@ test "edge payload varieties (0/1/2/3/4 bytes, extensionless, same bytes distinc
         let tmp = std.r#test.TempDir.with_prefix("bglyph-att-lifecycle")?
         defer std.r#test.TempDir.close_quiet(move tmp)
 
-        let sample_dir = bglyph.verify_font.find_sample_base_font_dir() ?? "assets/sample"
-        let real_biz_ttf = std.sys.Fs.read(std.path.join(sample_dir, "BIZUDGothic-Regular.ttf"))?
+        let real_biz_ttf = std.sys.Fs.read(bglyph.ui_bench.EXAMPLE_FONT)?
         let def_limits = bglyph.attachments.AttachmentLimits.defaults()
 
         // Verify real `BIZUDGothic-Regular.ttf` (which ships with a real `DSIG` table) strips invalidated `DSIG`
@@ -737,8 +736,7 @@ test "untrusted input & failure protections: corrupt BGAT, unknown version/magic
         assert bglyph.attachments.parse_bgat_index_untrusted(std.bytes.Bytes.into_vec(move jb), limits, .En).is_err()
 
         // 3f. Flipped payload byte inside font -> `list` returns unverified metadata, `verify` & `extract` & `add` FAIL!
-        let sample_dir = bglyph.verify_font.find_sample_base_font_dir() ?? "assets/sample"
-        let base_raw = std.sys.Fs.read(std.path.join(sample_dir, "BIZUDGothic-Regular.ttf"))?
+        let base_raw = std.sys.Fs.read(bglyph.ui_bench.EXAMPLE_FONT)?
         let base_cont = match bglyph.attachments.parse_font_container_untrusted(base_raw, "base.ttf", limits, .En) {
             .Ok(c) => c,
             .Err(_) => { assert false; return },
@@ -854,7 +852,7 @@ test "project revision compatibility, AI collaboration attachment proposals, in-
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("collab_p")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -1085,7 +1083,7 @@ test "BGAT v2 mixed 3-item trigger independence, font-only recipient GUI<->CLI r
         let pass_b = "Midnight Archive / Room 404 — 閲覧注意"
 
         let author_dir = tmp.join("author_v2")?
-        let proj_path = match bglyph.verify_font.init_sample_project(author_dir.clone(), .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(author_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }

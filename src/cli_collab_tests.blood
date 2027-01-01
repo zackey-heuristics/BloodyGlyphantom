@@ -13,9 +13,25 @@ test "end-to-end collaborative workflow, bilingual CLI diagnostics, deterministi
         let proj_dir = tmp.join("archive")?
         let proj_path = std.path.join(proj_dir.clone(), "project.json")
 
-        // 1. init archive
-        assert run_cli(["init", proj_dir.clone(), "--json"]) == EXIT_OK
+        // 1. init archive, which needs a font that can be used
+        let font = bglyph.ui_bench.EXAMPLE_FONT
+        let refused: Vec<Vec<str>> = [
+            ["init", proj_dir.clone(), "--json"],
+            ["init", "--font", font.clone(), "--json"],
+            ["init", proj_dir.clone(), "--font", "--json"],
+            ["init", proj_dir.clone(), "--font=no-such-font.ttf", "--json"],
+            ["init", proj_dir.clone(), "--font=examples/assets/tape.png", "--json"],
+            ["init", proj_dir.clone(), "--fonts=$font", "--json"],
+        ]
+        for args in refused {
+            assert run_cli(args) == EXIT_INPUT_ERROR
+            assert !std.sys.Fs.exists(proj_dir)?
+        }
+        assert run_cli(["init", proj_dir.clone(), "--font", font, "--json"]) == EXIT_OK
         assert std.sys.Fs.exists(proj_path.clone())?
+        for name in ["base.ttf", "OFL.txt", "plan.png"] {
+            assert std.sys.Fs.exists(std.path.join(proj_dir, "assets/$name"))? && name != ""
+        }
 
         // 2. inspect & validate in both English and Japanese
         assert run_cli(["--lang", "en", "validate", proj_path.clone(), "--json"]) == EXIT_OK
@@ -108,11 +124,11 @@ test "end-to-end collaborative workflow, bilingual CLI diagnostics, deterministi
 }
 
 test "in-place asset replacement changes project revision and triggers proposal conflict" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-asset-rev")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let proj_dir = tmp.join("proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }

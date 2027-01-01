@@ -26,6 +26,7 @@ Package {
             "bglyph_dialog_open_path"
             "bglyph_dialog_save_path"
             "bglyph_copy_clipboard_utf8"
+            "bglyph_open_web_page"
             "bglyph_set_app_icon_png"
             "bglyph_path_is_symlink_or_reparse"
             "bglyph_crypto_init"

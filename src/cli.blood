@@ -835,8 +835,24 @@ priv fn cmd_doctor(json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     code
 }
 
-priv fn cmd_init(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if sub.is_empty() {
+priv fn cmd_init(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, bglyph.platform.PlatformSys } {
+    let dir = ""
+    let font = ""
+    let i: u64 = 0
+    while i < sub.len() {
+        if sub[i] == "--font" || sub[i].starts_with("--font=") {
+            match parse_flag_value(sub, mut i, "--font", lang) {
+                .Ok(v) => font = v,
+                .Err(d) => return fail_cli(json_mode, "init", EXIT_INPUT_ERROR, "", [d]),
+            }
+        } else if sub[i].starts_with("-") {
+            return fail_cli(json_mode, "init", EXIT_INPUT_ERROR, "", single_error("UNKNOWN_OPTION", sub[i].clone(), "Unknown option '${sub[i]}'"))
+        } else if dir.is_empty() {
+            dir = sub[i].clone()
+        }
+        i += 1
+    }
+    if dir.is_empty() {
         return fail_cli(
             json_mode,
             "init",
@@ -845,18 +861,20 @@ priv fn cmd_init(sub: [str], lang: bglyph.i18n.Lang, json_mode: bool) -> u8 need
             single_error("MISSING_OPERAND", "directory", bglyph.i18n.fmt(lang, "err.missing_arg", ["<directory>"])),
         )
     }
-    let dir = sub[0].clone()
-    match bglyph.verify_font.init_sample_project(dir.clone(), lang) {
+    if font.is_empty() {
+        return fail_cli(json_mode, "init", EXIT_INPUT_ERROR, "", single_error("MISSING_OPTION", "--font", bglyph.i18n.tr(lang, "cli.init.no_font")))
+    }
+    match bglyph.verify_font.init_sample_project(dir.clone(), font, lang) {
         .Ok(proj_path) => {
             let loaded = load_project_from_disk(proj_path.clone(), lang)
             let rev = if loaded is .Ok(t) { t.2 } else { "" }
-            let artifacts = [
-                proj_path.clone(),
-                bglyph.model.host_join(dir.clone(), "assets/base.ttf"),
-                bglyph.model.host_join(dir.clone(), "assets/OFL.txt"),
-                bglyph.model.host_join(dir.clone(), "assets/plan.png"),
-                bglyph.model.host_join(dir, "changes.example.json"),
-            ]
+            let artifacts: Vec<str> = [proj_path.clone(), bglyph.model.host_join(dir.clone(), "assets/base.ttf")]
+            for name in bglyph.font_license.FILE_NAMES {
+                let kept = bglyph.model.host_join(dir.clone(), "assets/$name")
+                if (try std.sys.Fs.exists(kept.clone())).ok() ?? false { artifacts.push(kept) }
+            }
+            artifacts.push(bglyph.model.host_join(dir.clone(), "assets/plan.png"))
+            artifacts.push(bglyph.model.host_join(dir.clone(), "changes.example.json"))
             if json_mode {
                 let dw = std.json.Writer.new()
                 dw.object { mut dw =>

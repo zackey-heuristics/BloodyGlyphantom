@@ -23,7 +23,7 @@ test "comprehensive trigger matrix: partial, consecutive, mid-sentence, overlap,
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("matrix")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -257,7 +257,7 @@ test "bilingual diagnostic parity, GUI<->CLI round-trip byte equality, IME preed
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("collab_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }

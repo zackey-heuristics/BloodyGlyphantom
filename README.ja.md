@@ -18,7 +18,7 @@
 
 ## ライセンス方針（本体と生成フォントの区別）
 
-- **BloodyGlyphantom 本体（ソースコードおよび実行バイナリ）：** **[MIT License](./LICENSE)**（SPDX 識別子 `MIT`）で提供されます。同梱の第三者素材（`third_party/libsodium/LICENSE` の `libsodium 1.0.20`〔ISC License〕、`third_party/quirc/LICENSE` の ISC License、サンプル用ベース書体 `assets/sample/BIZUDGothic-Regular.ttf` の SIL Open Font License 1.1 `assets/sample/OFL.txt`）は各素材のライセンス条件と表示を維持しています。
+- **BloodyGlyphantom 本体（ソースコードおよび実行バイナリ）：** **[MIT License](./LICENSE)**（SPDX 識別子 `MIT`）で提供されます。同梱の第三者素材（`third_party/libsodium/LICENSE` の `libsodium 1.0.20`〔ISC License〕、`third_party/quirc/LICENSE` の ISC License）は各素材のライセンス条件と表示を維持しています。**フォントは同梱していません。** 元にするフォントは、使う人が選びます。
 - **生成されたフォント（`.ttf`・`.woff2`）：** **ベースフォントのライセンス条件が適用されます（ツール本体の MIT License は自動適用されません）。**
   - `bglyph` はベースフォントの著作権表示（`name` ID 0）、ライセンス文（`name` ID 13）、ライセンス URL（`name` ID 14）を TTF・WOFF2 の双方でそのまま保持し、書き出し先にライセンスファイル（`OFL.txt` など）と、使ったフォントの一覧（`FONT_LICENSE_NOTICE.txt`）を添えます。ライセンスが見つからないときは添えられないので、注意を出します（[フォントのライセンス](#フォントのライセンスfontlicenses)）。
   - 複数のフォントを組み合わせたときは、**使ったすべてのフォントの条件が適用されます。** 追加したフォントの著作権表示は、生成フォントの中にも入ります。ライセンスは中には入らず、書き出し先に添えるファイルに入ります。
@@ -88,7 +88,7 @@ cd bglyph-macos-arm64
 xattr -dr com.apple.quarantine ./bglyph ./BloodyGlyphantom.app 2>/dev/null || true
 
 ./bglyph --version
-./bglyph init ./my-archive
+./bglyph init ./my-archive --font ./my-font.ttf   # 元にするフォント（.ttf）
 ./bglyph build ./my-archive/project.json --out ./my-archive/dist
 open ./BloodyGlyphantom.app
 ```
@@ -101,7 +101,7 @@ cd bglyph-linux-x86_64
 
 export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
 ./bglyph --version
-./bglyph init ./my-archive
+./bglyph init ./my-archive --font ./my-font.ttf   # 元にするフォント（.ttf）
 ./bglyph build ./my-archive/project.json --out ./my-archive/dist
 ./bglyph gui ./my-archive/project.json
 ```
@@ -115,7 +115,7 @@ if (Test-Path .\unpacked\bglyph-windows-x86_64.zip) {
 cd .\unpacked\bglyph-windows-x86_64
 
 .\bglyph.exe --version
-.\bglyph.exe init .\my-archive
+.\bglyph.exe init .\my-archive --font .\my-font.ttf   # 元にするフォント（.ttf）
 .\bglyph.exe build .\my-archive\project.json --out .\my-archive\dist
 # verify / preview コマンドを使う場合は HarfBuzz の hb-shape.exe を PATH に追加してください
 .\bglyph.exe gui .\my-archive\project.json
@@ -137,11 +137,13 @@ cd .\unpacked\bglyph-windows-x86_64
    - **Windows x64:** 公式配布物 `blood-0.0.26-windows-x86_64.zip` を公式 `install.ps1` で導入（封印済み `std-store` の読み取り専用属性および `.blood-proof-mtimes` を保持）し、Visual Studio 2022 `Enter-VsDevShell -Arch amd64`（MSVC x64 + Windows 11 SDK）と `C:\Program Files\LLVM\bin` の LLVM Clang 19 以上（`BLOOD_WIN_DIRECT_LLD=1`）を有効化します（組版検証には `hb-shape.exe` を `PATH` に配置）。
 2. **検査・リント・自動テスト・実行ファイルのビルド：**
    ```sh
+   python3 scripts/fetch_example_font.py   # テストと例で使うフォントを入手（初回のみ）
    blood check
    blood lint
    blood test
    blood build bglyph.main -o build/bglyph
    ```
+   テスト、ベンチマーク、`examples/` の例は BIZ UDゴシックを使います。リポジトリには入っていないので、上のスクリプトが Google Fonts のリポジトリから決まった版を `examples/assets/` へダウンロードし、SHA-256 で照合します（Git の管理対象外）。
 3. **（macOS）ローカルで開ける `BloodyGlyphantom.app` の作成：**
    ```sh
    ./scripts/bundle_macos_app.sh build
@@ -164,8 +166,8 @@ cd .\unpacked\bglyph-windows-x86_64
 ./build/bglyph --lang en --help
 ./build/bglyph doctor --json
 
-# 1. サンプルプロジェクト（Archive Seven: OFL BIZ UDGothic + 自作平面図 PNG）を作成
-./build/bglyph init archive
+# 1. サンプルプロジェクト（Archive Seven: 選んだフォントのコピー + 自作平面図 PNG）を作成
+./build/bglyph init archive --font examples/assets/BIZUDGothic-Regular.ttf
 cd archive
 
 # 2. GUI を別ウィンドウで開いたまま CLI と並行作業することも可能
@@ -192,7 +194,7 @@ cd archive
 
 `./build/bglyph gui`（または `open build/BloodyGlyphantom.app`）で起動し、上に並ぶ 4 つのステップを順に進めます。どのステップにも、いつでもクリックで移れます（`Cmd+1`〜`Cmd+4`）。
 
-1. **元のフォント：** 元にする `.ttf` を選び、新しいフォントに名前を付けます。**「＋ フォントを追加...」** で、英字・数字だけ、かなだけなど、**文字の種類ごとに別のフォント**にできます。大きさと上下の位置は **「調整」** で合わせます。フォントごとに、どのライセンスを添えるかも出ます。見つからないときは **「ファイルを選ぶ...」** で選ぶか、自作のフォントなら **「自作などのため、添付しなくてよい」** にチェックを付けます。**「新しいプロジェクト...」** と **「別名で保存...」**（`Cmd+Shift+S`）もここにあります。
+1. **元のフォント：** 元にする `.ttf` を選び、新しいフォントに名前を付けます。フォントは同梱していないので、使えるものがないときのために、無料で改変と再配布もできる日本語フォントの入手先を載せています。言葉の登録はフォントを選ぶ前でもできますが、プレビューと書き出しには必要です。**「＋ フォントを追加...」** で、英字・数字だけ、かなだけなど、**文字の種類ごとに別のフォント**にできます。大きさと上下の位置は **「調整」** で合わせます。フォントごとに、どのライセンスを添えるかも出ます。見つからないときは **「ファイルを選ぶ...」** で選ぶか、自作のフォントなら **「自作などのため、添付しなくてよい」** にチェックを付けます。**「新しいプロジェクト...」** と **「別名で保存...」**（`Cmd+Shift+S`）もここにあります。
 2. **反応する言葉：** 左で言葉を選ぶか追加し（`Cmd+N`）、中央で何に変わるか（**文章・URL・画像・QR**）を決めます。右のプレビューは編集に合わせて変わります。反応しない環境がある言葉には、入力欄のすぐ下に注意が出ます。同じ内容を出す言葉はいくつでも登録できます。**言葉を打って Enter を押すと札になり**、クリックで直し、「×」で外します。選んだ札の言葉が、右のプレビューと「区切り」に使われます。**文章** は、Enter キーか **「＋ 行を増やす」** で 2 行以上にできます。文章と URL は、**「書体」** でその言葉の出力だけを別のフォントにできます。管理用の ID・QR の読み取りやすさ・提案ファイルの読み込みは **「細かい設定」** に、文章の中での確認・似た言葉・`liga` の切り替え・好きな背景色・元のフォントとの比較は **「ほかの打ち方も試す」** にあります。
 3. **隠しファイル（任意）：** フォントの中にファイルを入れます。合言葉（パスフレーズ）もかけられます。
 4. **書き出し：** 内容を確かめ、注意があれば **「直す →」** で該当箇所へ移り、書き出します（`Cmd+E`）。書き出し中も編集を続けられます。
@@ -348,7 +350,7 @@ python3 scripts/check_output_modes.py ./build/bglyph --pictures dist/pictures   
 | **重ねる / Overlay** | `"overlay"` | 被覆率 50% の点模様（`halftone`）、または図形のかけら（`partition`）が見える | 濃淡差（50% 対 100%）から絵や数字が浮かぶ、またはかけらが合わさって元の図形になる |
 | **文字に隠す / Hidden in text** | `"reveal"` | 指定背景上で元の字形を保つ（送り幅のみ任意調整可） | 先行区間の文字の黒い画の上に、最終区間が描く背景色の `COLR` v0 ステンシルが重なり絵が浮かぶ |
 
-各方式のサンプルプロジェクトを [`examples/`](./examples/) に同梱しています。
+各方式のサンプルプロジェクトを [`examples/`](./examples/) に同梱しています。試すには、先に `python3 scripts/fetch_example_font.py` で BIZ UDゴシックを入手するか、`examples/assets/BIZUDGothic-Regular.ttf` に置いてください（配布ファイルにはフォントもスクリプトも入っていません）。
 - [`examples/01-slices.json`](./examples/01-slices.json) — ① `最後の通報`（`["最後", "の", "通報"]`、`weights: [34, 32, 34]`、カセット画像 `assets/tape.png`）
 - [`examples/02-overlay.json`](./examples/02-overlay.json) — ② `旧市庁舎B2`（`["旧市庁舎", "B2"]`、`seed: 217015`、`polarity: "light-on-dark"`、`widthEm: 1.875`、数字画像 `assets/031.png`）
 - [`examples/03-reveal.json`](./examples/03-reveal.json) — ③ `最後の通報`（`["最後", "の", "通報"]`、`advanceAdjustEm: [-0.0625, -0.0625, 0]`、`centerEm: [0.9453125, 0.431640625]`、`widthEm: 0.046875`、`inkColor: "#FFFFFF"`）

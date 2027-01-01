@@ -94,7 +94,7 @@ priv fn print_stats_row(st: view LatencyStats) needs { std.sys.Stdio } {
 /// Generates a benchmark project comparing 0 attachments, multiple attachments (`12` files),
 /// and a large attachment (`8 MiB` binary) on the exact same rule set (`25` rules) to verify
 /// that attachment presence/size adds zero blocking latency to interactive UI editing & tab switches.
-priv fn generate_attachment_bench_project(base_dir: str, label_slug: str, att_count: u64, large_bytes: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn generate_attachment_bench_project(base_dir: str, label_slug: str, att_count: u64, large_bytes: u64) -> str needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let proj_dir = bglyph.model.host_join(base_dir, "att_bench_$label_slug")
     let proj_path = generate_benchmark_project(proj_dir.clone(), 25)
     if att_count == 0 && large_bytes == 0 {
@@ -327,7 +327,7 @@ priv fn run_attachment_comparison_suite(proj_path: str, label: str) needs {
 /// - `item-01` (`通報記録.wav`, 512 KiB, passphrase-protected)
 /// - `item-02` (`調査報告書.pdf`, 256 KiB, passphrase-protected)
 /// - `item-03` (`案内.txt`, 4 KiB, unprotected `"none"`)
-priv fn generate_protected_attachment_bench_project(base_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn generate_protected_attachment_bench_project(base_dir: str) -> str needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let proj_dir = bglyph.model.host_join(base_dir, "att_bench_protected_v2")
     let proj_path = generate_benchmark_project(proj_dir, 25)
     let real_dir = bglyph.model.project_dir_of(proj_path.clone())
@@ -579,11 +579,14 @@ priv fn bench_temp_root() -> str needs { std.sys.Env } {
     "/tmp/bglyph-ui-bench-data"
 }
 
+/// The font of the examples, which the benchmark and the tests use. `scripts/fetch_example_font.py` gets it.
+pub const EXAMPLE_FONT: str = "examples/assets/BIZUDGothic-Regular.ttf"
+
 /// Generates a deterministic benchmark project with `rule_count` enabled rules
-/// mixing `text`, `url`, `image` (`assets/plan.png`), and `qr` rules on `BIZUDGothic-Regular.ttf`.
-pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+/// mixing `text`, `url`, `image` (`assets/plan.png`), and `qr` rules on `EXAMPLE_FONT`.
+pub fn generate_benchmark_project(base_dir: str, rule_count: u64) -> str needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let proj_dir = bglyph.model.host_join(base_dir, "bench_$rule_count")
-    let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+    let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), EXAMPLE_FONT, .En) {
         .Ok(p) => p,
         .Err(_) => return "",
     }
@@ -1057,7 +1060,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn generate_composition_bench_project(base_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn generate_composition_bench_project(base_dir: str) -> str needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     let proj_dir = bglyph.model.host_join(base_dir, "comp_bench_v3")
     let proj_path = generate_benchmark_project(proj_dir, 25)
     let real_dir = bglyph.model.project_dir_of(proj_path.clone())

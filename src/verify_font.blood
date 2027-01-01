@@ -919,46 +919,24 @@ pub fn run_doctor() -> DoctorReport needs { std.sys.Env, std.sys.Fs, bglyph.plat
     }
 }
 
-/// Locates the bundled sample OFL Japanese/English static TTF (`BIZUDGothic-Regular.ttf`) and `OFL.txt`.
-pub fn find_sample_base_font_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let candidates: Vec<str> = []
-    if std.sys.Env.var("BGLYPH_ASSETS_DIR") is .Some(ad) {
-        if !ad.trim().is_empty() {
-            candidates.push(ad.trim())
-        }
-    }
-    candidates.push("assets/sample")
-    candidates.push("../assets/sample")
-    candidates.push("../../assets/sample")
-    if std.os.argv0_bytes() is .Some(arg0_b) {
-        let arg0 = std.text.from_utf8_lossy(arg0_b.view_of())
-        let p0 = bglyph.model.host_parent(arg0.clone())
-        let exe_path = if !p0.is_empty() {
-            arg0
-        } else {
-            find_executable_on_path(arg0.clone()) ?? arg0
-        }
-        let bin_dir = bglyph.model.host_parent(exe_path)
-        if !bin_dir.is_empty() {
-            candidates.push(bglyph.model.host_join(bin_dir.clone(), "assets/sample"))
-            candidates.push(bglyph.model.host_join(bin_dir.clone(), "../assets/sample"))
-            candidates.push(bglyph.model.host_join(bin_dir, "../Resources/assets/sample"))
-        }
-    }
-    for dir in candidates {
-        let ttf = bglyph.model.host_join(dir, "BIZUDGothic-Regular.ttf")
-        if (try std.sys.Fs.exists(ttf)).ok() ?? false {
-            return .Some(dir.clone())
-        }
-    }
-    .None
-}
-
-/// Creates a complete sample project (`Archive Seven`) with an OFL base font, floor-plan PNG, and example change request.
+/// Creates a complete sample project (`Archive Seven`) on a copy of the font at `font_path`, with a
+/// floor-plan PNG and an example change request. The license beside the font comes along.
 pub fn init_sample_project(
     target_dir: str,
+    font_path: str,
     lang: bglyph.i18n.Lang,
-) -> Result<str, bglyph.model.Diagnostic> needs { std.sys.Env, std.sys.Fs } {
+) -> Result<str, bglyph.model.Diagnostic> needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    let note = match bglyph.compiler.read_font_note(font_path, font_path, lang) {
+        .Ok(n) => n,
+        .Err(why) => return .Err(bglyph.model.Diagnostic {
+            severity: .Error,
+            code: "INIT_FONT_UNUSABLE",
+            rule_id: "",
+            field: "--font",
+            message: why,
+            suggestion: bglyph.i18n.tr(lang, "diag.base_format.fix"),
+        }),
+    }
     let assets_dir = bglyph.model.host_join(target_dir.clone(), "assets")
     if (try std.sys.Fs.make_dir_all(assets_dir.clone())).is_err() {
         return .Err(bglyph.model.Diagnostic {
@@ -972,23 +950,18 @@ pub fn init_sample_project(
     }
 
     let base_dst = bglyph.model.host_join(assets_dir.clone(), "base.ttf")
-    let ofl_dst = bglyph.model.host_join(assets_dir.clone(), "OFL.txt")
-    if find_sample_base_font_dir() is .Some(sample_dir) {
-        let src_ttf = bglyph.model.host_join(sample_dir.clone(), "BIZUDGothic-Regular.ttf")
-        let src_ofl = bglyph.model.host_join(sample_dir, "OFL.txt")
-        let _ = try std.sys.Fs.copy_file(src_ttf, base_dst)
-        if (try std.sys.Fs.exists(src_ofl)).ok() ?? false {
-            let _ = try std.sys.Fs.copy_file(src_ofl, ofl_dst)
-        }
-    } else {
+    if (try std.sys.Fs.copy_file(font_path, base_dst.clone())).is_err() {
         return .Err(bglyph.model.Diagnostic {
             severity: .Error,
-            code: "SAMPLE_FONT_MISSING",
+            code: "INIT_IO_ERROR",
             rule_id: "",
             field: "assets/base.ttf",
-            message: "Bundled OFL sample font (assets/sample/BIZUDGothic-Regular.ttf) was not found.",
-            suggestion: "Set BGLYPH_ASSETS_DIR to the repository's assets/sample directory.",
+            message: bglyph.i18n.fmt(lang, "err.io_failed", [base_dst, "copy failed"]),
+            suggestion: "",
         })
+    }
+    for f in bglyph.font_license.files_beside_new_font(font_path, note) {
+        let _ = try std.sys.Fs.copy_file(f.path, bglyph.model.host_join(assets_dir, f.name))
     }
 
     let plan_png = bglyph.image_glyph.generate_sample_plan_png() catch {

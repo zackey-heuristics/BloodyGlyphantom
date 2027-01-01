@@ -32,6 +32,14 @@ Any local coding agent can inspect the project, propose rule additions/updates/r
 
 ---
 
+### Starting a project
+
+No font is included. `bglyph init <directory> --font <font.ttf> --json` makes a sample project on a copy of the given font and takes the license beside it along. Without `--font`, or with a font that cannot be used, it exits with `2` (`MISSING_OPTION`, `INIT_FONT_UNUSABLE`) and writes nothing. Ask the human which font to use, because its license decides what may be done with the result.
+
+A project saved in the editor before a font was chosen has `"font": {"base": ""}`. `validate` and `build` report `BASE_FONT_NOT_CHOSEN` for it.
+
+---
+
 ## 2. Step-by-Step Non-Interactive Agent Workflow
 
 ### Step 1: Read current rules and `revision`

@@ -291,10 +291,17 @@ test "the editor adds, swaps, adjusts and removes fonts, and saving takes them a
         let fonts = bglyph.model.host_join(shop, "assets")
         std.sys.Fs.write_atomic(bglyph.model.host_join(fonts.clone(), "cff.ttf"), b"OTTO and more bytes")?
 
+        // Without a renderer of its own, as on Windows, the preview looks for hb-shape in PATH
+        let kept: Vec<(str, str)> = []
+        for name in ["PATH", "TEMP", "TMP", "TMPDIR"] {
+            if std.sys.Env.var(name) is .Some(value) { kept.push((name.clone(), value.clone())) }
+        }
         provide { std.sys.Env.Test } {
+            for (name, value) in kept { std.sys.Env.TestControl.set(name.clone(), value.clone()) }
             std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg)
             let cmds = ui.Cmds.new<Msg>()
             let s = init_gui_state(.None, .Some(.Ja))
+            import_base_font_in_state(mut s, chosen_example_font())
             let before = s.project.clone()
 
             // Added fonts take the first group that is free

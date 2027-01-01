@@ -448,6 +448,7 @@ pub enum Msg {
     // Project & rule list actions
     SetFamily { text: str }
     PickBaseFontDialog
+    OpenFreeFontPage { index: u64 }
     /// Chooses the font of a group of characters; without one, for a group that has none yet.
     PickFontPartDialog { group: Option<bglyph.model.CharGroup> }
     RemoveFontPart { group: bglyph.model.CharGroup }
@@ -1295,12 +1296,28 @@ priv fn hash_text_hex16(txt: str) -> str {
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(txt))[0..8])
 }
 
+/// A font for those who have none: what it is called, how it looks (a wording key), and where to get it.
+pub struct FreeFont {
+    pub name: str
+    pub name_ja: str
+    pub look: str
+    pub url: str
+}
+
+/// Static `.ttf` fonts under the SIL Open Font License, with which the app has been tried.
+pub const FREE_FONTS: [FreeFont; 3] = [
+    FreeFont { name: "BIZ UDGothic", name_ja: "BIZ UDゴシック", look: "gui.first.biz_look", url: "https://fonts.google.com/specimen/BIZ+UDGothic" },
+    FreeFont { name: "Kiwi Maru", name_ja: "Kiwi Maru", look: "gui.first.kiwi_look", url: "https://fonts.google.com/specimen/Kiwi+Maru" },
+    FreeFont { name: "Yomogi", name_ja: "Yomogi", look: "gui.first.yomogi_look", url: "https://fonts.google.com/specimen/Yomogi" },
+]
+
+/// What a new project starts with: a few words to try, and no font yet.
 pub fn default_empty_project() -> bglyph.model.Project {
     bglyph.model.Project {
         schema_version: 1,
         font: bglyph.model.FontConfig {
             family: "Archive Seven",
-            base: "assets/base.ttf",
+            base: "",
             extra_json: [],
         },
         rules: [
@@ -1568,11 +1585,7 @@ pub fn init_gui_state(
         bglyph.i18n.detect_env_lang()
     }
 
-    let fallback_dir = if bglyph.verify_font.find_sample_base_font_dir() is .Some(sd) {
-        sd
-    } else {
-        "."
-    }
+    let fallback_dir = unsaved_files_dir() ?? "."
 
     let resolved_light_mode = bglyph.model.load_user_light_mode_pref() ?? true
 
@@ -1738,11 +1751,6 @@ pub fn init_gui_state(
     if initial_project_path is .Some(pp) {
         let lower_pp = std.text.ascii_lower_str(pp.trim())
         if lower_pp.ends_with(".ttf") || lower_pp.ends_with(".woff2") {
-            if bglyph.verify_font.find_sample_base_font_dir() is .Some(sdir) {
-                state.project_dir = sdir.clone()
-                state.project.font.base = "BIZUDGothic-Regular.ttf"
-                state.proj_att_export_dir_input = bglyph.model.host_join(sdir, "dist")
-            }
             rebuild_filtered_rules(mut state)
             ensure_light_base_loaded(mut state)
             refresh_light_validation_in_state(mut state)
@@ -1755,23 +1763,19 @@ pub fn init_gui_state(
         } else {
             load_project_into_state(mut state, pp)
             if state.project_path.is_none() {
-                // The file could not be opened: keep the error notice and start from the sample
-                start_from_sample_project(mut state)
+                // The file could not be opened: keep the error notice and show a new project
+                show_first_word(mut state)
             }
         }
     } else {
-        start_from_sample_project(mut state)
+        show_first_word(mut state)
     }
 
     state
 }
 
-priv fn start_from_sample_project(mut s: GuiState) needs { std.sys.Fs, std.sys.Env, bglyph.platform.PlatformSys } {
-    if bglyph.verify_font.find_sample_base_font_dir() is .Some(sdir) {
-        s.project_dir = sdir.clone()
-        s.project.font.base = "BIZUDGothic-Regular.ttf"
-        s.proj_att_export_dir_input = bglyph.model.host_join(sdir, "dist")
-    }
+/// Prepares the project the app starts with for its first frame.
+priv fn show_first_word(mut s: GuiState) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
     if s.project.rules.len() > 0 {
         s.preview_word = s.project.rules[0].input.clone()
     }
@@ -1796,60 +1800,78 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs, b
         .Ok(proj) => {
             let dir = bglyph.model.project_dir_of(path.clone())
             let rev = bglyph.model.compute_project_revision(dir.clone(), proj)
-            wipe_export_pass_modal(mut s)
-            s.project_epoch += 1
-            s.rules_generation += 1
-            s.preview_request_id += 1
-            s.project_path = .Some(path.clone())
-            s.project_dir = dir.clone()
-            s.project = move proj
+            put_project_into_state(mut s, move proj, .Some(path.clone()), dir)
             s.loaded_disk_revision = rev
             s.loaded_project_json_hash = hash_text_hex16(text)
-            s.external_conflict_revision = .None
-            s.unsaved = false
-            s.undo_stack.clear()
-            s.redo_stack.clear()
-            s.rule_output_drafts.clear()
-            s.top_view_mode = 0
             s.guided_step = 1
-            s.workspace_tab = 0
-            s.att_submode = 0
-            s.selected_rule_idx = 0
-            s.words = WordEditor.new()
-            s.selected_proj_att_idx = 0
-            s.proj_att_export_dir_input = bglyph.model.host_join(dir.clone(), "dist")
-            s.proj_att_stats_map.clear()
-            s.rule_scroll_row = 0
-            s.rule_scroll_px_accum = 0.0
-            s.trial_proposal_active = false
-            s.cached_ttf_bytes = .None
-            s.cached_base_ttf_bytes = .None
-            s.compile_error_msg = ""
-            s.shaped_gid_summary = ""
-            s.pending_clear_main_image = true
-            s.pending_clear_base_image = true
-            s.pending_clear_zoom_image = true
-            s.split_suggestion = .None
-            s.preview_bg_override = .None
-            s.preview_dirty = true
-            s.status_banner = ""
-            s.status_is_error = false
-            if s.project.rules.len() > 0 {
-                s.preview_word = s.project.rules[0].input.clone()
-                sync_preview_for_rule_selection(mut s, 0, true)
-            }
-            rebuild_filtered_rules(mut s)
-            scan_proposals_in_dir(mut s, dir)
-            s.light_base_path_key = ""
-            ensure_light_base_loaded(mut s)
-            refresh_light_validation_in_state(mut s)
-            enqueue_or_run_project_att_stats(mut s)
         },
         .Err(d) => {
             s.status_banner = "${d.message} [${d.code}]"
             s.status_is_error = true
         },
     }
+}
+
+/// Starts over with a project that has no font and no file yet.
+pub fn start_new_project_in_state(mut s: GuiState) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    put_project_into_state(mut s, default_empty_project(), .None, unsaved_files_dir() ?? ".")
+    s.loaded_disk_revision = ""
+    s.loaded_project_json_hash = ""
+    s.guided_step = 0
+}
+
+/// Shows another project, without anything that is left of the one before.
+priv fn put_project_into_state(
+    mut s: GuiState,
+    move proj: bglyph.model.Project,
+    path: Option<str>,
+    dir: str,
+) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    wipe_export_pass_modal(mut s)
+    s.project_epoch += 1
+    s.rules_generation += 1
+    s.preview_request_id += 1
+    s.project_path = path.clone()
+    s.project_dir = dir.clone()
+    s.project = move proj
+    s.external_conflict_revision = .None
+    s.unsaved = false
+    s.undo_stack.clear()
+    s.redo_stack.clear()
+    s.rule_output_drafts.clear()
+    s.top_view_mode = 0
+    s.workspace_tab = 0
+    s.att_submode = 0
+    s.selected_rule_idx = 0
+    s.words = WordEditor.new()
+    s.selected_proj_att_idx = 0
+    s.proj_att_export_dir_input = bglyph.model.host_join(dir.clone(), "dist")
+    s.proj_att_stats_map.clear()
+    s.rule_scroll_row = 0
+    s.rule_scroll_px_accum = 0.0
+    s.trial_proposal_active = false
+    s.cached_ttf_bytes = .None
+    s.cached_base_ttf_bytes = .None
+    s.compile_error_msg = ""
+    s.shaped_gid_summary = ""
+    s.pending_clear_main_image = true
+    s.pending_clear_base_image = true
+    s.pending_clear_zoom_image = true
+    s.split_suggestion = .None
+    s.preview_bg_override = .None
+    s.preview_dirty = true
+    s.status_banner = ""
+    s.status_is_error = false
+    if s.project.rules.len() > 0 {
+        s.preview_word = s.project.rules[0].input.clone()
+        sync_preview_for_rule_selection(mut s, 0, true)
+    }
+    rebuild_filtered_rules(mut s)
+    scan_proposals_in_dir(mut s, dir)
+    s.light_base_path_key = ""
+    ensure_light_base_loaded(mut s)
+    refresh_light_validation_in_state(mut s)
+    enqueue_or_run_project_att_stats(mut s)
 }
 
 pub fn scan_proposals_in_dir(mut s: GuiState, dir: str) needs { std.sys.Fs } {
@@ -2266,6 +2288,7 @@ priv fn wanted_image_steps(s: view GuiState, eff_proj: view bglyph.model.Project
     if s.top_view_mode == 1 || (s.top_view_mode == 0 && s.guided_step != 1) {
         return .None
     }
+    if !bglyph.model.has_base_font(eff_proj.font) { return .None }
     let .Some(rule) = eff_proj.rules.get_view(s.selected_rule_idx) else { return .None }
     let word_index = word_index(s, rule)
     let (bg_rgb, fg_rgb) = active_preview_bg_fg(s)
@@ -5455,15 +5478,12 @@ priv fn unsaved_files_dir() -> Option<str> needs { std.sys.Env } {
     if parent.is_empty() { .None } else { .Some(bglyph.model.host_join(parent, "unsaved")) }
 }
 
-/// Call this before a file is taken into the project. A project that was never saved starts in the
-/// folder of the bundled sample, which belongs to the app: files put there would be passed on with the
-/// app and lost when it is replaced. False when there is no other place, which the status line tells.
-priv fn leave_sample_folder(mut s: GuiState) -> bool needs { std.sys.Env, std.sys.Fs } {
+/// Call this before a file is taken into the project. Makes the folder for a project that was never
+/// saved. False when there is no place for it, which the status line tells.
+priv fn has_place_for_files(mut s: GuiState) -> bool needs { std.sys.Env, std.sys.Fs } {
     if s.project_path.is_some() { return true }
     if unsaved_files_dir() is .Some(dir) {
-        if s.project_dir == dir { return true }
         if (try std.sys.Fs.make_dir_all(dir.clone())).is_ok() {
-            carry_project_files(s.project, s.project_dir.clone(), dir.clone())
             s.project_dir = dir
             return true
         }
@@ -5514,7 +5534,7 @@ priv fn project_path_of_chosen_file(
     chosen: str,
     name: Option<str>,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if !leave_sample_folder(mut s) { return .None }
+    if !has_place_for_files(mut s) { return .None }
     let rel = normalize_portable_rel_path(bglyph.model.portable_relative_path(s.project_dir.clone(), chosen.clone()))
     if bglyph.model.is_safe_relative_path(rel.clone()) { return .Some(rel) }
     let wanted = name ?? file_basename_any_sep(chosen.clone())
@@ -5533,11 +5553,23 @@ pub fn import_rule_image_in_state(mut s: GuiState, chosen: str) -> Option<str> n
     project_path_of_chosen_file(mut s, chosen, .None)
 }
 
+/// Uses the chosen font as the base font. One that cannot be used changes nothing, which the status line
+/// tells.
 pub fn import_base_font_in_state(mut s: GuiState, chosen: str) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
-    let .Some(rel) = project_path_of_chosen_file(mut s, chosen.clone(), .Some("base.ttf")) else { return }
+    let note = match bglyph.compiler.read_font_note(chosen.clone(), file_basename_any_sep(chosen.clone()), s.lang) {
+        .Ok(n) => n,
+        .Err(why) => {
+            s.status_banner = why
+            s.status_is_error = true
+            return
+        },
+    }
+    let .Some(rel) = project_path_of_chosen_file(mut s, chosen.clone(), .None) else { return }
     push_undo_snapshot(mut s)
-    if bglyph.compiler.read_font_note(chosen.clone(), file_basename_any_sep(chosen.clone()), s.lang) is .Ok(note) {
-        keep_font_license(s.project_dir, chosen, rel, note)
+    keep_font_license(s.project_dir, chosen, rel, note)
+    if s.status_is_error {
+        s.status_banner = ""
+        s.status_is_error = false
     }
     s.project.font.base = rel
     s.project_epoch += 1
@@ -5696,10 +5728,11 @@ pub fn save_dialog_dir(s: view GuiState) -> Option<str> needs { std.sys.Env, std
 /// at the same relative paths. Files that are there already stay.
 priv fn carry_project_files(proj: view bglyph.model.Project, from_dir: str, to_dir: str) needs { std.sys.Fs } {
     let rel_assets_to_copy: Vec<str> = []
+    let fonts: Vec<str> = []
     if bglyph.model.is_safe_relative_path(proj.font.base) {
         rel_assets_to_copy.push(proj.font.base.clone())
+        fonts.push(proj.font.base.clone())
     }
-    let fonts: Vec<str> = [proj.font.base.clone()]
     for path in bglyph.model.extra_font_paths(proj, false) {
         if !bglyph.model.is_safe_relative_path(path) { continue }
         rel_assets_to_copy.push(path.clone())
@@ -5829,7 +5862,7 @@ pub fn import_project_attachment_from_path_in_state(
     mut s: GuiState,
     chosen_path: str,
 ) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
-    if !leave_sample_folder(mut s) { return }
+    if !has_place_for_files(mut s) { return }
     match stage_or_relativize_project_attachment_file(s.project_dir.clone(), chosen_path, s.lang) {
         .Ok(pair) => {
             let rel_path = pair.0
@@ -5990,22 +6023,7 @@ priv fn run_guarded_action(
                 load_project_into_state(mut s, chosen_path)
             }
         },
-        .NewProject => {
-            let title = if s.lang == .Ja { "新しいプロジェクトを作るフォルダを選択" } else { "Choose Folder for New Sample Project" }
-            if bglyph.platform.pick_open_path(title, .None, [], true) is .Some(folder) {
-                let target_dir = bglyph.model.host_join(folder, "archive")
-                match bglyph.verify_font.init_sample_project(target_dir, s.lang) {
-                    .Ok(pp) => {
-                        load_project_into_state(mut s, pp)
-                        s.guided_step = 0
-                    },
-                    .Err(d) => {
-                        s.status_banner = "${d.message} [${d.code}]"
-                        s.status_is_error = true
-                    },
-                }
-            }
-        },
+        .NewProject => start_new_project_in_state(mut s),
     }
 }
 
@@ -6341,6 +6359,11 @@ priv fn apply_msg(
             s.status_is_error = err_cnt > 0
         },
         .ExportFontsDialog => {
+            if !bglyph.model.has_base_font(s.project.font) {
+                // The shortcut works on every screen, and this one says what is missing
+                apply_msg(mut s, .SetGuidedStep { step: 3 }, mut cmds)
+                return
+            }
             let picked_dir_opt = bglyph.platform.pick_open_path(
                 "Choose Export Folder for TTF + WOFF2",
                 save_dialog_dir(s),
@@ -6499,6 +6522,15 @@ priv fn apply_msg(
                 false,
             )
             if picked is .Some(chosen) { import_base_font_in_state(mut s, chosen) }
+        },
+        .OpenFreeFontPage { index } => {
+            if index < FREE_FONTS.len() {
+                let url = FREE_FONTS[index].url.clone()
+                if !bglyph.platform.open_web_page(url) {
+                    s.status_banner = bglyph.i18n.fmt(s.lang, "gui.first.page_failed", [url])
+                    s.status_is_error = true
+                }
+            }
         },
         .PickFontPartDialog { group } => {
             let picked = bglyph.platform.pick_open_path("Select Static TrueType Font (.ttf)", open_dialog_dir(s), ["ttf"], false)
@@ -7841,7 +7873,7 @@ priv fn apply_msg(
                     false,
                 )
                 if picked is .Some(chosen) {
-                    if !leave_sample_folder(mut s) { return }
+                    if !has_place_for_files(mut s) { return }
                     match stage_or_relativize_project_attachment_file(s.project_dir.clone(), chosen, s.lang) {
                         .Ok(pair) => {
                             let ix = s.selected_proj_att_idx
@@ -10756,7 +10788,10 @@ priv fn draw_guided_stepper_bar(
 
     let base_name = truncate_chars(file_basename_any_sep(s.project.font.base.clone()), 24)
     let more_fonts = s.project.font.parts.len()
-    let sub1 = if s.light_base.is_some() {
+    let chosen = bglyph.model.has_base_font(s.project.font)
+    let sub1 = if !chosen {
+        bglyph.i18n.tr(lang, "gui.first.none")
+    } else if s.light_base.is_some() {
         if more_fonts == 0 { base_name } else { "${truncate_chars(base_name, 18)} +$more_fonts" }
     } else if lang == .Ja {
         "未検出: $base_name"
@@ -10777,6 +10812,8 @@ priv fn draw_guided_stepper_bar(
     }
     let sub4 = if s.export_in_flight_count > 0 {
         if lang == .Ja { "書き出し中..." } else { "Exporting..." }
+    } else if !chosen {
+        bglyph.i18n.tr(lang, "gui.first.export_later")
     } else if err_cnt > 0 {
         if lang == .Ja { "要確認 ($err_cnt 件)" } else { "$err_cnt issue(s)" }
     } else {
@@ -11022,6 +11059,46 @@ priv fn draw_group_choice(mut v: ui.View<Msg>, group: bglyph.model.CharGroup, wi
     }
 }
 
+/// Step 1 while no font has been chosen: nothing but that choice, and where to get a font.
+priv fn draw_first_font_choice(s: view GuiState, mut v: ui.View<Msg>, th: GuiBrandTheme, card_st: ui.StyleId, center_w: f32) {
+    let lang = s.lang
+    let title_st = v.style(ui.Style { font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center), color: .Some(th.text) })
+    let center_st = v.style(ui.Style { font: ui.Font.aligned(12.5, 0u8, .Center), color: .Some(th.muted) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.5, 0u8), color: .Some(th.muted) })
+    let bold_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(th.text) })
+    let free_st = v.style(ui.Style {
+        bg: .Some(th.surface_alt),
+        radius: 10.0,
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0, specified: true },
+    })
+    v.col("first_card", ui.Box { gap: 22.0, style: card_st }) { mut v =>
+        v.col("choose", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 4.0, specified: true } }) { mut v =>
+            v.text("title", bglyph.i18n.tr(lang, "gui.first.heading"), title_st)
+            v.text("desc", bglyph.i18n.tr(lang, "gui.first.desc"), center_st)
+            crimson_button(mut v, "pick", bglyph.i18n.tr(lang, "gui.first.pick"), th, false, 44.0, 28.0, .PickBaseFontDialog)
+            v.text("formats", bglyph.i18n.tr(lang, "gui.first.formats"), center_st)
+        }
+        v.col("free", ui.Box { gap: 10.0, style: free_st }) { mut v =>
+            v.col("hd", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("t", bglyph.i18n.tr(lang, "gui.first.free"), bold_st)
+                v.text("d", bglyph.i18n.tr(lang, "gui.first.free_hint"), muted_st)
+            }
+            for i in 0..FREE_FONTS.len() {
+                v.row("font_$i", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.row("who", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("name", if lang == .Ja { FREE_FONTS[i].name_ja } else { FREE_FONTS[i].name }, bold_st)
+                        if center_w >= 480.0 { v.text("look", bglyph.i18n.tr(lang, FREE_FONTS[i].look), muted_st) }
+                    }
+                    outline_button(mut v, "open", bglyph.i18n.tr(lang, "gui.first.open_page"), th, 30.0, 12.0, .OpenFreeFontPage { index: i })
+                }
+            }
+        }
+    }
+    v.row("first_footer", ui.Box { align: .Center, justify: .End }) { mut v =>
+        outline_button(mut v, "s1_next_btn", bglyph.i18n.tr(lang, "gui.step1.next"), th, 40.0, 20.0, .SetGuidedStep { step: 1 })
+    }
+}
+
 /// Step 1 of Pattern 06: Centered, Spacious Single-Column Base Typeface Card (matching HTML 06).
 priv fn draw_step1_base_typeface(
     s: view GuiState,
@@ -11032,6 +11109,16 @@ priv fn draw_step1_base_typeface(
 ) {
     let lang = s.lang
     let center_w = std.num.min<f32>(680.0, std.num.max<f32>(360.0, s.viewport_w - 48.0))
+    if !bglyph.model.has_base_font(s.project.font) {
+        v.scroll("step1_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("step1_outer", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 18.0, specified: true } }) { mut v =>
+                v.col("step1_center", ui.Box { w: .Fixed { pt: center_w }, gap: 18.0 }) { mut v =>
+                    draw_first_font_choice(s, mut v, th, card_st, center_w)
+                }
+            }
+        }
+        return
+    }
     let h2_st = v.style(ui.Style {
         font: ui.Font.sized(16.0, ui.FACE_BOLD),
         color: .Some(th.text),
@@ -11080,7 +11167,7 @@ priv fn draw_step1_base_typeface(
                     v.row("s1_file_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                         v.col("s1_file_info", ui.Box { gap: 4.0 }) { mut v =>
                             if combined { v.text("base_role", bglyph.i18n.tr(lang, "gui.fonts.base"), lbl_st) }
-                            v.text("base_lbl", s.project.font.base, file_bold_st)
+                            v.text("base_lbl", file_basename_any_sep(s.project.font.base.clone()), file_bold_st)
                         }
                         if combined && center_w >= 560.0 { draw_font_sample(s, mut v, "base_sample", 0, 130.0, 36.0) }
                         outline_button(
@@ -11570,7 +11657,7 @@ priv fn draw_image_steps(
     inner_w: f32,
 ) {
     let steps = image_steps_for_rule(r, s.lang)
-    if steps.is_empty() {
+    if steps.is_empty() || !bglyph.model.has_base_font(s.project.font) {
         return
     }
     let n = steps.len()
@@ -11940,7 +12027,7 @@ priv fn draw_blank_lines_notice(s: view GuiState, r: view bglyph.model.Rule, mut
 priv fn draw_qr_reading(s: view GuiState, r: view bglyph.model.Rule, mut v: ui.View<Msg>, th: GuiBrandTheme) {
     let ja = s.lang == .Ja
     let line_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(th.muted) })
-    if !s.compile_error_msg.is_empty() { return }
+    if !s.compile_error_msg.is_empty() || !bglyph.model.has_base_font(s.project.font) { return }
     if !qr_report_is_current(s, r) {
         v.text("qr_read_wait", bglyph.i18n.tr(s.lang, "gui.qr.checking"), line_st)
         return
@@ -12436,11 +12523,29 @@ priv fn draw_preview_body(
         || !preview_follows_selected_rule(s)
     v.row("pv_cap_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
         v.text("pv_cap", shown, cap_st)
-        if s.preview_computing {
+        if !bglyph.model.has_base_font(s.project.font) {
+            // There is nothing to update yet
+        } else if s.preview_computing {
             v.text_box("pv_busy", bglyph.i18n.tr(lang, "gui.preview.updating"), .Hug, .Hug, muted_st)
         } else if is_custom_view && r_opt.is_some() {
             outline_button(mut v, "pv_reset", bglyph.i18n.tr(lang, "gui.preview.reset_word"), th, 28.0, 10.0, .TestSelectedRuleInPreview)
         }
+    }
+
+    if !bglyph.model.has_base_font(s.project.font) {
+        let wait_st = v.style(ui.Style { font: ui.Font.aligned(13.0, 0u8, .Center), color: .Some(th.muted) })
+        let wait_box_st = v.style(ui.Style {
+            bg: .Some(th.surface_alt),
+            border: .Some(th.border),
+            border_w: 1.0,
+            radius: 11.0,
+            pad: ui.Insets { left: 14.0, top: 34.0, right: 14.0, bottom: 34.0, specified: true },
+        })
+        v.col("pv_wait", ui.Box { align: .Center, gap: 16.0, style: wait_box_st }) { mut v =>
+            v.text("t", bglyph.i18n.tr(lang, "gui.first.preview"), wait_st)
+            outline_button(mut v, "pick", bglyph.i18n.tr(lang, "gui.first.pick"), th, 36.0, 16.0, .PickBaseFontDialog)
+        }
+        return
     }
 
     if !s.compile_error_msg.is_empty() && !s.preview_computing {
@@ -12850,6 +12955,7 @@ priv fn draw_editor_column(
         // 3. How it appears
         kit_divider(mut v, "comp_div", th)
         draw_composition_editor(s, r, mut v, th, muted_st, inner_w)
+        if !bglyph.model.has_base_font(s.project.font) { v.text("words_too", bglyph.i18n.tr(lang, "gui.first.words_too"), muted_st) }
 
         // First non-blocking hint for this word (environment limits are already explained above)
         for di in 0..s.diagnostics.len() {
@@ -13150,8 +13256,9 @@ priv fn draw_step4_verify_and_export(
     for att in s.project.attachments {
         if att.protection == .Passphrase { prot_cnt += 1 }
     }
+    let chosen = bglyph.model.has_base_font(s.project.font)
     let err_cnt: u64 = 0
-    let base_missing_listed = false
+    let base_missing_listed = !chosen
     for d in s.diagnostics {
         if d.severity == .Error {
             err_cnt += 1
@@ -13184,7 +13291,14 @@ priv fn draw_step4_verify_and_export(
             v.col("s4_card", ui.Box { gap: 14.0, style: card_st }) { mut v =>
                 v.row("s4_hdr_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.text("s4_hd", if lang == .Ja { "書き出す内容" } else { "What will be exported" }, h2_st)
-                    kit_btn(mut v, "btn_val", bglyph.i18n.tr(lang, "gui.step4.recheck"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .RunValidate)
+                    if chosen { kit_btn(mut v, "btn_val", bglyph.i18n.tr(lang, "gui.step4.recheck"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }, th, .RunValidate) }
+                }
+
+                if !chosen {
+                    v.row("no_font", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        v.text("m", "・ ${bglyph.i18n.tr(lang, "gui.first.export_line")}", muted_st)
+                        outline_button(mut v, "jump", bglyph.i18n.tr(lang, "gui.first.jump"), th, 28.0, 10.0, .SetGuidedStep { step: 0 })
+                    }
                 }
 
                 // Line 1: GSUB Rules
@@ -13288,6 +13402,7 @@ priv fn draw_step4_verify_and_export(
                         if diag.code == "KANJI_KANA_BLINK_RUN_HINT" || diag.code == "MIXED_SCRIPT_RUN_WARNING" || diag.severity == .Info {
                             continue
                         }
+                        if diag.code == "BASE_FONT_NOT_CHOSEN" { continue } // the first line says so
                         if (diag.severity == .Error) != errors { continue }
                         let line = "${if errors { "! " } else { "⚠ " }}${gui_diag_message(s, diag)}"
                         let word = bglyph.model.word_of_field(diag.field)
@@ -13310,8 +13425,10 @@ priv fn draw_step4_verify_and_export(
                     }
                 }
 
-                kit_divider(mut v, "s4_div", th)
-                draw_export_files(s, mut v, stem, th, muted_st)
+                if chosen {
+                    kit_divider(mut v, "s4_div", th)
+                    draw_export_files(s, mut v, stem, th, muted_st)
+                }
             }
 
             v.row("s4_footer", ui.Box { align: .Start, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
@@ -13327,11 +13444,12 @@ priv fn draw_step4_verify_and_export(
                         "btn_exp",
                         cta_lbl,
                         th,
-                        s.export_in_flight_count > 0 || err_cnt > 0,
+                        s.export_in_flight_count > 0 || err_cnt > 0 || !chosen,
                         42.0,
                         22.0,
                         .ExportFontsDialog,
                     )
+                    if !chosen { v.text("need_font", bglyph.i18n.tr(lang, "gui.first.export_hint"), muted_st) }
                     if err_cnt == 0 && has_open_license(s) { v.text("optional", bglyph.i18n.tr(lang, "gui.step4.lic_optional"), muted_st) }
                 }
             }

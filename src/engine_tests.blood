@@ -31,8 +31,7 @@ test "rejects TTC, CFF, WOFF2, and variable fonts as base inputs" {
 
 test "BIZ UDGothic practical font merge, 4 output types, license preservation, existing fi ligature, WOFF2 round-trip, and QR decode" {
     provide { std.sys.Host, bglyph.platform.PlatformSys } {
-        let base_path = "assets/sample/BIZUDGothic-Regular.ttf"
-        if !std.sys.Fs.exists(base_path)? { return }
+        let base_path = bglyph.ui_bench.EXAMPLE_FONT
         let base_bytes = std.sys.Fs.read(base_path)?
         let base = parse_base_ttf(base_bytes)?
 
@@ -165,5 +164,66 @@ test "BIZ UDGothic practical font merge, 4 output types, license preservation, e
             assert false; return
         }
         assert bglyph.platform.decode_qr_from_rgba(qr256)? == .Some("https://example.com/archive/7")
+    }
+}
+
+/// A GSUB table with one script whose text uses one feature, `vert`.
+priv fn gsub_with_script(tag: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Where the three lists start, and one script
+    push_u16s(mut out, [1, 0, 10, 30, 44, 1])
+    out.append_cloned(std.bytes.of_str(tag))
+    // Script, its features, and the list with that one feature
+    push_u16s(mut out, [8, 4, 0, 0, 0xFFFF, 1, 0, 1])
+    out.append_cloned(std.bytes.of_str("vert"))
+    // The feature, and one lookup that replaces glyph 5
+    push_u16s(mut out, [8, 0, 1, 0, 1, 4, 1, 0, 1, 8, 1, 6, 1, 1, 1, 5])
+    out
+}
+
+priv fn push_u16s(mut out: Vec<u8>, values: [u16]) {
+    for v in values {
+        out.push((v >> 8).to_u8())
+        out.push((v & 0xFF).to_u8())
+    }
+}
+
+priv fn u16_in(raw: [u8], at: u64) -> u64 { raw[at].to_u64() * 256 + raw[at + 1].to_u64() }
+
+/// Name of the list entry at `at`.
+priv fn tag_in(raw: [u8], at: u64) -> str { (try std.text.from_utf8_slice(raw[at..at + 4])).ok() ?? "" }
+
+/// The features that the text of each script uses, like "DFLT:vert,liga latn:liga".
+priv fn features_by_script(gsub: [u8]) -> str {
+    let scripts = u16_in(gsub, 4)
+    let features = u16_in(gsub, 6)
+    let all: Vec<str> = []
+    for n in 0..u16_in(gsub, scripts) {
+        let record = scripts + 2 + n * 6
+        let script = scripts + u16_in(gsub, record + 4)
+        let usual = script + u16_in(gsub, script)
+        let used: Vec<str> = []
+        for k in 0..u16_in(gsub, usual + 4) { used.push(tag_in(gsub, features + 2 + u16_in(gsub, usual + 6 + k * 2) * 6)) }
+        all.push("${tag_in(gsub, record)}:${std.text.join(used, ",")}")
+    }
+    std.text.join(all, " ")
+}
+
+test "scripts that are added for the words keep the features that the base font had for their text" {
+    let lookup = bglyph.ttf_minimal.build_lookup_type4([bglyph.ttf_minimal.LigRule { trigger_gids: [1, 2], target_gid: 3 }]) catch {
+        _ => fail TtfParseError.GsubIncompatible { detail: "type 4 overflow" },
+    }
+    let cases: [(str, str); 3] = [
+        ("DFLT", "DFLT:vert,liga hani:vert,liga kana:vert,liga latn:vert,liga"),
+        ("latn", "DFLT:vert,liga hani:vert,liga kana:vert,liga latn:vert,liga"),
+        // Nothing applied to the others before
+        ("kana", "DFLT:liga hani:liga kana:vert,liga latn:liga"),
+    ]
+    for (tag, want) in cases {
+        let .Some(merged) = merge_gsub_non_destructive(.Some(gsub_with_script(tag)), [lookup.clone()])? else {
+            assert tag == "a table"
+            return
+        }
+        assert features_by_script(merged) == want
     }
 }

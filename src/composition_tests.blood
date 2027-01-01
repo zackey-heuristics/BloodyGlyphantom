@@ -545,7 +545,7 @@ test "compatibility, segment conflicts & equivalence sharing, Schema v1/v2/v3 fa
 
         // 1. Schema v1 & v2 preservation + fail-closed rejection of composition in v1/v2 + v3 round-trip
         let v1_dir = tmp.join("v1_proj")?
-        let v1_path = match bglyph.verify_font.init_sample_project(v1_dir.clone(), .En) {
+        let v1_path = match bglyph.verify_font.init_sample_project(v1_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }

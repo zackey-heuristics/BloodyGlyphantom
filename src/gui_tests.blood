@@ -19,6 +19,21 @@ priv fn refresh_compiled_preview(mut s: GuiState) -> (Option<bglyph.platform.Ren
     (move m, move b)
 }
 
+/// The font of the examples as the file dialog gives it, with its whole path.
+fn chosen_example_font() -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(bglyph.ui_bench.EXAMPLE_FONT)).ok() ?? ""
+}
+
+/// The editor with a new project on the font of the examples. For tests that take no files in.
+fn state_with_font(lang: bglyph.i18n.Lang) -> GuiState needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    let s = init_gui_state(.None, .Some(lang))
+    let proj = s.project.clone()
+    proj.font.base = "assets/BIZUDGothic-Regular.ttf"
+    put_project_into_state(mut s, move proj, .None, "examples")
+    s.guided_step = 0
+    s
+}
+
 test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache, language switch parity, proposal selective apply, undo/redo, external conflict, narrow width, and export" {
     provide {
         std.sys.Host,
@@ -29,7 +44,7 @@ test "headless bilingual GUI covers project edit, zero-WOFF2 live preview cache,
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("gui_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -201,7 +216,7 @@ test "responsive 720/1020/1280pt transitions, virtualized rule scrolling, hidden
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("virt_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -282,7 +297,7 @@ test "deliberate out-of-order worker completions, stale result discard after pro
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("order_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -360,7 +375,7 @@ test "multi-threaded PoolTasks worker coalesces burst edits while running concur
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("async_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .En) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .En) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -460,7 +475,7 @@ test "instant_segments switches output kind on primary Mouse-Down without double
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("seg_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -737,7 +752,7 @@ test "Pattern 06 4-step guided flow, Dark/Light theme switching without font reb
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let proj_dir = tmp.join("p06_proj")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir, bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -907,7 +922,7 @@ test "classifies per-rule OS text editor, browser, and bglyph-shaper.js run comp
         }
 
         // 2. Render Step 2 and Step 4 with Universal, MacSafariOrWebShaperOnly, and WebShaperOnly rules active in both JA and EN
-        let s = init_gui_state(.None, .Some(.Ja))
+        let s = state_with_font(.Ja)
         let cmds = ui.Cmds.new<Msg>()
         gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
 
@@ -945,7 +960,7 @@ test "unsaved edits survive quit/open/new until the user decides, and a cancelle
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-unsaved")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -1009,7 +1024,7 @@ test "typing is undone as one step, and the preview keeps showing the word being
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-typing")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -1056,7 +1071,7 @@ test "wide Step 2 keeps the preview and Next button on screen beside the editor,
     } {
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-layout")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(tmp.join("p")?, bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -1149,7 +1164,7 @@ test "the files inside a finished font stay listed in a narrow window" {
     }
 }
 
-test "a project that cannot be opened at startup leaves a usable sample and says why" {
+test "a project that cannot be opened at startup leaves a new project and says why" {
     provide {
         std.sys.Host,
         bglyph.platform.PlatformSys,
@@ -1176,7 +1191,7 @@ test "an image word can be tried before its image is chosen, and each image mode
         let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-sample")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let proj_dir = tmp.join("no_image_yet")?
-        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), .Ja) {
+        let proj_path = match bglyph.verify_font.init_sample_project(proj_dir.clone(), bglyph.ui_bench.EXAMPLE_FONT, .Ja) {
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
@@ -1269,7 +1284,7 @@ test "Enter, Backspace and the arrow keys edit a text of several lines like a te
     } {
         for size in [(1240.0f32, 800.0f32, "wide_body"), (720.0f32, 640.0f32, "compact_body")] {
             let (w, h, body) = size
-            let s = init_gui_state(.None, .Some(.Ja))
+            let s = state_with_font(.Ja)
             s.splash_active = false
             let cmds = ui.Cmds.new<Msg>()
             gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
@@ -1340,7 +1355,7 @@ test "buttons add and remove lines, undo takes back whole steps, and every word 
         bglyph.platform.PlatformSys,
         ui.WindowHost,
     } {
-        let s = init_gui_state(.None, .Some(.En))
+        let s = state_with_font(.En)
         let cmds = ui.Cmds.new<Msg>()
         gui_update(mut s, .AddRule, mut cmds)
         gui_update(mut s, .SetRuleTextValue { text: "one" }, mut cmds)
@@ -1402,7 +1417,7 @@ test "the caret of an input field is one line tall, and every field knows where 
         bglyph.platform.PlatformSys,
         ui.WindowHost,
     } {
-        let s = init_gui_state(.None, .Some(.Ja))
+        let s = state_with_font(.Ja)
         s.splash_active = false
         let cmds = ui.Cmds.new<Msg>()
         gui_update(mut s, .ViewportChanged { w: 1240.0, h: 800.0 }, mut cmds)
@@ -1481,7 +1496,7 @@ test "words are typed into one field, turn into chips on Enter, and are changed 
     } {
         for size in [(1240.0f32, 800.0f32), (720.0f32, 640.0f32)] {
             let (w, h) = size
-            let s = init_gui_state(.None, .Some(.Ja))
+            let s = state_with_font(.Ja)
             s.splash_active = false
             let cmds = ui.Cmds.new<Msg>()
             gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
@@ -1606,7 +1621,7 @@ test "each word has its own splits and preview, while the rest of the drawing is
         bglyph.platform.PlatformSys,
         ui.WindowHost,
     } {
-        let s = init_gui_state(.None, .Some(.Ja))
+        let s = state_with_font(.Ja)
         s.splash_active = false
         let cmds = ui.Cmds.new<Msg>()
         gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
@@ -1692,7 +1707,7 @@ test "each word has its own splits and preview, while the rest of the drawing is
         assert first.word_index == 0 && first.owner != job.owner && first.key != job.key
 
         // The first thing done after opening a project may be a click on a chip
-        let fresh = init_gui_state(.None, .Some(.Ja))
+        let fresh = state_with_font(.Ja)
         fresh.project.rules = s.project.rules.clone()
         fresh.selected_rule_idx = ix
         gui_update(mut fresh, .SelectWord { word: 2 }, mut cmds)
@@ -1735,7 +1750,7 @@ test "the recommended split can be used with one click, and says so when there i
             ("庁舎/市庁", 2, .None, 0, false, "庁｜舎/市｜庁"),
         ]
         for (line, mode, by_hand, selected, useful, want) in cases {
-            let s = init_gui_state(.None, .Some(.Ja))
+            let s = state_with_font(.Ja)
             s.splash_active = false
             let cmds = ui.Cmds.new<Msg>()
             gui_update(mut s, .ViewportChanged { w: 1240.0, h: 1600.0 }, mut cmds)
@@ -1827,9 +1842,10 @@ test "a project that was never saved keeps the files it takes in outside the app
             std.sys.Env.TestControl.set("USERPROFILE", home.clone())
             let cmds = ui.Cmds.new<Msg>()
             let s = init_gui_state(.None, .Some(.Ja))
-            let app_dir = s.project_dir.clone()
-            let app_assets = bglyph.model.host_join(app_dir.clone(), "assets")
-            assert !std.sys.Fs.exists(app_assets.clone())?
+            let kept = bglyph.model.host_join(cfg.clone(), "unsaved")
+            // Nothing is written before there is something to keep
+            assert s.project_dir == kept && !std.sys.Fs.exists(kept.clone())?
+            import_base_font_in_state(mut s, chosen_example_font())
 
             // Pictures with the same name do not replace each other, and the same picture is kept once
             gui_update(mut s, .AddRule, mut cmds)
@@ -1840,10 +1856,10 @@ test "a project that was never saved keeps the files it takes in outside the app
             gui_update(mut s, .SetRuleImagePath { text: "assets/plan_2.png" }, mut cmds)
             import_project_attachment_from_path_in_state(mut s, secret)
             assert s.project.attachments.len() == 1 && s.project.attachments[0].path == "assets/attachments/call.txt"
-            assert s.project_dir != app_dir && !std.sys.Fs.exists(app_assets.clone())?
-            let kept = bglyph.model.host_join(cfg, "unsaved")
-            assert std.sys.Fs.exists(bglyph.model.host_join(kept.clone(), "assets/plan.png"))?
-            assert std.sys.Fs.exists(bglyph.model.host_join(kept, "assets/plan_2.png"))?
+            assert s.project_dir == kept
+            for rel in ["assets/BIZUDGothic-Regular.ttf", "assets/plan.png", "assets/plan_2.png"] {
+                assert std.sys.Fs.exists(bglyph.model.host_join(kept, rel))? && rel != ""
+            }
             // The project still finds its base font and builds
             refresh_validation_in_state(mut s)
             assert errors_of(s) == ""
@@ -1859,7 +1875,7 @@ test "a project that was never saved keeps the files it takes in outside the app
             std.sys.Fs.make_dir_all(game.clone())?
             save_project_as_in_state(mut s, bglyph.model.host_join(game.clone(), "project.json"))
             assert !s.status_is_error && !s.unsaved
-            for rel in ["project.json", "BIZUDGothic-Regular.ttf", "OFL.txt", "assets/plan_2.png", "assets/attachments/call.txt"] {
+            for rel in ["project.json", "assets/BIZUDGothic-Regular.ttf", "assets/BIZUDGothic-Regular-OFL.txt", "assets/plan_2.png", "assets/attachments/call.txt"] {
                 assert std.sys.Fs.exists(bglyph.model.host_join(game, rel))? && rel != ""
             }
             assert !std.sys.Fs.exists(bglyph.model.host_join(game, "assets/plan.png"))?
@@ -1870,8 +1886,109 @@ test "a project that was never saved keeps the files it takes in outside the app
             // Without a place of its own the project asks to be saved first, and changes nothing
             std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", bglyph.model.host_join(b, "call.txt"))
             let stuck = init_gui_state(.None, .Some(.Ja))
+            let before = stuck.project.clone()
             assert import_rule_image_in_state(mut stuck, bglyph.model.host_join(a, "plan.png")) == .None
-            assert stuck.status_is_error && stuck.project_dir == app_dir && !std.sys.Fs.exists(app_assets)?
+            assert stuck.status_is_error && stuck.project == before
+            stuck.status_is_error = false
+            import_base_font_in_state(mut stuck, chosen_example_font())
+            assert stuck.status_is_error && stuck.project == before
+        }
+    }
+}
+
+test "without a font the editor asks for one, takes everything else, and goes on as usual once it is chosen" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-gui-nofont")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("cfg")?
+        let game = tmp.join("game")?
+        std.sys.Fs.make_dir_all(game.clone())?
+        let broken = tmp.join("broken.ttf")?
+        std.sys.Fs.write_atomic(broken.clone(), b"OTTO and more bytes")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg)
+            let cmds = ui.Cmds.new<Msg>()
+            let s = init_gui_state(.None, .Some(.Ja))
+            assert !bglyph.model.has_base_font(s.project.font) && s.guided_step == 0
+            assert !s.status_is_error && s.status_banner.is_empty()
+
+            // Words can be entered already, and what is missing is the font alone
+            gui_update(mut s, .AddRule, mut cmds)
+            gui_update(mut s, .SetRuleInput { text: "地下室" }, mut cmds)
+            refresh_validation_in_state(mut s)
+            let codes: Vec<str> = []
+            for d in s.diagnostics { if d.severity == .Error { codes.push(d.code.clone()) } }
+            assert codes.len() == 1 && codes[0] == "BASE_FONT_NOT_CHOSEN"
+            preview_now(mut s)
+            assert s.cached_ttf_bytes.is_none()
+
+            // The shortcut for exporting leads to the step that says so, and opens no window
+            gui_update(mut s, .ExportFontsDialog, mut cmds)
+            assert s.guided_step == 3 && s.export_in_flight_count == 0
+
+            // Saved like this, it opens like this
+            let path = bglyph.model.host_join(game.clone(), "project.json")
+            save_project_as_in_state(mut s, path.clone())
+            assert !s.status_is_error && !s.unsaved
+            s = init_gui_state(.Some(path), .Some(.Ja))
+            assert !s.status_is_error && !bglyph.model.has_base_font(s.project.font)
+            assert s.project.rules[s.project.rules.len() - 1].input == "地下室"
+
+            for chosen in [false, true] {
+                if chosen {
+                    // A file that is no usable font changes nothing and says why
+                    let before = s.project.clone()
+                    import_base_font_in_state(mut s, broken)
+                    assert s.status_is_error && s.status_banner.contains("broken.ttf") && s.project == before
+                    import_base_font_in_state(mut s, chosen_example_font())
+                    assert !s.status_is_error && s.project.font.base == "assets/BIZUDGothic-Regular.ttf"
+                    for name in ["BIZUDGothic-Regular.ttf", "BIZUDGothic-Regular-OFL.txt"] {
+                        assert std.sys.Fs.exists(bglyph.model.host_join(game, "assets/$name"))? && name != ""
+                    }
+                    refresh_validation_in_state(mut s)
+                    assert errors_of(s) == ""
+                    preview_now(mut s)
+                    assert s.cached_ttf_bytes.is_some()
+                }
+                for size in [(1240.0f32, 1000.0f32, "wide_body"), (720.0f32, 1000.0f32, "compact_body")] {
+                    let (w, h, body) = size
+                    gui_update(mut s, .ViewportChanged { w, h }, mut cmds)
+                    let root = ui.key("root")
+                    let first = root.child("step1_scroll").child("step1_outer").child("step1_center")
+                    let last = root.child("step4_scroll").child("step4_outer").child("step4_center")
+                    for (step, part) in [(0u64, first.child("first_card")), (3u64, last.child("s4_card").child("no_font"))] {
+                        gui_update(mut s, .SetGuidedStep { step }, mut cmds)
+                        let scene = ui.Scene.open<Msg>(256, w, h)
+                        scene.prefer(.Instant)
+                        let shell = ui.FakeShell {}
+                        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                        assert "$body $step ${scene.rect_of(part).is_some()}" == "$body $step ${!chosen}"
+                    }
+                    // No row of empty pictures either
+                    gui_update(mut s, .SetGuidedStep { step: 1 }, mut cmds)
+                    let scene = ui.Scene.open<Msg>(256, w, 2400.0)
+                    scene.prefer(.Instant)
+                    let shell = ui.FakeShell {}
+                    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, gui_draw)
+                    let form = root.child(body).child("center_scroll")
+                    assert scene.rect_of(form.child("words_too")).is_some() == !chosen
+                    if body == "compact_body" { assert scene.rect_of(form.child("img_steps")).is_some() == chosen }
+                }
+            }
+
+            // A new project starts without a font again
+            start_new_project_in_state(mut s)
+            assert !bglyph.model.has_base_font(s.project.font) && s.project_path.is_none() && s.guided_step == 0
+        }
+    }
+}
+
+test "pages with free fonts are opened over https only" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys } {
+        for f in FREE_FONTS { assert f.url.starts_with("https://") && f.name != "" && f.name_ja != "" }
+        for url in ["", "http://example.com/", "file:///etc/hosts", "example.com", "-a Calculator"] {
+            assert !bglyph.platform.open_web_page(url) && url != "https"
         }
     }
 }

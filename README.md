@@ -18,7 +18,7 @@ When a player or reader installs or views a document set in a generated font, no
 
 ## License Policy (Important Distinction)
 
-- **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[MIT License](./LICENSE)** (`SPDX-License-Identifier: MIT`). Third-party bundled components retain their respective licenses (`third_party/libsodium/LICENSE` for `libsodium 1.0.20` under ISC; `third_party/quirc/LICENSE` under ISC; sample base font `assets/sample/BIZUDGothic-Regular.ttf` under SIL Open Font License 1.1 in `assets/sample/OFL.txt`).
+- **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[MIT License](./LICENSE)** (`SPDX-License-Identifier: MIT`). Third-party bundled components retain their respective licenses (`third_party/libsodium/LICENSE` for `libsodium 1.0.20` under ISC; `third_party/quirc/LICENSE` under ISC). **No font is included:** you choose the font to build on.
 - **Generated Fonts (`.ttf` and `.woff2`):** **Governed by the BASE FONT's license terms—NEVER automatically MIT-licensed.**
   - BloodyGlyphantom preserves the base font's embedded copyright (`name` ID 0), license description (`name` ID 13), and license URL (`name` ID 14) in both TTF and WOFF2 outputs, and adds the license files (such as `OFL.txt`) and a list of the fonts used (`FONT_LICENSE_NOTICE.txt`) to the export folder. When no license can be found it says so, because it cannot add one (see [Licenses of the fonts](#licenses-of-the-fonts-fontlicenses)).
   - When several fonts are combined, **the terms of every font used apply.** The copyright notices of the added fonts also go into the generated font. Their licenses do not: they are in the files added to the export folder.
@@ -89,7 +89,7 @@ cd bglyph-macos-arm64
 xattr -dr com.apple.quarantine ./bglyph ./BloodyGlyphantom.app 2>/dev/null || true
 
 ./bglyph --version
-./bglyph init ./my-archive
+./bglyph init ./my-archive --font ./my-font.ttf   # the .ttf to build on
 ./bglyph build ./my-archive/project.json --out ./my-archive/dist
 open ./BloodyGlyphantom.app
 ```
@@ -102,7 +102,7 @@ cd bglyph-linux-x86_64
 
 export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
 ./bglyph --version
-./bglyph init ./my-archive
+./bglyph init ./my-archive --font ./my-font.ttf   # the .ttf to build on
 ./bglyph build ./my-archive/project.json --out ./my-archive/dist
 ./bglyph gui ./my-archive/project.json
 ```
@@ -118,7 +118,7 @@ if (Test-Path .\unpacked\bglyph-windows-x86_64.zip) {
 cd .\unpacked\bglyph-windows-x86_64
 
 .\bglyph.exe --version
-.\bglyph.exe init .\my-archive
+.\bglyph.exe init .\my-archive --font .\my-font.ttf   # the .ttf to build on
 .\bglyph.exe build .\my-archive\project.json --out .\my-archive\dist
 # Optional: place HarfBuzz hb-shape.exe on PATH for 'bglyph.exe verify' / 'preview'
 .\bglyph.exe gui .\my-archive\project.json
@@ -140,11 +140,13 @@ cd .\unpacked\bglyph-windows-x86_64
    - **Windows x64:** Install `blood-0.0.26-windows-x86_64.zip` via the official `install.ps1` script (preserving sealed `std-store` read-only attributes and `.blood-proof-mtimes`), initialize Visual Studio 2022 `Enter-VsDevShell -Arch amd64` (MSVC x64 + Windows 11 SDK) and LLVM Clang 19+ at `C:\Program Files\LLVM\bin` (`BLOOD_WIN_DIRECT_LLD=1`), and place `hb-shape.exe` on `PATH` for shaping verification.
 2. **Check, lint, test, and build `bglyph`:**
    ```sh
+   python3 scripts/fetch_example_font.py   # gets the font of the tests and examples (once)
    blood check
    blood lint
    blood test
    blood build bglyph.main -o build/bglyph
    ```
+   The tests, the benchmark and the projects in `examples/` use BIZ UDGothic, which is not part of this repository. The script downloads one fixed version from the Google Fonts repository into `examples/assets/`, which Git ignores, and checks its SHA-256.
 3. **(macOS) Build standalone `BloodyGlyphantom.app` bundle:**
    ```sh
    ./scripts/bundle_macos_app.sh build
@@ -167,8 +169,8 @@ cd .\unpacked\bglyph-windows-x86_64
 ./build/bglyph --lang ja --help
 ./build/bglyph doctor --json
 
-# 1. Initialize the Archive Seven sample project (uses OFL BIZ UDGothic + generated floor plan)
-./build/bglyph init archive
+# 1. Initialize the Archive Seven sample project (a copy of the chosen font + generated floor plan)
+./build/bglyph init archive --font examples/assets/BIZUDGothic-Regular.ttf
 cd archive
 
 # 2. Optionally open the desktop GUI in the background while working from the CLI
@@ -195,7 +197,7 @@ cd archive
 
 Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`) and follow the four steps across the top. You can click any step at any time (`Cmd+1`–`Cmd+4`).
 
-1. **Base Font:** Choose the `.ttf` to build on and name your font. **+ Add Font...** takes one group of characters, such as Latin letters or kana, **from another font**; **Adjust** sets their size and height. Each font shows which license is added for it. If none was found, choose one with **Choose a file...**, or check **Not needed (e.g. my own font)**. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
+1. **Base Font:** Choose the `.ttf` to build on and name your font. No font is included; if you have none that works, this step links to free Japanese fonts that may be changed and passed on. You can enter words before choosing a font, but the preview and the export need one. **+ Add Font...** takes one group of characters, such as Latin letters or kana, **from another font**; **Adjust** sets their size and height. Each font shows which license is added for it. If none was found, choose one with **Choose a file...**, or check **Not needed (e.g. my own font)**. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
 2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. Any number of words can turn into the same thing: **type one and press Enter to make it a chip**, click a chip to change it, and press **×** to remove it. The preview and the splits follow the chip you select. A **Text** can have several lines: press Enter or **+ Add a line**. For Text and URL, **Typeface** gives the output of this word a font of its own. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
 3. **Hidden Files (optional):** Put any files inside the font, with or without a passphrase.
 4. **Export:** Check the list, use **Fix →** to jump to anything that needs attention, then export (`Cmd+E`). You can keep editing while it runs.
