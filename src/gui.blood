@@ -10474,7 +10474,120 @@ priv fn splash_drip_at(ms: i64) -> (f32, f32, f32, f32) {
     let round = 92.0 + 30.0 * ease_in_out(run)
     // The tip follows later than the round part, so the drop is drawn out before it lets go
     let tip = 78.0 + 32.0 * run * run * run - std.num.min<f32>(fallen_s * 30.0, 14.0)
-    (ease_out(splash_ramp(ms, 0, 300)), round, tip, 700.0 * fallen_s * fallen_s)
+    (ease_out(splash_ramp(ms, 0, 300)), round, tip, SPLASH_GRAVITY * fallen_s * fallen_s)
+}
+
+/// When each drop begins to well up, and its size.
+const SPLASH_DRIPS: [(i64, f32); 5] = [(100, 1.0), (1250, 0.78), (2200, 0.92), (3350, 0.72), (4300, 0.96)]
+const SPLASH_GRAVITY: f32 = 700.0 // Points per second, every second
+
+/// The blood at the bottom of the startup card, in points from the top left of the logo.
+@derive(Copy)
+struct SplashPool {
+    left: f32
+    right: f32
+    bottom: f32
+    radius: f32  // Of the lower corners
+    rest: f32    // Where its surface is before the first drop falls in
+    drop_x: f32
+    unit: f32    // Points per logo unit
+}
+
+/// How long ago each drop fell in, in seconds. Negative while it has not.
+priv fn splash_plops(ms: i64, p: SplashPool) -> [f32; 5] {
+    let ages: [f32; 5] = [0.0; 5]
+    let fall = std.f32.sqrt(std.num.max<f32>(p.rest - 126.0 * p.unit, 0.0) / SPLASH_GRAVITY)
+    for i in 0..5 { ages[i] = (ms - SPLASH_DRIPS[i].0 - 1050).to_f32() / 1000.0 - fall }
+    ages
+}
+
+/// Every drop leaves the blood a little higher.
+priv fn splash_pool_level(p: SplashPool, ages: [f32; 5]) -> f32 {
+    let level = p.rest
+    for i in 0..5 { level -= 1.8 * SPLASH_DRIPS[i].1 * ease_in_out(std.num.clamp<f32>(ages[i] / 0.7, 0.0, 1.0)) }
+    level
+}
+
+/// How far the surface is above its level at `x`.
+priv fn splash_wave(p: SplashPool, ages: [f32; 5], ms: i64, x: f32) -> f32 {
+    let t = ms.to_f32() / 1000.0
+    // It never lies quite still
+    let up = 0.8 * std.f32.sin(x / 58.0 + 1.6 * t) + 0.5 * std.f32.sin(x / 31.0 - 2.3 * t)
+    for i in 0..5 {
+        let age = ages[i]
+        if age <= 0.0 || age > 2.6 { continue }
+        let size = SPLASH_DRIPS[i].1
+        let front = 210.0 * age
+        // The rings run outwards, and come back from the nearer side of the card
+        for from in [p.drop_x, 2.0 * p.left - p.drop_x] {
+            let d = std.f32.abs(x - from)
+            if d >= front { continue }
+            let height = 7.6 * size * std.f32.exp(-1.7 * age) / std.f32.sqrt(1.0 + d / 40.0) * std.num.min<f32>((front - d) / 26.0, 1.0)
+            up -= height * std.f32.sin((front - d) * 6.2831853 / 46.0)
+        }
+        // Where it went in, the surface gives way and then shoots up
+        let d = std.f32.abs(x - p.drop_x)
+        if d < 24.0 {
+            if age < 0.16 { up -= 7.0 * size * std.f32.sin(3.1415927 * age / 0.16) * std.f32.exp(-(d * d) / 60.0) }
+            if age < 0.24 { up += 7.5 * size * std.f32.sin(3.1415927 * age / 0.24) * std.f32.exp(-(d - 10.0) * (d - 10.0) / 9.0) }
+            if age > 0.13 && age < 0.5 { up += 17.0 * size * std.f32.sin(3.1415927 * (age - 0.13) / 0.37) * std.f32.exp(-(d * d) / 15.0) }
+        }
+    }
+    up
+}
+
+/// Where the surface is worked out: closer together around the drops and in the rounded corners.
+priv fn splash_pool_stops(p: SplashPool) -> Vec<f32> {
+    let stops: Vec<f32> = []
+    for dx in [0.0f32, 0.05, 0.2, 0.45, 0.7] { stops.push(p.left + p.radius * dx) }
+    let x = p.left + p.radius
+    while x < p.right - p.radius {
+        stops.push(x)
+        let d = std.f32.abs(x - p.drop_x)
+        x += if d < 9.0 { 1.25 } else if d < 30.0 { 2.5 } else { 8.0 }
+    }
+    for dx in [1.0f32, 0.7, 0.45, 0.2, 0.05, 0.0] { stops.push(p.right - p.radius * dx) }
+    stops
+}
+
+/// The lower edge of the card at `x`.
+priv fn splash_pool_floor(p: SplashPool, x: f32) -> f32 {
+    let dx = p.radius - std.num.min<f32>(x - p.left, p.right - x)
+    if dx <= 0.0 { p.bottom } else { p.bottom - p.radius + std.f32.sqrt(std.num.max<f32>(p.radius * p.radius - dx * dx, 0.0)) }
+}
+
+/// Fills the blood between two stops. One canvas holds 128 triangles, which is 64 steps.
+priv fn paint_splash_pool(mut c: ui.canvas.Ctx, p: SplashPool, ms: i64, stops: view Vec<f32>, from: u64, ink: ui.Color) {
+    let ages = splash_plops(ms, p)
+    let level = splash_pool_level(p, ages)
+    let (ab, bc, ca) = (ui.engine.TRI_SHARP_AB, ui.engine.TRI_SHARP_BC, ui.engine.TRI_SHARP_CA)
+    for i in from..std.num.min<u64>(from + 64, stops.len() - 1) {
+        let (x0, x1) = (stops[i], stops[i + 1])
+        let (a, b) = (ui.canvas.Pt.new(x0, level - splash_wave(p, ages, ms, x0)), ui.canvas.Pt.new(x1, level - splash_wave(p, ages, ms, x1)))
+        let (d, e) = (ui.canvas.Pt.new(x0, splash_pool_floor(p, x0)), ui.canvas.Pt.new(x1, splash_pool_floor(p, x1)))
+        c.tri_solid(a, b, e, ink, bc | ca)
+        c.tri_solid(a, e, d, ink, ab | ca)
+    }
+}
+
+/// The droplets that a drop throws up when it falls in.
+priv fn paint_splash_spray(mut c: ui.canvas.Ctx, p: SplashPool, ms: i64, ink: ui.Color) {
+    let throws: [(f32, f32, f32); 6] = [(-58.0, 150.0, 1.5), (-33.0, 205.0, 2.1), (-12.0, 165.0, 1.3), (17.0, 190.0, 1.7), (39.0, 155.0, 2.0), (66.0, 128.0, 1.4)]
+    let ages = splash_plops(ms, p)
+    let level = splash_pool_level(p, ages)
+    for i in 0..5 {
+        let age = ages[i]
+        if age <= 0.0 || age > 0.7 { continue }
+        let size = SPLASH_DRIPS[i].1
+        for (vx, vy, r) in throws {
+            let y = level - (vy * age - SPLASH_GRAVITY / 2.0 * age * age) * size
+            if y > level { continue }
+            // From the rim of the hollow, and not the same picture every time
+            let out = (if vx < 0.0 { -8.0 } else { 8.0 }) + vx * age
+            let at = ui.canvas.Pt.new(p.drop_x + (if i % 2 == 0 { out } else { -out }) * size, y)
+            c.line(at, ui.canvas.Pt.new(at.x, at.y + 0.6), ui.canvas.StrokeStyle { width: 2.0 * r * size, ink, caps: ui.CAP_ROUND })
+        }
+    }
 }
 
 /// Where the ghost is on its way from the logo to the viewer. `x` and `y` are the point between its
@@ -10606,14 +10719,14 @@ priv fn paint_ghost_eye(mut c: ui.canvas.Ctx, g: SplashGhost, mid: f32, ink: ui.
     fill_strips(mut c, g, mid, side, ink)
 }
 
-/// The logo, the blood that drips out of its B, and the ghost that comes out of it. `below` is how far
-/// the window reaches below the top of the logo, `goal` where the ghost is heading from there.
+/// The logo, the blood that drips out of its B into the pool, and the ghost that comes out of it. `goal`
+/// is where the ghost is heading.
 priv fn draw_splash_art(
     f: SplashFrame,
     wm_id: ui.ImageId,
     wm_w: f32,
     wm_h: f32,
-    below: f32,
+    pool: SplashPool,
     goal: ui.canvas.Pt,
     reach: f32,
     mut v: ui.View<Msg>,
@@ -10649,11 +10762,10 @@ priv fn draw_splash_art(
             if has_logo && f.eyes_closed {
                 paint_closed_eyes(mut c, k, 9.0, 12.0, th.surface, th.crimson)
             }
-            let drips: [(i64, f32); 4] = [(350, 1.0), (2000, 0.76), (3450, 0.9), (4700, 0.7)]
-            for (start, scale) in drips {
+            for (start, scale) in SPLASH_DRIPS {
                 if !has_logo || f.ms <= start { continue }
                 let (size, round, tip, fallen) = splash_drip_at(f.ms - start)
-                if round * k + fallen > below + 20.0 { continue }
+                if round * k + fallen > pool.rest + 12.0 { continue }
                 // Round below and narrowing to a tip
                 let r = 9.4 * size * scale
                 let tail = (round - tip) * size * scale
@@ -10666,6 +10778,14 @@ priv fn draw_splash_art(
                     )
                 }
             }
+        }
+        if !covered {
+            // The drops disappear behind the pool, which is why it comes after them
+            let stops = splash_pool_stops(pool)
+            for part in 0..(stops.len() + 62) / 64 {
+                v.canvas("pool_$part", size) { mut c, _t => paint_splash_pool(mut c, pool, f.ms, stops, part * 64, th.crimson) }
+            }
+            if has_logo { v.canvas("spray", size) { mut c, _t => paint_splash_spray(mut c, pool, f.ms, th.crimson) } }
         }
         if f.approach > 0.0 {
             v.canvas_styled("left_behind", size, front_st) { mut c, _t =>
@@ -10753,7 +10873,7 @@ priv fn draw_startup_splash(
         border: .Some(th.border),
         border_w: 1.0,
         radius: 18.0,
-        pad: ui.Insets { left: 48.0, top: 52.0, right: 48.0, bottom: 44.0, specified: true },
+        pad: ui.Insets { left: 48.0, top: 52.0, right: 48.0, bottom: 78.0, specified: true },
     })
     let sub_st = v.style(ui.Style {
         font: ui.Font.aligned(12.0, 0u8, .Center),
@@ -10762,9 +10882,11 @@ priv fn draw_startup_splash(
     })
 
     // Heights are fixed so that the ghost knows where in the window it starts
-    let card_h = 52.0 + wm_h + 26.0 + 61.0 + 26.0 + 18.0 + 44.0
+    let card_h = 52.0 + wm_h + 26.0 + 61.0 + 26.0 + 18.0 + 78.0
     let logo_top = splash_top_pad + std.num.max<f32>(s.viewport_h - splash_top_pad - 24.0 - card_h, 0.0) / 2.0 + 52.0
-    let below = s.viewport_h - logo_top
+    let unit = wm_w / 1300.0
+    let side = (stage_w - wm_w) / 2.0 - 1.0
+    let pool = SplashPool { left: -side, right: wm_w + side, bottom: card_h - 53.0, radius: 17.0, rest: card_h - 53.0 - 30.0, drop_x: 60.0 * unit, unit }
     let goal = ui.canvas.Pt.new(wm_w / 2.0, s.viewport_h / 2.0 - logo_top)
     let reach = std.num.max<f32>(s.viewport_w, s.viewport_h) / 2.0 + 20.0
 
@@ -10774,7 +10896,7 @@ priv fn draw_startup_splash(
         v.col("splash_card", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: card_h }, align: .Center, gap: 26.0, style: splash_card_st }) { mut v =>
             v.on_click(.FinishStartupSplash)
 
-            draw_splash_art(f, active_splash_wordmark_id(s), wm_w, wm_h, below, goal, reach, mut v, th)
+            draw_splash_art(f, active_splash_wordmark_id(s), wm_w, wm_h, pool, goal, reach, mut v, th)
             draw_splash_lines(f, stage_w - 96.0, mut v, th)
 
             let status_txt = if s.preview_computing {
