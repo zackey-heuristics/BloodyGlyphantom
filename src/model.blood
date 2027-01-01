@@ -2260,15 +2260,25 @@ pub fn load_user_light_mode_pref() -> Option<bool> needs { std.sys.Env, std.sys.
     }
 }
 
+pub fn load_user_autosave_pref() -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = user_settings_path() else { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return .None }
+    let .Some(v) = root.get_view("autosave") else { return .None }
+    v.as_bool()
+}
+
 priv fn write_user_prefs_file(
     lang_opt: Option<bglyph.i18n.Lang>,
     light_mode_opt: Option<bool>,
+    autosave_opt: Option<bool>,
 ) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(path) = user_settings_path() else { return false }
     let existing_lang = load_user_lang_pref()
     let existing_light = load_user_light_mode_pref()
     let final_lang: Option<bglyph.i18n.Lang> = if lang_opt is .Some(l) { .Some(l) } else { existing_lang }
     let final_light: Option<bool> = if light_mode_opt is .Some(lm) { .Some(lm) } else { existing_light }
+    let final_autosave: Option<bool> = if autosave_opt.is_some() { autosave_opt } else { load_user_autosave_pref() }
     let parent = host_parent(path.clone())
     if !parent.is_empty() {
         let _ = try std.sys.Fs.make_dir_all(parent)
@@ -2282,15 +2292,22 @@ priv fn write_user_prefs_file(
         if final_light is .Some(is_light) {
             w.field_str("theme", if is_light { "light" } else { "dark" })
         }
+        if final_autosave is .Some(on) {
+            w.field_bool("autosave", on)
+        }
     }
     let json = "${w.finish()}\n"
     (try std.sys.Fs.write_atomic(path, std.bytes.of_str(json))).is_ok()
 }
 
 pub fn save_user_lang_pref(lang: bglyph.i18n.Lang) -> bool needs { std.sys.Env, std.sys.Fs } {
-    write_user_prefs_file(.Some(lang), .None)
+    write_user_prefs_file(.Some(lang), .None, .None)
+}
+
+pub fn save_user_autosave_pref(on: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    write_user_prefs_file(.None, .None, .Some(on))
 }
 
 pub fn save_user_theme_pref(light_mode: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
-    write_user_prefs_file(.None, .Some(light_mode))
+    write_user_prefs_file(.None, .Some(light_mode), .None)
 }

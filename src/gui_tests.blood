@@ -965,6 +965,8 @@ test "unsaved edits survive quit/open/new until the user decides, and a cancelle
             .Err(_) => { assert false; return },
         }
         let s = init_gui_state(.Some(proj_path.clone()), .Some(.Ja))
+        // With autosave there is nothing to ask about, see `autosave_tests.blood`
+        s.autosave.on = false
         let disk_before = std.sys.Fs.read_text(proj_path)?
 
         // Nothing to lose: quitting goes straight through

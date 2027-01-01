@@ -571,6 +571,8 @@ pub enum Msg {
     SetTopViewMode { mode: u64 }
     FinishStartupSplash
     AdvanceMarkBlink
+    Autosave
+    SetAutosave { on: bool }
     TestSelectedRuleInPreview
     TogglePreviewOptions
     ToggleRuleAdvanced
@@ -877,6 +879,8 @@ pub struct DiskCheckJob {
 pub struct DiskCheckResult {
     pub project_epoch: u64
     pub project_path: str
+    /// The revision the file was compared with. A save in between makes the answer worthless.
+    pub compared_with: str
     pub new_json_hash: str
     pub changed_disk_revision: Option<str>
 }
@@ -1022,6 +1026,9 @@ pub struct WorkerMailbox {
     pub completed_previews: Vec<PreviewResult>
     pub pending_exports: Vec<ExportJob>
     pub completed_exports: Vec<ExportResult>
+    pub pending_autosave: Option<bglyph.autosave.Job>
+    pub completed_autosave: Option<bglyph.autosave.Report>
+    pub pending_draft_drop: Option<str>
     pub pending_disk_check: Option<DiskCheckJob>
     pub completed_disk_check: Option<DiskCheckResult>
     pub pending_qr_read: Option<QrReadJob>
@@ -1041,6 +1048,9 @@ pub fn WorkerMailbox.new() -> WorkerMailbox {
         completed_previews: [],
         pending_exports: [],
         completed_exports: [],
+        pending_autosave: .None,
+        completed_autosave: .None,
+        pending_draft_drop: .None,
         pending_disk_check: .None,
         completed_disk_check: .None,
         pending_qr_read: .None,
@@ -1053,7 +1063,39 @@ pub fn WorkerMailbox.new() -> WorkerMailbox {
     }
 }
 
+/// What the editor knows about saving without being asked.
+pub struct Autosave {
+    pub on: bool
+    /// Where a project without a file of its own keeps the files it takes in.
+    pub folder: Option<str>
+    /// True while `folder` belongs to this window alone, so that a draft may be written there.
+    pub keeps_drafts: bool
+    pub draft_on_disk: bool
+    pub draft_dropped: bool
+    pub drop_sent: bool
+    /// Counts the edits. `kept` is the last one that is safe on the disk.
+    pub edit: u64
+    pub kept: u64
+    pub ticket: u64
+    pub pending: Option<bglyph.autosave.Job>
+    /// What the worker is writing at the moment.
+    pub in_flight: Option<bglyph.model.Project>
+    /// What the status line said about the last attempt, when it failed.
+    pub failure: str
+}
+
+/// How safe the work on screen is, for the badge beside the name.
+@derive(Copy, Eq, Show)
+pub enum SaveLook {
+    Untouched
+    Unsaved
+    Saving
+    Saved
+    Draft
+}
+
 pub struct GuiState {
+    pub autosave: Autosave
     pub lang: bglyph.i18n.Lang
     pub project_path: Option<str>
     pub project_dir: str
@@ -1590,6 +1632,20 @@ pub fn init_gui_state(
     let resolved_light_mode = bglyph.model.load_user_light_mode_pref() ?? true
 
     let state = GuiState {
+        autosave: Autosave {
+            on: bglyph.model.load_user_autosave_pref() ?? true,
+            folder: unsaved_files_dir(),
+            keeps_drafts: false,
+            draft_on_disk: false,
+            draft_dropped: false,
+            drop_sent: false,
+            edit: 0,
+            kept: 0,
+            ticket: 0,
+            pending: .None,
+            in_flight: .None,
+            failure: "",
+        },
         lang: resolved_lang,
         project_path: .None,
         project_dir: fallback_dir.clone(),
@@ -1814,7 +1870,7 @@ pub fn load_project_into_state(mut s: GuiState, path: str) needs { std.sys.Fs, b
 
 /// Starts over with a project that has no font and no file yet.
 pub fn start_new_project_in_state(mut s: GuiState) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
-    put_project_into_state(mut s, default_empty_project(), .None, unsaved_files_dir() ?? ".")
+    put_project_into_state(mut s, default_empty_project(), .None, s.autosave.folder.clone() ?? ".")
     s.loaded_disk_revision = ""
     s.loaded_project_json_hash = ""
     s.guided_step = 0
@@ -1836,6 +1892,8 @@ priv fn put_project_into_state(
     s.project = move proj
     s.external_conflict_revision = .None
     s.unsaved = false
+    forget_running_autosave(mut s)
+    spare_file_in_draft_place(mut s)
     s.undo_stack.clear()
     s.redo_stack.clear()
     s.rule_output_drafts.clear()
@@ -1963,8 +2021,14 @@ priv fn bump_preview_only(mut s: GuiState) {
     s.preview_dirty = true
 }
 
-priv fn mark_project_edited_fast(mut s: GuiState, rebuild_list: bool) {
+/// Call this after every change of the project.
+priv fn note_edit(mut s: GuiState) {
     s.unsaved = true
+    s.autosave.edit += 1
+}
+
+priv fn mark_project_edited_fast(mut s: GuiState, rebuild_list: bool) {
+    note_edit(mut s)
     s.trial_proposal_active = false
     s.rules_generation += 1
     s.preview_request_id += 1
@@ -1979,7 +2043,7 @@ priv fn mark_project_edited_fast(mut s: GuiState, rebuild_list: bool) {
 /// Marks `project.attachments` edited WITHOUT bumping `rules_generation` or invalidating live glyph preview!
 /// Attachment-only edits therefore keep the compiled glyph TTF warm (`0` TTF rebuilds, `0` WOFF2 builds).
 priv fn mark_project_attachments_edited_fast(mut s: GuiState) needs { std.sys.Fs } {
-    s.unsaved = true
+    note_edit(mut s)
     s.trial_proposal_active = false
     refresh_light_validation_in_state(mut s)
     enqueue_or_run_project_att_stats(mut s)
@@ -2881,6 +2945,7 @@ pub fn execute_disk_check_job(job: view DiskCheckJob) -> DiskCheckResult needs {
         return DiskCheckResult {
             project_epoch: job.project_epoch,
             project_path: job.project_path.clone(),
+            compared_with: job.loaded_disk_revision.clone(),
             new_json_hash: job.loaded_json_hash.clone(),
             changed_disk_revision: .None,
         }
@@ -2894,6 +2959,7 @@ pub fn execute_disk_check_job(job: view DiskCheckJob) -> DiskCheckResult needs {
             return DiskCheckResult {
                 project_epoch: job.project_epoch,
                 project_path: job.project_path.clone(),
+                compared_with: job.loaded_disk_revision.clone(),
                 new_json_hash: h,
                 changed_disk_revision: .Some(disk_rev),
             }
@@ -2902,6 +2968,7 @@ pub fn execute_disk_check_job(job: view DiskCheckJob) -> DiskCheckResult needs {
     DiskCheckResult {
         project_epoch: job.project_epoch,
         project_path: job.project_path.clone(),
+        compared_with: job.loaded_disk_revision.clone(),
         new_json_hash: h,
         changed_disk_revision: .None,
     }
@@ -4507,6 +4574,9 @@ pub fn apply_disk_check_result(mut s: GuiState, move res: DiskCheckResult) needs
     if s.project_path != .Some(res.project_path.clone()) {
         return
     }
+    if res.compared_with != s.loaded_disk_revision {
+        return
+    }
     if res.changed_disk_revision is .Some(disk_rev) {
         if s.unsaved {
             s.external_conflict_revision = .Some(disk_rev)
@@ -5482,7 +5552,7 @@ priv fn unsaved_files_dir() -> Option<str> needs { std.sys.Env } {
 /// saved. False when there is no place for it, which the status line tells.
 priv fn has_place_for_files(mut s: GuiState) -> bool needs { std.sys.Env, std.sys.Fs } {
     if s.project_path.is_some() { return true }
-    if unsaved_files_dir() is .Some(dir) {
+    if s.autosave.folder.clone() is .Some(dir) {
         if (try std.sys.Fs.make_dir_all(dir.clone())).is_ok() {
             s.project_dir = dir
             return true
@@ -5600,7 +5670,7 @@ priv fn decide_font_license(mut s: GuiState, font: str, decision: Option<Option<
     }
     if decision is .Some(file) { kept.push(bglyph.model.FontLicense { font: font.clone(), file: file.clone() }) }
     s.project.font.licenses = kept
-    s.unsaved = true
+    note_edit(mut s)
     s.trial_proposal_active = false
 }
 
@@ -5905,6 +5975,190 @@ pub fn import_project_attachment_from_path_in_state(
     }
 }
 
+/// True when there are edits that autosave should write, once they have rested for a moment.
+pub fn wants_autosave(s: view GuiState) -> bool {
+    s.autosave.on
+        && s.unsaved
+        && s.autosave.edit != s.autosave.kept
+        && s.external_conflict_revision.is_none()
+        && (s.project_path.is_some() || s.autosave.keeps_drafts)
+}
+
+pub fn save_look(s: view GuiState) -> SaveLook {
+    let by_itself = s.autosave.on && s.autosave.failure.is_empty()
+    if s.project_path.is_some() {
+        if !s.unsaved { return .Saved }
+        return if by_itself && s.external_conflict_revision.is_none() { .Saving } else { .Unsaved }
+    }
+    if !s.unsaved { return .Untouched }
+    if by_itself && s.autosave.keeps_drafts { .Draft } else { .Unsaved }
+}
+
+/// The project as it goes to the disk. Undo may still bring back what is left out here.
+priv fn autosave_job(mut s: GuiState) -> Option<bglyph.autosave.Job> {
+    let path = s.project_path.clone() ?? ""
+    let expected: Option<str> = .None
+    if path.is_empty() {
+        let .Some(folder) = s.autosave.folder.clone() else { return .None }
+        path = bglyph.autosave.draft_path(folder)
+        s.autosave.draft_on_disk = true
+    } else {
+        expected = .Some(s.loaded_disk_revision.clone())
+    }
+    let project = s.project.clone()
+    bglyph.model.drop_unused_licenses(mut project)
+    s.autosave.ticket += 1
+    .Some(bglyph.autosave.Job {
+        ticket: s.autosave.ticket,
+        edit: s.autosave.edit,
+        path,
+        project: move project,
+        expected,
+        lang: s.lang,
+    })
+}
+
+priv fn autosave_in_state(mut s: GuiState) needs { std.sys.Fs } {
+    if !wants_autosave(s) || s.autosave.in_flight.is_some() { return }
+    let .Some(job) = autosave_job(mut s) else { return }
+    s.autosave.in_flight = .Some(job.project.clone())
+    if s.async_worker_active {
+        s.autosave.pending = .Some(move job)
+    } else {
+        apply_autosave_report(mut s, bglyph.autosave.run(job))
+    }
+}
+
+pub fn apply_autosave_report(mut s: GuiState, move rep: bglyph.autosave.Report) {
+    // A save by hand, or another project, came in between
+    if s.autosave.in_flight.is_none() || rep.ticket != s.autosave.ticket { return }
+    s.autosave.in_flight = .None
+    match move rep.outcome {
+        .Saved { revision } => {
+            s.autosave.kept = rep.edit
+            if s.project_path.is_some() {
+                s.loaded_disk_revision = revision
+                if rep.edit == s.autosave.edit { s.unsaved = false }
+            }
+            forget_autosave_failure(mut s)
+        },
+        .ChangedOutside { revision } => { s.external_conflict_revision = .Some(revision) },
+        .Failed { message } => {
+            let told = bglyph.i18n.fmt(s.lang, "gui.autosave.failed", [message])
+            if s.autosave.failure != told {
+                s.status_banner = told.clone()
+                s.status_is_error = true
+                s.autosave.failure = told
+            }
+        },
+    }
+}
+
+priv fn forget_autosave_failure(mut s: GuiState) {
+    if !s.autosave.failure.is_empty() && s.status_banner == s.autosave.failure {
+        s.status_banner = ""
+        s.status_is_error = false
+    }
+    s.autosave.failure = ""
+}
+
+/// Whatever the worker still reports is about work that has been overtaken.
+priv fn forget_running_autosave(mut s: GuiState) {
+    s.autosave.pending = .None
+    s.autosave.in_flight = .None
+    s.autosave.failure = ""
+}
+
+/// Call this after the whole project was saved by hand.
+priv fn note_saved_by_hand(mut s: GuiState) {
+    s.external_conflict_revision = .None
+    s.unsaved = false
+    s.autosave.kept = s.autosave.edit
+    forget_running_autosave(mut s)
+}
+
+/// The draft is no longer needed: its project was saved somewhere, or is given up.
+priv fn drop_draft_in_state(mut s: GuiState) needs { std.sys.Fs } {
+    spare_file_in_draft_place(mut s)
+    if !s.autosave.draft_on_disk || !s.autosave.keeps_drafts { return }
+    forget_running_autosave(mut s)
+    s.autosave.kept = 0
+    s.autosave.draft_on_disk = false
+    s.autosave.draft_dropped = true
+    s.autosave.drop_sent = false
+    if !s.async_worker_active && s.autosave.folder is .Some(folder) { bglyph.autosave.drop_draft(folder) }
+}
+
+/// Somebody may open or save a project right where the draft goes. Then there are no drafts any more, as
+/// they would overwrite it.
+priv fn spare_file_in_draft_place(mut s: GuiState) {
+    let .Some(folder) = s.autosave.folder else { return }
+    let .Some(path) = s.project_path else { return }
+    let flavor = std.path.host_flavor()
+    if std.path.normalize_in(flavor, path) == std.path.normalize_in(flavor, bglyph.autosave.draft_path(folder)) {
+        s.autosave.keeps_drafts = false
+    }
+}
+
+/// Gives this window its own folder for a project without a file. With `resume`, the draft in it is
+/// opened where it was left.
+pub fn use_draft_place(mut s: GuiState, folder: str, resume: bool) needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    s.autosave.folder = .Some(folder.clone())
+    s.autosave.keeps_drafts = true
+    if s.project_path.is_some() { return }
+    s.project_dir = folder.clone()
+    if !resume { return }
+    let path = bglyph.autosave.draft_path(folder)
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return }
+    let .Ok(project) = bglyph.model.parse_project_json(text, path, s.lang) else { return }
+    put_project_into_state(mut s, move project, .None, folder.clone())
+    note_edit(mut s)
+    s.autosave.kept = s.autosave.edit
+    s.autosave.draft_on_disk = true
+    s.guided_step = if s.project.font.base.is_empty() { 0 } else { 1 }
+    s.status_banner = bglyph.i18n.tr(s.lang, "gui.autosave.resumed")
+}
+
+/// Writes what must not be lost, so that nobody has to be asked before the project is left. False when
+/// that cannot be done: autosave is off, somebody else changed the file, or the project would give way to
+/// another one without having a file of its own.
+priv fn saved_before_leaving(mut s: GuiState, action: UnsavedAction) -> bool needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
+    if !s.unsaved { return true }
+    if !s.autosave.on || s.external_conflict_revision.is_some() { return false }
+    if s.project_path.is_some() {
+        save_current_project_in_state(mut s)
+        return !s.unsaved
+    }
+    if action != .Quit || !s.autosave.keeps_drafts { return false }
+    if s.autosave.edit == s.autosave.kept { return true }
+    let .Some(job) = autosave_job(mut s) else { return false }
+    let rep = bglyph.autosave.run(job)
+    if rep.outcome is .Saved { .. } {
+        s.autosave.kept = s.autosave.edit
+        return true
+    }
+    false
+}
+
+/// Call this once the worker has stopped: it may have been writing an older draft until now, or one that
+/// was given up.
+priv fn settle_draft_at_exit(mut s: GuiState) needs { std.sys.Fs } {
+    if !s.autosave.keeps_drafts { return }
+    if s.autosave.on && s.unsaved && s.project_path.is_none() && s.autosave.draft_on_disk {
+        if s.autosave.in_flight.is_some() && autosave_job(mut s) is .Some(job) { let _ = bglyph.autosave.run(job) }
+    } else if s.autosave.draft_dropped && s.autosave.folder is .Some(folder) {
+        bglyph.autosave.drop_draft(folder)
+    }
+}
+
+/// The revision in the file when it holds what autosave has just written, which is not known here yet.
+priv fn revision_of_own_autosave(s: view GuiState, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(sent) = s.autosave.in_flight else { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    if text != bglyph.model.encode_project_pretty(sent) { return .None }
+    .Some(bglyph.model.compute_project_revision(s.project_dir, sent))
+}
+
 pub fn save_project_as_in_state(mut s: GuiState, dest_path: str) needs { std.sys.Fs } {
     let dest_dir = bglyph.model.project_dir_of(dest_path.clone())
     let flavor = std.path.host_flavor()
@@ -5924,8 +6178,8 @@ pub fn save_project_as_in_state(mut s: GuiState, dest_path: str) needs { std.sys
             if (try std.sys.Fs.read_text(dest_path.clone())).ok() is .Some(saved_txt) {
                 s.loaded_project_json_hash = hash_text_hex16(saved_txt)
             }
-            s.external_conflict_revision = .None
-            s.unsaved = false
+            note_saved_by_hand(mut s)
+            drop_draft_in_state(mut s)
             s.status_banner = if s.lang == .Ja { "保存しました：$dest_path" } else { "Saved: $dest_path" }
             s.status_is_error = false
         },
@@ -6000,10 +6254,10 @@ priv fn guard_unsaved_then(
     action: UnsavedAction,
     mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Env, std.sys.Fs, bglyph.platform.PlatformSys } {
-    if s.unsaved {
-        s.unsaved_prompt = .Some(action)
-    } else {
+    if saved_before_leaving(mut s, action) {
         run_guarded_action(mut s, action, mut cmds)
+    } else {
+        s.unsaved_prompt = .Some(action)
     }
 }
 
@@ -6021,6 +6275,7 @@ priv fn run_guarded_action(
             let title = if s.lang == .Ja { "プロジェクト（project.json）を開く" } else { "Open project.json" }
             if bglyph.platform.pick_open_path(title, .None, ["json"], false) is .Some(chosen_path) {
                 load_project_into_state(mut s, chosen_path)
+                if s.project_path.is_some() { drop_draft_in_state(mut s) }
             }
         },
         .NewProject => start_new_project_in_state(mut s),
@@ -6051,14 +6306,17 @@ priv fn save_current_project_in_state(mut s: GuiState) needs { std.sys.Env, std.
         .Some(s.loaded_disk_revision.clone())
     }
     bglyph.model.drop_unused_licenses(mut s.project)
-    match bglyph.collab.save_project_locked(pp.clone(), s.project, exp_opt, s.lang) {
+    let saved = bglyph.collab.save_project_locked(pp.clone(), s.project, exp_opt, s.lang)
+    if saved is .Err(why) && why.0 == 4 && revision_of_own_autosave(s, pp) is .Some(own) {
+        saved = bglyph.collab.save_project_locked(pp.clone(), s.project, .Some(own), s.lang)
+    }
+    match move saved {
         .Ok(new_rev) => {
             s.loaded_disk_revision = new_rev
             if (try std.sys.Fs.read_text(pp.clone())).ok() is .Some(saved_txt) {
                 s.loaded_project_json_hash = hash_text_hex16(saved_txt)
             }
-            s.external_conflict_revision = .None
-            s.unsaved = false
+            note_saved_by_hand(mut s)
             s.status_banner = ""
             s.status_is_error = false
         },
@@ -6185,6 +6443,7 @@ priv fn apply_msg(
         .DiscardThenContinue => {
             if s.unsaved_prompt is .Some(action) {
                 s.unsaved_prompt = .None
+                if s.project_path.is_none() && action != .OpenProject { drop_draft_in_state(mut s) }
                 run_guarded_action(mut s, action, mut cmds)
             }
         },
@@ -6276,7 +6535,7 @@ priv fn apply_msg(
                 let glyph_changed = (s.project.font != prev.font) || (s.project.rules != prev.rules)
                 s.redo_stack.push(s.project.clone())
                 s.project = move prev
-                s.unsaved = true
+                note_edit(mut s)
                 if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
                     s.selected_rule_idx = s.project.rules.len() - 1
                 }
@@ -6314,7 +6573,7 @@ priv fn apply_msg(
                 }
                 s.undo_stack.push_back(s.project.clone())
                 s.project = move next_p
-                s.unsaved = true
+                note_edit(mut s)
                 if s.selected_rule_idx >= s.project.rules.len() && s.project.rules.len() > 0 {
                     s.selected_rule_idx = s.project.rules.len() - 1
                 }
@@ -7753,6 +8012,14 @@ priv fn apply_msg(
         },
         .AdvanceMarkBlink => {
             s.mark_blink_turn += 1
+        },
+        .Autosave => autosave_in_state(mut s),
+        .SetAutosave { on } => {
+            s.autosave.on = on
+            let _ = bglyph.model.save_user_autosave_pref(on)
+            forget_autosave_failure(mut s)
+            // An old draft must not come back in place of newer work
+            if !on && s.project_path.is_none() { drop_draft_in_state(mut s) }
         },
         .SetGuidedStep { step } => {
             let next_step: u64 = if step >= 3 { 3 } else { step }
@@ -10036,7 +10303,7 @@ pub fn mark_blink_wait_ms(turn: u64) -> i64 {
 }
 
 priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
-    let title_dirty = if s.unsaved { " *" } else { "" }
+    let title_dirty = if save_look(s) == .Unsaved { " *" } else { "" }
     let title_base = bglyph.i18n.tr(s.lang, "gui.title")
     sh.window_with(
         .Main,
@@ -10057,6 +10324,11 @@ priv fn gui_shell(s: GuiState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.every("shot_driver", std.time.millis(60), .NoOp)
     } else {
         sh.every("disk_watch", std.time.millis(1500), .CheckExternalDisk)
+        if wants_autosave(s) && s.autosave.in_flight.is_none() {
+            // A new name for every edit starts the wait again
+            let wait = if s.autosave.failure.is_empty() { bglyph.autosave.WAIT_MS } else { bglyph.autosave.RETRY_MS }
+            sh.every("autosave_${s.autosave.edit}", std.time.millis(wait), .Autosave)
+        }
         // Not at once: chips that move while the mouse button is down would make the click miss
         if s.words.left && s.words.open { sh.every("close_word", std.time.millis(180), .CloseWord) }
         if s.splash_active || s.splash_veil > 0.0 {
@@ -10619,10 +10891,12 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
                     let name_len: u64 = if s.viewport_w >= WIDE_LAYOUT_MIN_W { 24 } else if s.viewport_w >= 900.0 { 18 } else { 10 }
                     v.text("proj_family_lbl", truncate_display(s.project.font.family.clone(), name_len), brand_title_st)
                 }
-                if s.unsaved {
-                    kit_badge(mut v, "save_badge", if lang == .Ja { "未保存" } else { "Unsaved" }, .Warn, th)
-                } else if s.project_path.is_some() {
-                    kit_badge(mut v, "save_badge", bglyph.i18n.tr(lang, "gui.status.saved"), .Neutral, th)
+                match save_look(s) {
+                    .Untouched => {},
+                    .Unsaved => kit_badge(mut v, "save_badge", if lang == .Ja { "未保存" } else { "Unsaved" }, .Warn, th),
+                    .Saving => kit_badge(mut v, "save_badge", bglyph.i18n.tr(lang, "gui.status.saving"), .Neutral, th),
+                    .Saved => kit_badge(mut v, "save_badge", bglyph.i18n.tr(lang, "gui.status.saved"), .Neutral, th),
+                    .Draft => kit_badge(mut v, "save_badge", bglyph.i18n.tr(lang, "gui.status.draft"), .Neutral, th),
                 }
             }
 
@@ -10644,7 +10918,7 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<Msg>) {
                     kit_btn(mut v, "btn_redo", if s.viewport_w >= 900.0 { bglyph.i18n.tr(lang, "gui.redo") } else { "↪" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0, disabled: s.redo_stack.is_empty() }, th, .RedoEdit)
                     if s.viewport_w < 900.0 { v.describe_label(bglyph.i18n.tr(lang, "gui.redo")) }
                     outline_button(mut v, "btn_open", bglyph.i18n.tr(lang, "gui.open"), th, 30.0, 11.0, .OpenProjectDialog)
-                    if s.unsaved {
+                    if s.unsaved && save_look(s) != .Saving {
                         crimson_button(mut v, "btn_save", bglyph.i18n.tr(lang, "gui.save"), th, false, 30.0, 12.0, .SaveProject)
                     } else {
                         outline_button(mut v, "btn_save", bglyph.i18n.tr(lang, "gui.save"), th, 30.0, 11.0, .SaveProject)
@@ -11094,8 +11368,23 @@ priv fn draw_first_font_choice(s: view GuiState, mut v: ui.View<Msg>, th: GuiBra
             }
         }
     }
-    v.row("first_footer", ui.Box { align: .Center, justify: .End }) { mut v =>
+    // Nothing to start over from, or to save, before the first change
+    let begun = s.unsaved || s.project_path.is_some()
+    v.row("first_footer", ui.Box { align: .Center, justify: if begun { .SpaceBetween } else { .End }, gap: 12.0 }) { mut v =>
+        if begun { draw_project_buttons(s, mut v, th) }
         outline_button(mut v, "s1_next_btn", bglyph.i18n.tr(lang, "gui.step1.next"), th, 40.0, 20.0, .SetGuidedStep { step: 1 })
+    }
+}
+
+/// Start over, save elsewhere, and whether edits are saved by themselves.
+priv fn draw_project_buttons(s: view GuiState, mut v: ui.View<Msg>, th: GuiBrandTheme) {
+    let lang = s.lang
+    v.row("s1_extra_btns", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+        outline_button(mut v, "btn_new", bglyph.i18n.tr(lang, "gui.new_project"), th, 34.0, 12.0, .NewSampleProject)
+        outline_button(mut v, "btn_save_as", bglyph.i18n.tr(lang, "gui.save_as"), th, 34.0, 12.0, .SaveProjectAsDialog)
+        v.row("autosave", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+            kit_switch(mut v, "on", bglyph.i18n.tr(lang, "gui.autosave"), s.autosave.on, th, .SetAutosave { on: !s.autosave.on })
+        }
     }
 }
 
@@ -11223,10 +11512,7 @@ priv fn draw_step1_base_typeface(
             }
 
             v.row("s1_footer", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                v.row("s1_extra_btns", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-                    outline_button(mut v, "btn_new", bglyph.i18n.tr(lang, "gui.new_project"), th, 34.0, 12.0, .NewSampleProject)
-                    outline_button(mut v, "btn_save_as", bglyph.i18n.tr(lang, "gui.save_as"), th, 34.0, 12.0, .SaveProjectAsDialog)
-                }
+                draw_project_buttons(s, mut v, th)
                 crimson_button(
                     mut v,
                     "s1_next_btn",
@@ -14418,10 +14704,18 @@ pub fn run_worker_loop(
         let next_preview: Option<PreviewJob> = .None
         let next_disk: Option<DiskCheckJob> = .None
         let next_qr: Option<QrReadJob> = .None
+        let next_autosave: Option<bglyph.autosave.Job> = .None
+        let next_drop: Option<str> = .None
 
         std.sync.Shared.with_mutex(mailbox) { mut mb =>
             if mb.shutdown {
                 should_stop = true
+            } else if mb.pending_autosave.is_some() || mb.pending_draft_drop.is_some() {
+                // First of all: nothing else matters as much as not losing work
+                next_autosave = move mb.pending_autosave
+                mb.pending_autosave = .None
+                next_drop = move mb.pending_draft_drop
+                mb.pending_draft_drop = .None
             } else if !mb.pending_exports.is_empty() {
                 let all_e = move mb.pending_exports
                 mb.pending_exports = []
@@ -14474,6 +14768,21 @@ pub fn run_worker_loop(
         if should_stop {
             break
         }
+
+        if next_drop is .Some(folder) { bglyph.autosave.drop_draft(folder) }
+        if next_autosave is .Some(job) {
+            let rep = bglyph.autosave.run(job)
+            let win_h: u64 = 0
+            std.sync.Shared.with_mutex(mailbox) { mut mb =>
+                win_h = mb.win_handle
+                mb.completed_autosave = .Some(move rep)
+            }
+            let _ = done_sink.try_send(1u8)
+            if win_h != 0 {
+                let _ = bglyph.platform.PlatformSys.post_ui_event(win_h, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+            }
+        }
+        if next_drop.is_some() || next_autosave.is_some() { continue }
 
         if move next_export is .Some(ej) {
             let eres = execute_export_job_with_limits(mut ctx.compile_cache, mut ej, ctx.shaper_cfg.att_limits)
@@ -14620,7 +14929,13 @@ pub fn pump_async_worker_mailbox(
     let req_cancel = s.pending_cancel_standalone_extract
     s.pending_cancel_standalone_extract = false
 
-    let new_disk: Option<DiskCheckJob> = if s.pending_disk_check {
+    let new_autosave = move s.autosave.pending
+    s.autosave.pending = .None
+    let new_drop: Option<str> = if s.autosave.draft_dropped && !s.autosave.drop_sent { s.autosave.folder.clone() } else { .None }
+    if new_drop.is_some() { s.autosave.drop_sent = true }
+    let completed_au: Option<bglyph.autosave.Report> = .None
+
+    let new_disk: Option<DiskCheckJob> = if s.pending_disk_check && s.autosave.in_flight.is_none() {
         s.pending_disk_check = false
         if s.project_path.clone() is .Some(pp) {
             .Some(DiskCheckJob {
@@ -14641,6 +14956,8 @@ pub fn pump_async_worker_mailbox(
     let has_new_work = new_preview.is_some()
         || !new_exports.is_empty()
         || new_disk.is_some()
+        || new_autosave.is_some()
+        || new_drop.is_some()
         || new_att_stat.is_some()
         || !new_sa_jobs.is_empty()
 
@@ -14666,6 +14983,15 @@ pub fn pump_async_worker_mailbox(
         if move new_disk is .Some(dj) {
             mb.pending_disk_check = .Some(move dj)
         }
+        if move new_drop is .Some(folder) {
+            mb.pending_draft_drop = .Some(move folder)
+            mb.pending_autosave = .None
+        }
+        if move new_autosave is .Some(aj) {
+            mb.pending_autosave = .Some(move aj)
+        }
+        completed_au = move mb.completed_autosave
+        mb.completed_autosave = .None
 
         if !mb.completed_previews.is_empty() {
             completed_p = move mb.completed_previews
@@ -14712,6 +15038,10 @@ pub fn pump_async_worker_mailbox(
     }
     for sares in move completed_sa {
         apply_standalone_job_result(mut s, move sares)
+        changed = true
+    }
+    if move completed_au is .Some(rep) {
+        apply_autosave_report(mut s, move rep)
         changed = true
     }
     if move completed_d is .Some(dres) {
@@ -14882,6 +15212,9 @@ priv fn run_desktop_gui_with_tasks(
     ui.WindowHost,
 } {
     let state = init_gui_state(initial_project_path, explicit_lang)
+    let settings_dir = bglyph.model.host_parent(bglyph.model.user_settings_path() ?? "")
+    let place: Option<bglyph.autosave.Place> = if settings_dir.is_empty() { .None } else { bglyph.autosave.take_place(settings_dir, initial_project_path.is_none()) }
+    if place is .Some(p) { use_draft_place(mut state, p.folder, p.has_draft) }
     state.async_worker_active = true
     let shot_dir = (std.sys.Env.var("BGLYPH_GUI_SCREENSHOT_DIR") ?? "").trim()
     let shot_tour_active = !shot_dir.is_empty()
@@ -15102,6 +15435,8 @@ priv fn run_desktop_gui_with_tasks(
             leftover_standalone = move mb.pending_standalone_jobs
             mb.pending_standalone_jobs = []
             mb.pending_disk_check = .None
+            mb.pending_autosave = .None
+            mb.pending_draft_drop = .None
         }
         for ej in move leftover_exports {
             ej.wipe()
@@ -15112,6 +15447,8 @@ priv fn run_desktop_gui_with_tasks(
         wake_sink.close()
         std.sync.Sink.release(move wake_sink)
         let _ = worker_task.join_ok()
+        settle_draft_at_exit(mut state)
+        if move place is .Some(p) { bglyph.autosave.Place.leave(move p) }
         std.sync.Sink.release(move done_sink)
         std.sync.Channel.release(move wake_ch)
         std.sync.Channel.release(move done_ch)

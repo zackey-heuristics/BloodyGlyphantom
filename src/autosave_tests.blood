@@ -1,0 +1,319 @@
+/// Saving without being asked: projects with a file, drafts of those without one, and the setting.
+namespace bglyph.gui
+
+/// A project with its font in a folder of its own.
+priv fn project_in(folder: str) -> str needs { std.sys.Fs, bglyph.platform.PlatformSys } {
+    match bglyph.verify_font.init_sample_project(folder, bglyph.ui_bench.EXAMPLE_FONT, .En) {
+        .Ok(path) => path,
+        .Err(_) => { assert false; "" },
+    }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.make_dir_all(bglyph.model.host_parent(path))).is_ok()
+    assert (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))).is_ok()
+}
+
+test "a project with a file is saved by itself, and nothing that somebody else wrote is lost" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-autosave")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = project_in(tmp.join("p")?)
+        let before = std.sys.Fs.read_text(path)?
+        let s = init_gui_state(.Some(path.clone()), .Some(.En))
+        s.autosave.on = true
+        let cmds = ui.Cmds.new<Msg>()
+
+        // Without an edit there is nothing to do
+        assert !wants_autosave(s) && save_look(s) == .Saved
+        gui_update(mut s, .Autosave, mut cmds)
+        assert std.sys.Fs.read_text(path)? == before
+
+        gui_update(mut s, .SetRuleTextValue { text: "first try" }, mut cmds)
+        assert s.unsaved && wants_autosave(s) && save_look(s) == .Saving
+        gui_update(mut s, .Autosave, mut cmds)
+        assert !s.unsaved && !wants_autosave(s) && s.status_banner == ""
+        assert std.sys.Fs.read_text(path)?.contains("first try")
+
+        // The app does not take its own save for somebody else's, and what was saved can be undone
+        gui_update(mut s, .CheckExternalDisk, mut cmds)
+        assert s.external_conflict_revision.is_none() && !s.undo_stack.is_empty()
+        gui_update(mut s, .UndoEdit, mut cmds)
+        gui_update(mut s, .Autosave, mut cmds)
+        assert !std.sys.Fs.read_text(path)?.contains("first try")
+        gui_update(mut s, .RedoEdit, mut cmds)
+
+        // Leaving right after an edit saves it and asks nothing
+        gui_update(mut s, .SetRuleTextValue { text: "last words" }, mut cmds)
+        gui_update(mut s, .Quit, mut cmds)
+        assert s.unsaved_prompt.is_none() && cmds.len() == 1
+        assert std.sys.Fs.read_text(path)?.contains("last words")
+
+        // Switched off, edits wait for the button and leaving asks
+        s.autosave.on = false
+        gui_update(mut s, .SetRuleTextValue { text: "by hand" }, mut cmds)
+        assert !wants_autosave(s) && save_look(s) == .Unsaved
+        gui_update(mut s, .Autosave, mut cmds)
+        assert !std.sys.Fs.read_text(path)?.contains("by hand")
+        gui_update(mut s, .Quit, mut cmds)
+        assert s.unsaved_prompt == .Some(UnsavedAction.Quit)
+        gui_update(mut s, .CancelUnsavedPrompt, mut cmds)
+        s.autosave.on = true
+
+        // Somebody else changes the file while an edit waits: theirs stays, and ours is still here
+        let theirs = std.sys.Fs.read_text(path)?.replace("last words", "from outside")
+        write_text(path, theirs)
+        gui_update(mut s, .Autosave, mut cmds)
+        assert s.external_conflict_revision.is_some() && s.unsaved && save_look(s) == .Unsaved
+        assert std.sys.Fs.read_text(path)? == theirs && !wants_autosave(s)
+        let left = ui.Cmds.new<Msg>()
+        gui_update(mut s, .Quit, mut left)
+        assert s.unsaved_prompt == .Some(UnsavedAction.Quit) && left.is_empty()
+        gui_update(mut s, .CancelUnsavedPrompt, mut left)
+        gui_update(mut s, .ReloadFromDisk, mut left)
+        assert !s.unsaved && save_look(s) == .Saved
+
+        // A file that was moved away is not made again, and the status line says so once
+        gui_update(mut s, .SetRuleTextValue { text: "homeless" }, mut left)
+        std.sys.Fs.rename(path, "$path.moved")?
+        gui_update(mut s, .Autosave, mut left)
+        assert s.status_is_error && s.unsaved && !std.sys.Fs.exists(path)? && save_look(s) == .Unsaved
+        gui_update(mut s, .DismissStatusBanner, mut left)
+        gui_update(mut s, .Autosave, mut left)
+        assert s.status_banner == "" && s.unsaved
+        std.sys.Fs.rename("$path.moved", path)?
+        gui_update(mut s, .Autosave, mut left)
+        assert !s.unsaved && save_look(s) == .Saved && std.sys.Fs.read_text(path)?.contains("homeless")
+    }
+}
+
+test "a save by hand and the autosave of the worker do not get in each other's way" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-autosave-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = project_in(tmp.join("p")?)
+        let s = init_gui_state(.Some(path.clone()), .Some(.En))
+        s.autosave.on = true
+        s.async_worker_active = true
+        let cmds = ui.Cmds.new<Msg>()
+
+        // The worker has written, but its report is still on the way when somebody presses Save
+        gui_update(mut s, .SetRuleTextValue { text: "older" }, mut cmds)
+        gui_update(mut s, .Autosave, mut cmds)
+        let taken = move s.autosave.pending
+        s.autosave.pending = .None
+        let .Some(job) = move taken else { assert false; return }
+        gui_update(mut s, .SetRuleTextValue { text: "newer" }, mut cmds)
+        // One at a time
+        gui_update(mut s, .Autosave, mut cmds)
+        assert s.autosave.pending.is_none()
+        let report = bglyph.autosave.run(job)
+        assert std.sys.Fs.read_text(path)?.contains("older")
+        gui_update(mut s, .SaveProject, mut cmds)
+        assert !s.unsaved && !s.status_is_error && s.external_conflict_revision.is_none()
+        let revision = s.loaded_disk_revision.clone()
+        apply_autosave_report(mut s, move report)
+        assert s.loaded_disk_revision == revision && !s.unsaved
+        assert std.sys.Fs.read_text(path)?.contains("newer")
+
+        // The worker comes late: what was saved by hand stays
+        gui_update(mut s, .SetRuleTextValue { text: "late" }, mut cmds)
+        gui_update(mut s, .Autosave, mut cmds)
+        let taken_late = move s.autosave.pending
+        s.autosave.pending = .None
+        let .Some(late) = move taken_late else { assert false; return }
+        gui_update(mut s, .SetRuleTextValue { text: "on time" }, mut cmds)
+        gui_update(mut s, .SaveProject, mut cmds)
+        let late_report = bglyph.autosave.run(late)
+        assert late_report.outcome is .ChangedOutside { .. }
+        apply_autosave_report(mut s, move late_report)
+        assert s.external_conflict_revision.is_none() && !s.unsaved
+        assert std.sys.Fs.read_text(path)?.contains("on time")
+
+        // An edit made while the worker writes is not taken for saved
+        gui_update(mut s, .SetRuleTextValue { text: "half" }, mut cmds)
+        gui_update(mut s, .Autosave, mut cmds)
+        let taken_half = move s.autosave.pending
+        s.autosave.pending = .None
+        let .Some(half) = move taken_half else { assert false; return }
+        gui_update(mut s, .SetRuleTextValue { text: "half and half" }, mut cmds)
+        apply_autosave_report(mut s, bglyph.autosave.run(half))
+        assert s.unsaved && wants_autosave(s)
+        // An answer about the file as it was before that save does not bring up a conflict
+        let stale = DiskCheckResult {
+            project_epoch: s.project_epoch,
+            project_path: path.clone(),
+            compared_with: revision,
+            new_json_hash: "",
+            changed_disk_revision: .Some(s.loaded_disk_revision.clone()),
+        }
+        apply_disk_check_result(mut s, move stale)
+        assert s.external_conflict_revision.is_none()
+    }
+}
+
+test "a project that was never saved is there again at the next start, until it is saved or given up" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-draft")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("cfg")?
+        let folder = bglyph.model.host_join(cfg.clone(), "unsaved")
+        let draft = bglyph.autosave.draft_path(folder)
+        let home = tmp.join("home")?
+        std.sys.Fs.make_dir_all(home.clone())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg.clone())
+            std.sys.Env.TestControl.set("HOME", home.clone())
+            let cmds = ui.Cmds.new<Msg>()
+            let s = init_gui_state(.None, .Some(.En))
+            use_draft_place(mut s, folder, false)
+            // Looking around leaves nothing behind
+            gui_update(mut s, .Autosave, mut cmds)
+            assert save_look(s) == .Untouched && !std.sys.Fs.exists(folder)?
+
+            import_base_font_in_state(mut s, std.sys.Fs.resolve(bglyph.ui_bench.EXAMPLE_FONT)?)
+            gui_update(mut s, .SetFamily { text: "Night Train" }, mut cmds)
+            assert save_look(s) == .Draft
+            gui_update(mut s, .Autosave, mut cmds)
+            assert std.sys.Fs.read_text(draft)?.contains("Night Train")
+            // It still has no place of its own, which another project would need to ask about
+            assert s.unsaved && s.project_path.is_none() && !wants_autosave(s)
+            gui_update(mut s, .NewSampleProject, mut cmds)
+            assert s.unsaved_prompt == .Some(UnsavedAction.NewProject)
+            gui_update(mut s, .CancelUnsavedPrompt, mut cmds)
+            assert std.sys.Fs.exists(draft)? && cmds.is_empty()
+
+            // Quitting keeps the last edit as well, without a question
+            gui_update(mut s, .SetFamily { text: "Night Bus" }, mut cmds)
+            gui_update(mut s, .Quit, mut cmds)
+            assert s.unsaved_prompt.is_none() && cmds.len() == 1
+            let back = init_gui_state(.None, .Some(.En))
+            use_draft_place(mut back, folder, true)
+            assert back.project.font.family == "Night Bus" && back.project_path.is_none()
+            assert back.unsaved && save_look(back) == .Draft && !wants_autosave(back)
+            assert back.status_banner != "" && !back.status_is_error && back.guided_step == 1
+            refresh_validation_in_state(mut back)
+            for d in back.diagnostics { assert d.severity != .Error && d.code != "" }
+
+            // Saved somewhere, the draft is gone and the project goes on from there
+            let game = tmp.join("game")?
+            std.sys.Fs.make_dir_all(game.clone())?
+            let path = bglyph.model.host_join(game, "project.json")
+            save_project_as_in_state(mut back, path)
+            assert !back.unsaved && !std.sys.Fs.exists(draft)? && save_look(back) == .Saved
+            gui_update(mut back, .SetFamily { text: "Night Ferry" }, mut cmds)
+            gui_update(mut back, .Autosave, mut cmds)
+            assert std.sys.Fs.read_text(path)?.contains("Night Ferry") && !std.sys.Fs.exists(draft)?
+
+            // Given up, it does not come back either
+            gui_update(mut back, .NewSampleProject, mut cmds)
+            assert back.unsaved_prompt.is_none() && back.project_path.is_none() && back.project_dir == folder
+            gui_update(mut back, .SetFamily { text: "Nothing much" }, mut cmds)
+            gui_update(mut back, .Autosave, mut cmds)
+            assert std.sys.Fs.exists(draft)?
+            gui_update(mut back, .NewSampleProject, mut cmds)
+            gui_update(mut back, .DiscardThenContinue, mut cmds)
+            assert !back.unsaved && !std.sys.Fs.exists(draft)? && back.project.font.family != "Nothing much"
+
+            // Switching autosave off takes the draft away, and quitting asks again
+            gui_update(mut back, .SetFamily { text: "Careful" }, mut cmds)
+            gui_update(mut back, .Autosave, mut cmds)
+            gui_update(mut back, .SetAutosave { on: false }, mut cmds)
+            assert !std.sys.Fs.exists(draft)? && save_look(back) == .Unsaved
+            assert bglyph.model.load_user_autosave_pref() == .Some(false)
+            gui_update(mut back, .Quit, mut cmds)
+            assert back.unsaved_prompt == .Some(UnsavedAction.Quit)
+            gui_update(mut back, .CancelUnsavedPrompt, mut cmds)
+            gui_update(mut back, .SetAutosave { on: true }, mut cmds)
+            gui_update(mut back, .Autosave, mut cmds)
+            assert std.sys.Fs.read_text(draft)?.contains("Careful")
+
+            // A project that somebody saves right where the draft goes is safe from later drafts
+            save_project_as_in_state(mut back, draft)
+            assert !back.unsaved && std.sys.Fs.exists(draft)?
+            gui_update(mut back, .NewSampleProject, mut cmds)
+            gui_update(mut back, .SetFamily { text: "Intruder" }, mut cmds)
+            gui_update(mut back, .Autosave, mut cmds)
+            assert std.sys.Fs.read_text(draft)?.contains("Careful") && save_look(back) == .Unsaved
+        }
+    }
+}
+
+test "every window has a draft folder of its own, and no draft is put at risk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-places")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("cfg")?
+        let text = bglyph.model.encode_project_pretty(default_empty_project())
+        let .Some(one) = bglyph.autosave.take_place(cfg, true) else { assert false; return }
+        let .Some(two) = bglyph.autosave.take_place(cfg, true) else { assert false; return }
+        assert one.folder.ends_with("unsaved") && two.folder.ends_with("unsaved-2") && !one.has_draft && !two.has_draft
+
+        // The second window leaves a draft. While it is open, nobody else gets it
+        write_text(bglyph.autosave.draft_path(two.folder), text)
+        let .Some(three) = bglyph.autosave.take_place(cfg, true) else { assert false; return }
+        assert three.folder.ends_with("unsaved-3") && !three.has_draft
+        bglyph.autosave.Place.leave(move three)
+        bglyph.autosave.Place.leave(move two)
+        bglyph.autosave.Place.leave(move one)
+
+        // A start with a project leaves the draft alone; a plain start opens it
+        let .Some(other) = bglyph.autosave.take_place(cfg, false) else { assert false; return }
+        assert other.folder.ends_with("unsaved") && !other.has_draft
+        bglyph.autosave.Place.leave(move other)
+        let .Some(again) = bglyph.autosave.take_place(cfg, true) else { assert false; return }
+        assert again.folder.ends_with("unsaved-2") && again.has_draft
+        bglyph.autosave.Place.leave(move again)
+
+        // A draft that cannot be read is passed over, not overwritten
+        let first = bglyph.model.host_join(cfg, "unsaved")
+        write_text(bglyph.autosave.draft_path(first), "{ from a newer version")
+        bglyph.autosave.drop_draft(bglyph.model.host_join(cfg, "unsaved-2"))
+        let .Some(last) = bglyph.autosave.take_place(cfg, true) else { assert false; return }
+        assert last.folder.ends_with("unsaved-2") && !last.has_draft
+        bglyph.autosave.Place.leave(move last)
+        assert std.sys.Fs.read_text(bglyph.autosave.draft_path(first))? == "{ from a newer version"
+    }
+}
+
+test "the autosave setting is kept beside the language and the theme" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bglyph-autosave-pref")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = tmp.join("cfg")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BGLYPH_CONFIG_DIR", cfg.clone())
+            assert bglyph.model.load_user_autosave_pref().is_none()
+            assert bglyph.model.save_user_theme_pref(false) && bglyph.model.save_user_autosave_pref(false)
+            assert bglyph.model.save_user_lang_pref(.Ja)
+            assert bglyph.model.load_user_autosave_pref() == .Some(false)
+            assert bglyph.model.load_user_light_mode_pref() == .Some(false)
+            assert bglyph.model.load_user_lang_pref() == .Some(.Ja)
+        }
+    }
+}
+
+test "the first screen offers to start over once there is something, and has room for the autosave switch" {
+    provide { std.sys.Host, bglyph.platform.PlatformSys, ui.WindowHost } {
+        let center = ui.key("root").child("step1_scroll").child("step1_outer").child("step1_center")
+        let shell_fake = ui.FakeShell {}
+        for lang in [bglyph.i18n.Lang.Ja, bglyph.i18n.Lang.En] {
+            let s = init_gui_state(.None, .Some(lang))
+            s.viewport_w = 720.0
+            let empty = ui.Scene.open<Msg>(128, 720.0, 800.0)
+            let _ = empty.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+            let footer = center.child("first_footer")
+            assert empty.rect_of(footer.child("s1_next_btn")).is_some() && empty.rect_of(footer.child("s1_extra_btns")).is_none()
+
+            let cmds = ui.Cmds.new<Msg>()
+            gui_update(mut s, .SetFamily { text: "Night Train" }, mut cmds)
+            let begun = ui.Scene.open<Msg>(128, 720.0, 800.0)
+            let _ = begun.step_with(s, mut shell_fake, ui.OutlineText {}, gui_draw)
+            let .Some(buttons) = begun.rect_of(footer.child("s1_extra_btns")) else { assert false; return }
+            let .Some(switch) = begun.rect_of(footer.child("s1_extra_btns").child("autosave")) else { assert false; return }
+            let .Some(next) = begun.rect_of(footer.child("s1_next_btn")) else { assert false; return }
+            assert switch.w > 60.0 && switch.x + switch.w <= buttons.x + buttons.w + 0.5
+            assert buttons.x + buttons.w < next.x && next.x + next.w <= 720.0
+        }
+    }
+}

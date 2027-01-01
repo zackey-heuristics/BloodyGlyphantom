@@ -197,12 +197,21 @@ cd archive
 
 Launch `./build/bglyph gui` (or open `build/BloodyGlyphantom.app`) and follow the four steps across the top. You can click any step at any time (`Cmd+1`–`Cmd+4`).
 
-1. **Base Font:** Choose the `.ttf` to build on and name your font. No font is included; if you have none that works, this step links to free Japanese fonts that may be changed and passed on. You can enter words before choosing a font, but the preview and the export need one. **+ Add Font...** takes one group of characters, such as Latin letters or kana, **from another font**; **Adjust** sets their size and height. Each font shows which license is added for it. If none was found, choose one with **Choose a file...**, or check **Not needed (e.g. my own font)**. **New Project...** and **Save As...** (`Cmd+Shift+S`) are here too.
+1. **Base Font:** Choose the `.ttf` to build on and name your font. No font is included; if you have none that works, this step links to free Japanese fonts that may be changed and passed on. You can enter words before choosing a font, but the preview and the export need one. **+ Add Font...** takes one group of characters, such as Latin letters or kana, **from another font**; **Adjust** sets their size and height. Each font shows which license is added for it. If none was found, choose one with **Choose a file...**, or check **Not needed (e.g. my own font)**. **New Project...**, **Save As...** (`Cmd+Shift+S`) and the **Autosave** switch are here too.
 2. **Words:** Pick or add a word on the left (`Cmd+N`), choose what it turns into in the middle (**Text**, **URL**, **Image** or **QR**), and watch the result on the right as you edit. A line under the word tells you if it will not react in some environments. Any number of words can turn into the same thing: **type one and press Enter to make it a chip**, click a chip to change it, and press **×** to remove it. The preview and the splits follow the chip you select. A **Text** can have several lines: press Enter or **+ Add a line**. For Text and URL, **Typeface** gives the output of this word a font of its own. **More settings** holds the rule ID, QR error correction and proposal import; **Try other inputs** holds passages, similar words, the `liga` switch, custom backgrounds and the comparison with the original font.
 3. **Hidden Files (optional):** Put any files inside the font, with or without a passphrase.
 4. **Export:** Check the list, use **Fix →** to jump to anything that needs attention, then export (`Cmd+E`). You can keep editing while it runs.
 
-The top bar has **Undo / Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Open...**, **Save** (`Cmd+S`), **Extract Hidden Files** (choose an exported font and take out the files hidden in it), the light/dark theme and the **EN / 日本語** switch. If you quit, open or create a project with unsaved changes, the app asks whether to save them first. Pictures, fonts and hidden files added to a project that was never saved are kept in `unsaved/` next to the settings file (on macOS `~/Library/Application Support/BloodyGlyphantom/unsaved/`), and saving copies the ones in use to the place you choose. In windows narrower than 1020 pt, **Edit** and **Preview** become tabs.
+The top bar has **Undo / Redo** (`Cmd+Z` / `Cmd+Shift+Z`), **Open...**, **Save** (`Cmd+S`), **Extract Hidden Files** (choose an exported font and take out the files hidden in it), the light/dark theme and the **EN / 日本語** switch. **Autosave** is on unless you switch it off in step 1:
+
+- **A project that has a file** is saved about a second after your last change, also when you quit, open or create another one. Use **Undo** to go back. If another program changed the file in the meantime, nothing is overwritten and the app asks what to do.
+- **A project that was never saved** is kept as a draft and is open again the next time you start the app, even after a crash. It stays a draft until you press **Save** and choose a place. Opening or creating another project asks whether to save it first.
+
+With Autosave off, the app asks about unsaved changes whenever you quit, open or create a project.
+
+The draft, and the pictures, fonts and hidden files added to it, are in `unsaved/` next to the settings file (on macOS `~/Library/Application Support/BloodyGlyphantom/unsaved/`; a second window uses `unsaved-2/`). Saving copies the files in use to the place you choose and removes the draft.
+
+In windows narrower than 1020 pt, **Edit** and **Preview** become tabs.
 
 The preview compiles the real font in the background (zero WOFF2 compression; only the latest request is kept while you type or drag), and lists of 1,000+ words stay smooth.
 

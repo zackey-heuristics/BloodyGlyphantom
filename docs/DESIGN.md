@@ -118,6 +118,14 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 
 ---
 
+### 4.5 Autosave and Drafts (`src/autosave.blood`)
+
+- **When:** every edit restarts a wait of one second (`WAIT_MS`). Then the worker thread writes the project, before any other job. The UI thread only copies it (about `0.3 ms` with 1,000 words). One write runs at a time.
+- **Projects with a file:** the write goes through `save_project_locked` with the last known revision. If the file was changed from outside, it stays as it is and the conflict bar appears. A file that was moved or deleted is not created again; the status line says so once and the next attempt follows after 15 seconds.
+- **Saving by hand during a write:** a `ticket` marks each write, and its report is ignored once something newer happened. If the file already holds what the worker has just written, saving by hand goes on from there instead of reporting a conflict.
+- **Projects without a file:** the draft is `unsaved/project.json` in the settings folder. Each window holds a lock on its folder (`unsaved/`, `unsaved-2/` and so on), which the system releases even after a crash. A start without a project opens the first readable draft that no window holds. Folders with an unreadable draft, for example one from a newer version, are passed over.
+- **End of a draft:** saving, discarding or switching autosave off removes `project.json`. The files in `assets/` stay.
+
 ## 5. OpenType Compilation & Empirical Browser Shaping Design
 
 - **Non-destructive GID append & single-pass `GSUB` (`Lookup A` Type 4 Ligature → `Lookup B` Type 1 Single → `Lookup C` Type 2/1 Expansion):** Preserves all base font GIDs `0..origNumGlyphs - 1`, `cmap`, `GPOS`, `GDEF`, `vmtx`/`vhea`, and existing `GSUB` lookups (via `LookupType 7` 32-bit extension wrappers), guaranteeing longest-match-first priority and zero recursive re-firing.

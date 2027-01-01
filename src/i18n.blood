@@ -1106,6 +1106,31 @@ pub fn catalog() -> Vec<Entry> {
             ja: "保存済み",
         },
         Entry {
+            key: "gui.status.saving",
+            en: "Saving...",
+            ja: "保存中...",
+        },
+        Entry {
+            key: "gui.status.draft",
+            en: "Draft",
+            ja: "下書き",
+        },
+        Entry {
+            key: "gui.autosave",
+            en: "Autosave",
+            ja: "自動保存",
+        },
+        Entry {
+            key: "gui.autosave.failed",
+            en: "Your changes could not be saved automatically: {0}",
+            ja: "自動保存できませんでした：{0}",
+        },
+        Entry {
+            key: "gui.autosave.resumed",
+            en: "Your unsaved project is open where you left off. Press Save to choose where to keep it.",
+            ja: "保存していなかったプロジェクトの続きを開きました。「保存」を押すと、保存先を選べます。",
+        },
+        Entry {
             key: "gui.status.unsaved",
             en: "Unsaved changes",
             ja: "未保存の変更あり",

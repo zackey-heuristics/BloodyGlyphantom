@@ -199,6 +199,8 @@ bglyph apply project.json --proposal agent-update.proposal.json --json
 
 If `apply` exits with code `4` (`REVISION_CONFLICT` or `ATTACHMENT_ASSET_CONFLICT`), do **not** force-write `project.json`; re-run `bglyph inspect project.json --json`, reconcile with the user's newer changes, and create a fresh proposal.
 
+While somebody works in `bglyph gui`, autosave writes `project.json` about a second after each change, so its `revision` can change between `inspect` and `apply`. The editor loads what `apply` writes by itself.
+
 ---
 
 ## 3. Standalone Font Attachment CLI & `--passphrases-stdin` Automation (`bglyph attachments`)

@@ -1,0 +1,125 @@
+/// Keeps work safe without being asked: a project that has a file is written to it a moment after the last
+/// edit, and a project without a file leaves a draft that the next start picks up again.
+namespace bglyph.autosave
+
+/// How long the edits have to rest before they are written.
+pub const WAIT_MS: i64 = 1000
+/// How long to wait after a failed attempt.
+pub const RETRY_MS: i64 = 15000
+
+const DRAFT_NAME: str = "project.json"
+const FOLDER_NAME: str = "unsaved"
+/// More windows than this at the same time do without drafts.
+const MAX_FOLDERS: u64 = 16
+
+/// One version of a project on its way to the disk.
+pub struct Job {
+    pub ticket: u64
+    /// Counts the edits, to tell whether others were made since.
+    pub edit: u64
+    pub path: str
+    pub project: bglyph.model.Project
+    /// The revision the file must still have. Without one, the file is a draft that only this window writes.
+    pub expected: Option<str>
+    pub lang: bglyph.i18n.Lang
+}
+
+pub enum Outcome {
+    Saved { revision: str }
+    /// Somebody else changed the file, so it was left alone.
+    ChangedOutside { revision: str }
+    Failed { message: str }
+}
+
+pub struct Report {
+    pub ticket: u64
+    pub edit: u64
+    pub outcome: Outcome
+}
+
+pub fn run(job: view Job) -> Report needs { std.sys.Fs } {
+    let outcome: Outcome = write_to(job.path, job.project, job.expected.clone(), job.lang)
+    Report { ticket: job.ticket, edit: job.edit, outcome: move outcome }
+}
+
+priv fn write_to(path: str, project: view bglyph.model.Project, expected: Option<str>, lang: bglyph.i18n.Lang) -> Outcome needs { std.sys.Fs } {
+    if expected.is_none() {
+        let _ = try std.sys.Fs.make_dir_all(bglyph.model.host_parent(path))
+    } else if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        // The file was moved, renamed or deleted. Making it again would surprise whoever did that.
+        return .Failed { message: bglyph.i18n.fmt(lang, "err.file_not_found", [path.clone()]) }
+    }
+    match bglyph.collab.save_project_locked(path, project, expected, lang) {
+        .Ok(revision) => .Saved { revision },
+        .Err(why) => {
+            if why.0 == 4 && revision_on_disk(path, lang) is .Some(revision) { return .ChangedOutside { revision } }
+            .Failed { message: if why.1.is_empty() { path.clone() } else { why.1[0].message.clone() } }
+        },
+    }
+}
+
+/// The revision of the project in a file.
+pub fn revision_on_disk(path: str, lang: bglyph.i18n.Lang) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    let .Ok(project) = bglyph.model.parse_project_json(text, path, lang) else { return .None }
+    .Some(bglyph.model.compute_project_revision(bglyph.model.project_dir_of(path), project))
+}
+
+pub fn draft_path(folder: str) -> str {
+    bglyph.model.host_join(folder, DRAFT_NAME)
+}
+
+pub fn drop_draft(folder: str) needs { std.sys.Fs } {
+    let path = draft_path(folder)
+    if (try std.sys.Fs.exists(path)).ok() ?? false {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+/// The folder for the files and the draft of a project without a file of its own. While this is open, no
+/// other window takes the same folder; the system lets go of it even when the app crashes.
+pub linear struct Place {
+    pub folder: str
+    pub has_draft: bool
+    priv lock: std.os.Fd
+}
+
+@derive(Copy, Eq)
+enum Draft { None, Readable, Unreadable }
+
+priv fn draft_in(folder: str) -> Draft needs { std.sys.Fs } {
+    let path = draft_path(folder)
+    if !((try std.sys.Fs.exists(path)).ok() ?? true) { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .Unreadable }
+    if bglyph.model.parse_project_json(text, path, .En).is_ok() { .Readable } else { .Unreadable }
+}
+
+/// Takes a folder that no other window uses, inside `parent`. With `resume`, one with a draft that a closed
+/// or crashed window left comes first. A draft that cannot be read, or that nobody asked for, is never
+/// put at risk: its folder is passed over.
+pub fn take_place(parent: str, resume: bool) -> Option<Place> needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { return .None }
+    if resume && take_folder_with(parent, .Readable) is .Some(place) { return .Some(move place) }
+    take_folder_with(parent, .None)
+}
+
+priv fn take_folder_with(parent: str, wanted: Draft) -> Option<Place> needs { std.sys.Fs } {
+    for n in 1..MAX_FOLDERS + 1 {
+        let name = if n == 1 { FOLDER_NAME } else { "$FOLDER_NAME-$n" }
+        let folder = bglyph.model.host_join(parent, name)
+        if draft_in(folder) != wanted { continue }
+        let opened = (try std.sys.Fs.open(bglyph.model.host_join(parent, ".$name.lock"), .ReadWriteCreateNoFollow)).ok()
+        let .Some(lock) = move opened else { continue }
+        // Look again: the window that had it may have written or dropped its draft in between
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok() && draft_in(folder) == wanted {
+            return .Some(Place { folder, has_draft: wanted == .Readable, lock: move lock })
+        }
+        std.sys.Fs.close_quiet(move lock)
+    }
+    .None
+}
+
+pub fn Place.leave(move place: Place) needs { std.sys.Fs } {
+    let Place { lock, .. } = move place
+    std.sys.Fs.close_quiet(move lock)
+}
