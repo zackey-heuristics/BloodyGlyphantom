@@ -471,6 +471,7 @@ try {
     $PkgLogoDir = Join-Path $PkgRoot "BloodyGlyphantom-Logo-Kit"
     New-Item -ItemType Directory -Force -Path $PkgLogoDir | Out-Null
     Copy-Item -Path (Join-Path $RootDir "BloodyGlyphantom-Logo-Kit\*.svg") -Destination $PkgLogoDir
+    Copy-Item -LiteralPath (Join-Path $RootDir "BloodyGlyphantom-Logo-Kit\LOGO-TERMS.md") -Destination (Join-Path $PkgLogoDir "LOGO-TERMS.md")
     $PkgDocsDir = Join-Path $PkgRoot "docs"
     New-Item -ItemType Directory -Force -Path $PkgDocsDir | Out-Null
     Copy-Item -LiteralPath (Join-Path $RootDir "docs\STORY_EMBEDDING_GUIDE.md") -Destination (Join-Path $PkgDocsDir "STORY_EMBEDDING_GUIDE.md")

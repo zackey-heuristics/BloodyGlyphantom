@@ -121,7 +121,7 @@ test "BIZ UDGothic practical font merge, 4 output types, license preservation, e
         assert reloaded_ttf.metadata.copyright == base.metadata.copyright
         assert reloaded_ttf.metadata.license_description == base.metadata.license_description
         assert reloaded_ttf.metadata.license_url == base.metadata.license_url
-        assert !reloaded_ttf.metadata.license_description.contains("MIT License")
+        assert !reloaded_ttf.metadata.license_description.contains("zlib License")
 
         // Encode WOFF2 and reload WOFF2 -> TTF
         let woff2_bytes = bglyph.woff2.encode_woff2(derived_ttf) catch {

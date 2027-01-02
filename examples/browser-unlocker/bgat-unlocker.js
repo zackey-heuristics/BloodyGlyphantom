@@ -1,6 +1,6 @@
 /*!
  * BloodyGlyphantom Reference Browser Unlocker (bgat-unlocker.js)
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Zlib
  *
  * Zero-dependency, 100% client-side reader and passphrase unlocker for
  * BloodyGlyphantom BGAT v1 and BGAT v2 attachments embedded inside static

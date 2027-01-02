@@ -1,6 +1,6 @@
 /*!
  * BloodyGlyphantom Cross-Browser Single-Run OpenType Shaper (bglyph-shaper.js)
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Zlib
  *
  * Zero-dependency, 100% client-side OpenType single-run shaper and hybrid
  * DOM / inline-SVG renderer for BloodyGlyphantom (.ttf and .woff2) fonts.

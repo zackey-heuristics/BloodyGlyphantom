@@ -737,11 +737,11 @@ pub fn run_cli(args: [str]) -> u8 needs {
                 dw.field_str("name", "BloodyGlyphantom")
                 dw.field_str("binary", "bglyph")
                 dw.field_str("version", "0.1.0")
-                dw.field_str("license", "MIT")
+                dw.field_str("license", "Zlib")
             }
             emit_json_envelope(true, "version", EXIT_OK, "", [], [], .Some(dw.finish()))
         } else {
-            write_stdout("bglyph 0.1.0 (BloodyGlyphantom, MIT License)\n")
+            write_stdout("bglyph 0.1.0 (BloodyGlyphantom, zlib License)\n")
         }
         return EXIT_OK
     }

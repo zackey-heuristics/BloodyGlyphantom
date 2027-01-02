@@ -5198,13 +5198,13 @@ priv fn collect_distribution_license_files(
     notice.push("\nModification Summary:\n")
     notice.push("- Derived from the base font above by appending custom OpenType glyphs and GSUB ligature/expansion lookups.\n")
     if facts.fonts.len() < 2 {
-        notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the base font's license terms above (NOT by BloodyGlyphantom's tool MIT License).\n")
+        notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the base font's license terms above (NOT by BloodyGlyphantom's tool zlib License).\n")
     } else {
         notice.push("- Characters of the other fonts listed above were scaled to the base font and added to it, without their hinting, kerning, or ligatures.\n")
-        notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the license terms of all fonts listed above together (NOT by BloodyGlyphantom's tool MIT License). Make sure that they allow being combined.\n")
+        notice.push("- Use, modification, embedding, and redistribution of the generated font files (.ttf / .woff2) are governed by the license terms of all fonts listed above together (NOT by BloodyGlyphantom's tool zlib License). Make sure that they allow being combined.\n")
     }
     if !proj.attachments.is_empty() {
-        notice.push("- Embedded File Attachments (BGAT table): This font embeds ${proj.attachments.len()} attached file(s). Each embedded file remains governed by its own respective copyright, license, and usage terms (attached files do NOT automatically inherit BloodyGlyphantom's MIT License or the base font's license).\n")
+        notice.push("- Embedded File Attachments (BGAT table): This font embeds ${proj.attachments.len()} attached file(s). Each embedded file remains governed by its own respective copyright, license, and usage terms (attached files do NOT automatically inherit BloodyGlyphantom's zlib License or the base font's license).\n")
     }
 
     out.push(LicenseArtifact {

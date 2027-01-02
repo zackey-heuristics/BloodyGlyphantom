@@ -18,13 +18,14 @@ When a player or reader installs or views a document set in a generated font, no
 
 ## License Policy (Important Distinction)
 
-- **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[MIT License](./LICENSE)** (`SPDX-License-Identifier: MIT`). Third-party bundled components retain their respective licenses (`third_party/libsodium/LICENSE` for `libsodium 1.0.20` under ISC; `third_party/quirc/LICENSE` under ISC). **No font is included:** you choose the font to build on.
-- **Generated Fonts (`.ttf` and `.woff2`):** **Governed by the BASE FONT's license terms—NEVER automatically MIT-licensed.**
+- **BloodyGlyphantom Tool (`bglyph` source code and binaries):** Released under the **[zlib License](./LICENSE)** (`SPDX-License-Identifier: Zlib`). Third-party bundled components retain their respective licenses (`third_party/libsodium/LICENSE` for `libsodium 1.0.20` under ISC; `third_party/quirc/LICENSE` under ISC). **No font is included:** you choose the font to build on.
+- **Name and logo:** **Not covered by the zlib License.** You may show them in their original form to write about or link to the app. A modified version that you distribute needs a different name and logo. See the [terms for the name and logo](./BloodyGlyphantom-Logo-Kit/LOGO-TERMS.md).
+- **Generated Fonts (`.ttf` and `.woff2`):** **Governed by the BASE FONT's license terms—NEVER automatically zlib-licensed.**
   - BloodyGlyphantom preserves the base font's embedded copyright (`name` ID 0), license description (`name` ID 13), and license URL (`name` ID 14) in both TTF and WOFF2 outputs, and adds the license files (such as `OFL.txt`) and a list of the fonts used (`FONT_LICENSE_NOTICE.txt`) to the export folder. When no license can be found it says so, because it cannot add one (see [Licenses of the fonts](#licenses-of-the-fonts-fontlicenses)).
   - When several fonts are combined, **the terms of every font used apply.** The copyright notices of the added fonts also go into the generated font. Their licenses do not: they are in the files added to the export folder.
   - Before modifying, embedding, or redistributing a generated font, always verify that your base font permits modification and derivative redistribution (and follow any naming rules such as SIL OFL Reserved Font Names). If a base font's license terms are unclear, do **not** assume modification or redistribution is allowed—check the distributor's terms of use or bundled license files. Also verify that you hold rights to any embedded images and text.
 - **Embedded File Attachments (`BGAT` table):** **Governed by each attached file's own copyright, license, and usage terms.**
-  - Attaching an audio recording, PDF, image, or binary file inside a font does **not** re-license that file under BloodyGlyphantom's MIT License or under the base font's license. Always verify redistribution rights for every attached file independently.
+  - Attaching an audio recording, PDF, image, or binary file inside a font does **not** re-license that file under BloodyGlyphantom's zlib License or under the base font's license. Always verify redistribution rights for every attached file independently.
 
 ---
 

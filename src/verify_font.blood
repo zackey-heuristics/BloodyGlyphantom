@@ -1645,9 +1645,9 @@ pub fn verify_built_fonts_with_passphrases(
             let copy_ok = rt.metadata.copyright == bp.metadata.copyright
             let lic_ok = rt.metadata.license_description == bp.metadata.license_description
             let url_ok = rt.metadata.license_url == bp.metadata.license_url
-            let not_mit_overwritten = bp.metadata.license_description.contains("MIT") || !rt.metadata.license_description.contains("MIT License")
+            let tool_license_absent = bp.metadata.license_description.contains("zlib License") || !rt.metadata.license_description.contains("zlib License")
             let notice_exists = (try std.sys.Fs.exists(bglyph.model.host_join(dist_dir, "FONT_LICENSE_NOTICE.txt"))).ok() ?? false
-            license_preserved = copy_ok && lic_ok && url_ok && not_mit_overwritten && notice_exists
+            license_preserved = copy_ok && lic_ok && url_ok && tool_license_absent && notice_exists
             if !license_preserved {
                 diags.push(bglyph.model.Diagnostic {
                     severity: .Error,

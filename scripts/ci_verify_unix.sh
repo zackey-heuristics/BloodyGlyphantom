@@ -432,7 +432,7 @@ b_en = load_ok("build_en.json")
 b_ja = load_ok("build_ja.json")
 assert b_en["data"]["ttfBytes"] > 10000 and b_en["data"]["woff2Bytes"] > 5000
 assert b_ja["data"]["attachmentCount"] == 3
-assert "MIT License" not in b_en["data"]["baseFontLicense"]
+assert "zlib License" not in b_en["data"]["baseFontLicense"]
 for raw_leak in ("call.wav", "通報 記録.wav", "report.pdf", "notes.bin", "project.json"):
     assert not os.path.exists(os.path.join(dist_ja, raw_leak)), f"dist leaked {raw_leak}"
 load_ok("preview.json")
@@ -628,7 +628,7 @@ cp "$ROOT_DIR/third_party/libsodium/LICENSE" "$PKG_ROOT/licenses/libsodium-ISC-L
 cp "$ROOT_DIR/README.md" "$PKG_ROOT/README.md"
 cp "$ROOT_DIR/README.ja.md" "$PKG_ROOT/README.ja.md"
 mkdir -p "$PKG_ROOT/BloodyGlyphantom-Logo-Kit"
-cp "$ROOT_DIR"/BloodyGlyphantom-Logo-Kit/*.svg "$PKG_ROOT/BloodyGlyphantom-Logo-Kit/"
+cp "$ROOT_DIR"/BloodyGlyphantom-Logo-Kit/*.svg "$ROOT_DIR/BloodyGlyphantom-Logo-Kit/LOGO-TERMS.md" "$PKG_ROOT/BloodyGlyphantom-Logo-Kit/"
 mkdir -p "$PKG_ROOT/docs"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.md" "$PKG_ROOT/docs/"
 cp "$ROOT_DIR/docs/STORY_EMBEDDING_GUIDE.ja.md" "$PKG_ROOT/docs/"

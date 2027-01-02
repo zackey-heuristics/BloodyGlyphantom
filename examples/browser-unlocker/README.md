@@ -24,7 +24,7 @@
 
 ## 2. 自分の物語サイト・ARG 画面に組み込む
 
-作品内の「資料室端末」「証拠保管庫」「調査記録ビューア」などの Web ページに解錠機能を組み込む場合は、`bgat-unlocker.js`（MIT License）だけをコピーして読み込みます。
+作品内の「資料室端末」「証拠保管庫」「調査記録ビューア」などの Web ページに解錠機能を組み込む場合は、`bgat-unlocker.js`（zlib License）だけをコピーして読み込みます。
 
 ```html
 <script src="./bgat-unlocker.js"></script>
@@ -66,7 +66,7 @@ async function unlockEvidenceInStory(passphraseInput) {
 
 ## 3. ブラウザ・OS 間の組版 run 分割差を吸収する（`bglyph-shaper.js`）
 
-CSS `@font-face` だけでは、ブラウザ内部の用字系分割により `管理番号A-031`（日英・記号・空白混在）や `あなたは誰ですか`（Chromium / Blink の漢字＋かな分割）が発火しません。`bglyph-shaper.js`（MIT License）を作品ページに読み込むと、フォント内の `cmap` / `GSUB` / `glyf` を直接 **1 行＝単一 run** として評価し、発火区間だけをインライン `<svg>` 字形としてシームレスに描画します（HTML / JS にトリガー語句を書く必要はありません）。
+CSS `@font-face` だけでは、ブラウザ内部の用字系分割により `管理番号A-031`（日英・記号・空白混在）や `あなたは誰ですか`（Chromium / Blink の漢字＋かな分割）が発火しません。`bglyph-shaper.js`（zlib License）を作品ページに読み込むと、フォント内の `cmap` / `GSUB` / `glyf` を直接 **1 行＝単一 run** として評価し、発火区間だけをインライン `<svg>` 字形としてシームレスに描画します（HTML / JS にトリガー語句を書く必要はありません）。
 
 ```html
 <script src="./bglyph-shaper.js"></script>
@@ -106,7 +106,7 @@ CSS `@font-face` だけでは、ブラウザ内部の用字系分割により `�
 
 # BloodyGlyphantom Standalone Browser Unlocker Reference (English)
 
-`examples/browser-unlocker/` provides a zero-dependency, MIT-licensed reference library ([`bgat-unlocker.js`](./bgat-unlocker.js)) and archival ledger UI ([`index.html`](./index.html)) enabling players to inspect and unlock `BGAT` v1 and passphrase-protected `BGAT` v2 attachments from `.ttf` and `.woff2` fonts directly in any modern browser—without installing `bglyph`, contacting a backend server, or loading external CDNs.
+`examples/browser-unlocker/` provides a zero-dependency, zlib-licensed reference library ([`bgat-unlocker.js`](./bgat-unlocker.js)) and archival ledger UI ([`index.html`](./index.html)) enabling players to inspect and unlock `BGAT` v1 and passphrase-protected `BGAT` v2 attachments from `.ttf` and `.woff2` fonts directly in any modern browser—without installing `bglyph`, contacting a backend server, or loading external CDNs.
 
 - **Works via `file://` or static hosting:** Double-click `index.html` locally or deploy `index.html`, `tokens.css`, `styles.css`, and `bgat-unlocker.js` alongside your story's `.woff2` font.
 - **Bit-exact compatibility with `bglyph` (`libsodium 1.0.20`):** Normalizes passphrases to Unicode NFC UTF-8 (`1..1024` bytes, preserving whitespace, case, and fullwidth/halfwidth distinctions), derives 32-byte keys with `Argon2id` v1.3 inside a background Web Worker, authenticates canonical `BGAT` v2 AAD with `XChaCha20-Poly1305` IETF, and verifies inner `BGP2` SHA-256 digests and single-segment portable filenames before exposing any bytes.

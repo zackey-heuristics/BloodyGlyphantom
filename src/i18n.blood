@@ -82,8 +82,8 @@ pub fn catalog() -> Vec<Entry> {
         },
         Entry {
             key: "cli.license.notice",
-            en: "License Notice: BloodyGlyphantom itself is MIT-licensed, but generated TTF/WOFF2 fonts inherit the BASE FONT's license terms ({0}). Verify modification, embedding, and redistribution permissions of your base font and embedded assets before sharing.",
-            ja: "ライセンス案内: BloodyGlyphantom 本体は MIT License ですが、生成された TTF/WOFF2 フォントにはベースフォントのライセンス条件（{0}）が適用されます。共有・埋め込み・再配布の前に、ベースフォントおよび追加素材の許諾条件を必ず確認してください。",
+            en: "License Notice: BloodyGlyphantom itself is zlib-licensed, but generated TTF/WOFF2 fonts inherit the BASE FONT's license terms ({0}). Verify modification, embedding, and redistribution permissions of your base font and embedded assets before sharing.",
+            ja: "ライセンス案内: BloodyGlyphantom 本体は zlib License ですが、生成された TTF/WOFF2 フォントにはベースフォントのライセンス条件（{0}）が適用されます。共有・埋め込み・再配布の前に、ベースフォントおよび追加素材の許諾条件を必ず確認してください。",
         },
         Entry {
             key: "cli.license.unknown",
