@@ -28,9 +28,9 @@ command -v "$BLOOD_CMD" >/dev/null 2>&1 || {
 BLOOD_VER=$("$BLOOD_CMD" --version 2>&1 | tr '\n' ' ')
 echo "=== Environment: $OS_NAME ($ARCH_NAME) | Artifact: $ARTIFACT_ID | Blood: $BLOOD_VER ==="
 case "$BLOOD_VER" in
-    *0.0.26*) ;;
+    *0.0.30*) ;;
     *)
-        echo "ERROR: Expected Blood 0.0.26, got: $BLOOD_VER" >&2
+        echo "ERROR: Expected Blood 0.0.30, got: $BLOOD_VER" >&2
         exit 1
         ;;
 esac

@@ -2,25 +2,25 @@
 
 ## 1. Overview
 
-**BloodyGlyphantom** (`bglyph`) is a bilingual (Japanese and English) native desktop GUI application and CLI tool written in **Blood (`v0.0.26`)** for collaboratively authoring static OpenType fonts (`.ttf` and `.woff2`) that react to specific literal words or phrases inside standard text-shaping engines.
+**BloodyGlyphantom** (`bglyph`) is a bilingual (Japanese and English) native desktop GUI application and CLI tool written in **Blood (`v0.0.30`)** for collaboratively authoring static OpenType fonts (`.ttf` and `.woff2`) that react to specific literal words or phrases inside standard text-shaping engines.
 
 All runtime matching and rendering on the end-user / player side happens purely inside standard OpenType shaping engines (Core Text, HarfBuzz, DirectWrite, browser engines) via OpenType `GSUB` and `glyf` tables, requiring no custom viewer, script, network access, or runtime configuration.
 
 ---
 
-## 2. Toolchain and Verified Blood `0.0.26` Capabilities
+## 2. Toolchain and Verified Blood `0.0.30` Capabilities
 
-Surveyed against pinned `blood 0.0.26 (#26b18274, store vintage #33f2e756)` across `macos-arm64`, `linux-x86_64`, and `windows-x86_64`:
+Surveyed against pinned `blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)` across `macos-arm64`, `linux-x86_64`, and `windows-x86_64`:
 
 - **`std`**:
   - `std.os` / `std.sys`: CLI parsing, atomic file replacement (`Fs.write_atomic`), advisory file locking (`Fs.lock_path`), process execution (`Process.run`), monotonic nanosecond profiling (`std.perf.now_ns()`), and `std.r#test.TempDir`.
   - `std.tasks` & `std.sync`: Structured multi-core OS threads (`PoolTasks`, `scope`, `fork`), linear atomic-refcounted `Shared<Mutex<T>>`, bounded `Channel<T>` / `Sink<T>`, and `std.VecDeque<T>`.
   - `std.hash.blake3`: Used for deterministic content revision identifiers (`rev1_<hex>`) and incremental asset cache invalidation over canonical project configuration and referenced asset bytes.
   - `std.Tape`: Property-based testing and fuzzing (`blood test --fuzz`).
-- **First-party Blood packages (`v0.0.26`)**:
+- **First-party Blood packages (`v0.0.30`)**:
   - `brotli` (`0.1.0`, pure Blood): Used by our native Blood W3C WOFF 2.0 encoder and decoder.
   - `image` (`0.1.0`, pure Blood): Used to decode PNG and JPEG assets, composite alpha over white (`image.flatten_rgba`), Lanczos-resize (`image.resize`), and encode preview PNGs (`image.png_encode`).
-  - `ui`, `ui.app` (`0.1.0`): GPU-accelerated native desktop windowing (Metal on macOS, Wayland/X11 + `wgpu-native` v29 on Linux, Win32/D3D12/DirectWrite on Windows), IME-safe `TextField`, GPU texture upload (`upload_image` / `replace_image`), thread-safe inbox wakeups (`blood_ui_post_event`), and headless scene stepping (`ui.Scene.step_with`). Native OS file and folder dialogs are implemented directly in our local package FFI (`csrc/bglyph_dialogs_mac.m` AppKit `NSOpenPanel`/`NSSavePanel` on macOS, `csrc/bglyph_platform.c` Win32 `IFileOpenDialog`/`IFileSaveDialog` on Windows, and `zenity` on Linux), avoiding an upstream Blood `0.0.26` external-package inline-assembly rejection when `<shlobj.h>` transitively pulls in Clang's builtin `<intrin.h>` on Windows.
+  - `ui`, `ui.app` (`0.1.0`): GPU-accelerated native desktop windowing (Metal on macOS, Wayland/X11 + `wgpu-native` v29 on Linux, Win32/D3D12/DirectWrite on Windows), IME-safe `TextField`, GPU texture upload (`upload_image` / `replace_image`), thread-safe inbox wakeups (`blood_ui_post_event`), and headless scene stepping (`ui.Scene.step_with`). Native OS file and folder dialogs are implemented directly in our local package FFI (`csrc/bglyph_dialogs_mac.m` AppKit `NSOpenPanel`/`NSSavePanel` on macOS, `csrc/bglyph_platform.c` Win32 `IFileOpenDialog`/`IFileSaveDialog` on Windows, and `zenity` on Linux), avoiding an upstream Blood `0.0.30` external-package inline-assembly rejection when `<shlobj.h>` transitively pulls in Clang's builtin `<intrin.h>` on Windows.
   - `verify` (`0.1.0`, pure Blood): Property-based testing with shrinking (`verify.property`).
 
 ---
@@ -147,7 +147,7 @@ Blood owns 100% of the domain model, schema & semantic validation, revision hash
 ## 6. 3-OS GitHub Actions CI Architecture (`.github/workflows/ci.yml`)
 
 - **Matrix:** Parallel `macos-15` (`arm64`), `ubuntu-24.04` (`x86_64`), and `windows-2025` (`x86_64`) jobs with `fail-fast: false`, `permissions: contents: read`, 30-minute timeouts, and per-OS concurrency groups (`${{ github.workflow }}-${{ matrix.artifact_id }}-${{ github.event.pull_request.number || github.ref }}`).
-- **Toolchain Integrity:** Downloads official `v0.0.26` archives from `anomalyco/blood` and verifies exact SHA-256 digests before execution via official `install.sh` / `install.ps1` (preserving sealed `std-store` read-only attributes and `.blood-proof-mtimes`).
+- **Toolchain Integrity:** Downloads official `v0.0.30` archives from `anomalyco/blood` and verifies exact SHA-256 digests before execution via official `install.sh` / `install.ps1` (preserving sealed `std-store` read-only attributes and `.blood-proof-mtimes`).
 - **Host-Flavor Path Resolution (`std.path.host_flavor()`):** All host filesystem parent, join, normalize, and portable-relative operations (`bglyph.model.host_parent`, `host_join`, `project_dir_of`, `resolve_asset_path`, `portable_relative_path`) explicitly honor `PathFlavor.Windows` backslashes and drive prefixes on Windows alongside `PathFlavor.Posix` on macOS and Linux, verified end-to-end in paths containing spaces and Japanese characters (`検証 空白`).
 - **No font in the repository or the releases:** people choose their own base font. `scripts/fetch_example_font.py` downloads the font of the tests, the benchmark, and `examples/` from one fixed commit of the Google Fonts repository and checks its SHA-256. CI runs it first, and packaging fails if a font ends up in a release archive.
 - **End-to-End Verification (`scripts/ci_verify_unix.sh`, `scripts/ci_verify_windows.ps1`):**
@@ -322,7 +322,7 @@ All CLI (`std.sys.Tty.prompt_no_echo` and `--passphrases-stdin`) and GUI (`Secre
 
 - **Dedicated secret containers:** `SecretBuf`, `PassphraseEntry`, and `PassphraseMap` intentionally omit `Show`, `Eq`, and `Json` implementations, use constant-time equality (`std.crypto.ct_eq`) for confirmation matching, and zeroize backing byte slices via `sodium_memzero` immediately after key derivation, modal cancellation, file switch, or worker shutdown.
 - **Zero persistence & clipboard hygiene:** Recursive JSON scanning rejects secret key names (`passphrase`, `passphrases`, `password`, `secret`, `key`, `decryptionKey`, `encryptionKey`, etc.) anywhere in `project.json`, `ChangeRequest`, or `Proposal` (including `extra_json`) with `FORBIDDEN_SECRET_FIELD` without quoting secret values. In the GUI, `SecretPassphraseField` displays `"●"` bullets while intercepting `Cut` (`Cut -> Backspace`) so masked passphrases are never copied to the OS clipboard.
-- **Documented runtime caveats:** Because Blood `0.0.26` `str` values and platform UI text events (`ui.FieldChange`, AppKit `NSTextInputClient`, Wayland/X11 text-input, Win32 IMM32/TSF IME composition buffers, and terminal stdin pipe reads) pass through standard heap allocations managed by the OS and Blood runtime before reaching `SecretBuf`, user-space `sodium_memzero` cannot guarantee erasure of transient copies held inside OS input-method servers, allocator free fragments from prior string growth, CPU registers/stack spills, or unencrypted OS swap/hibernation files.
+- **Documented runtime caveats:** Because Blood `0.0.30` `str` values and platform UI text events (`ui.FieldChange`, AppKit `NSTextInputClient`, Wayland/X11 text-input, Win32 IMM32/TSF IME composition buffers, and terminal stdin pipe reads) pass through standard heap allocations managed by the OS and Blood runtime before reaching `SecretBuf`, user-space `sodium_memzero` cannot guarantee erasure of transient copies held inside OS input-method servers, allocator free fragments from prior string growth, CPU registers/stack spills, or unencrypted OS swap/hibernation files.
 
 ### 8.6 `BGAT` v2 Protected UI Responsiveness & Async Argon2id Benchmark (`n = 32` Warm Iterations, Apple Silicon Mac)
 

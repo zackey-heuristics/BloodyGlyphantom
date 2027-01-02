@@ -5579,7 +5579,7 @@ priv fn take_into_assets(
         return .Err(bglyph.i18n.fmt(lang, "err.io_failed", [folder, "mkdir failed"]))
     }
     let (stem, ext) = split_stem_and_ext(wanted_name.clone())
-    let name = wanted_name
+    let name = wanted_name.clone()
     let n: u64 = 1
     loop {
         let dst = bglyph.model.resolve_asset_path(project_dir, "assets/$name")

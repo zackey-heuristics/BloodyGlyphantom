@@ -74,8 +74,8 @@ try {
     $BloodResolved = (Get-Command $BloodCmd -ErrorAction Stop).Source
     $BvRes = Invoke-Native -Exe $BloodResolved -ArgList @("--version")
     $BloodVer = ($BvRes.StdOut + " " + $BvRes.StdErr).Trim() -replace "\r?\n", " "
-    if ($BloodVer -notmatch "0\.0\.26") {
-        throw "Expected Blood 0.0.26, got: $BloodVer"
+    if ($BloodVer -notmatch "0\.0\.30") {
+        throw "Expected Blood 0.0.30, got: $BloodVer"
     }
 
     $HbCmd = (Get-Command "hb-shape" -ErrorAction Stop).Source
@@ -535,7 +535,7 @@ try {
 
 | Item | Result |
 |---|---|
-| OS / CPU | ``Windows`` / ``x86_64`` ( Experimental Blood 0.0.26 target ) |
+| OS / CPU | ``Windows`` / ``x86_64`` ( Experimental Blood 0.0.30 target ) |
 | Blood Toolchain | ``$BloodVer`` |
 | Static Check / Lint / Unit & Fuzz Tests | Pass (``blood check``, ``blood lint``, ``blood test``) |
 | CLI E2E + Proposal Conflict + Bilingual Parity | Pass (including spaces & Japanese path ``検証 空白 Windows\archive``) |

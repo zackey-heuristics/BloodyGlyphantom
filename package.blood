@@ -1,7 +1,7 @@
 Package {
     name: "bglyph"
     version: "0.1.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     entry: "bglyph.main"
     deps: [
         Dep { name: "brotli", source: .Blood }
